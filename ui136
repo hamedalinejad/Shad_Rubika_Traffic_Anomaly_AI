@@ -1,0 +1,57 @@
+from pathlib import Path
+p=Path('src/EpisodeReview.tsx')
+s=p.read_text()
+start=s.index('  const [model,setModel]')
+end=s.index('  const [paired',start)
+s=s[:start]+'''  const {model,setModel,weekly,setWeekly,band,setBand,marks,setMarks,raw,setRaw}=layers;
+'''+s[end:]
+s=s.replace('export function useEpisodeReview(','''export function useReviewLayers(){
+  const [model,setModel]=useState("lightgbm");
+  const [weekly,setWeekly]=useState(false);
+  const [band,setBand]=useState(false);
+  const [marks,setMarks]=useState(false);
+  const [raw,setRaw]=useState(true);
+  return {model,setModel,weekly,setWeekly,band,setBand,marks,setMarks,raw,setRaw};
+}
+
+export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,''').replace('const [paired,setPaired] = useState(false)','const [paired,setPaired] = useState(true)').replace('band || eventFocus : i===3 ? eventFocus : (marks || eventFocus) && showObserved','band : i===3 ? eventFocus : (i>=7 ? raw : marks) && showObserved').replace('rows,weekly,band,marks,showObserved','rows,weekly,band,marks,raw,showObserved').replace('disabled={eventFocus} checked={band||eventFocus}','checked={band}').replace('disabled={eventFocus||!showObserved} checked={(marks||eventFocus)&&showObserved}', 'disabled={!showObserved} checked={marks&&showObserved}').replace('باند رخداد · هدف ۹۹٪','باند رخداد {names[model]} · هدف ۹۹٪').replace(' علامت‌ها</label>',''' خروج و بازگشت {names[model]}</label>
+      <label><input type="checkbox" checked={raw&&showObserved} disabled={!showObserved} onChange={()=>setRaw(v=>!v)}/> تغییر سریع واقعی</label>''').replace('setModel(k);setAll(false);','setModel(k);setBand(true);setMarks(true);setAll(false);').replace('    <details className="event-comparison">','    <details open className="event-comparison">')
+s=s.replace('        <td>{s.width}', '        <td>{s.width}')
+p.write_text(s)
+p=Path('src/FormulaV3AnalysisChart.tsx')
+s='import "./compare.css";\n'+p.read_text().replace('import { useEpisodeReview,','import { useReviewLayers, useEpisodeReview,')
+s=s.replace('  const [focusRequested','  const layers=useReviewLayers();\n  const [future,setFuture]=useState(true);\n  const [focusRequested').replace('useEpisodeReview(mainChartRef','useEpisodeReview(layers,mainChartRef')
+for x in ['Expected','AiLightgbmLower80','AiLightgbmUpper80','AiCatboostLower80','AiCatboostUpper80','80','Z']:
+ s=s.replace('setShow'+x+'] = useState(true)','setShow'+x+'] = useState(!isShadRubikaSeries)')
+for x in ['Lightgbm','Catboost']:
+ s=s.replace('ai'+x+'FutureRef.current?.applyOptions({ visible: !eventFocus','ai'+x+'FutureRef.current?.applyOptions({ visible: future && !eventFocus')
+s=s.replace('[eventFocus, series.unit, showImpulses','[future, eventFocus, series.unit, showImpulses').replace('setVisibleModels] = useState<Record<string,boolean>>({})','setVisibleModels] = useState<Record<string,boolean>>({toto:true,chronos:true})').replace('i===5 ? !historical','i===5 ? future && !historical').replace(' : i!==2 || r[0]<=origin',' : (future && i!==2) || r[0]<=origin').replace('[activeData, visibleModels, intervals','[future, activeData, visibleModels, intervals')
+s=s.replace('  const foundationWindowKey', '''  function layout(mode:string){
+    const compare=mode==="compare", solo=mode==="solo";
+    setFocusRequested(solo);
+    setShowObserved(mode!=="off");
+    setShowExpected(false);setShowImpulses(false);setShow50(false);setShow80(false);setShowZ(false);
+    setShowAiLightgbm(compare);setShowAiCatboost(compare);
+    setShowAiLightgbmLower50(false);setShowAiLightgbmUpper50(false);
+    setShowAiLightgbmLower80(false);setShowAiLightgbmUpper80(false);
+    setShowAiCatboostLower50(false);setShowAiCatboostUpper50(false);
+    setShowAiCatboostLower80(false);setShowAiCatboostUpper80(false);
+    setVisibleModels({toto:compare,chronos:compare});setIntervals({});setFuture(compare);
+    layers.setWeekly(false);layers.setRaw(solo||compare);
+    layers.setMarks(solo);layers.setBand(solo);
+  }
+  const foundationWindowKey''')
+s=s.replace('      {sid && <div style={{display:"flex", flexWrap:"wrap", gap:12','''      {sid && !frozenMode && <div className="compare-bar" dir="rtl">
+        <strong>نمای نمودار</strong>
+        <button type="button" onClick={()=>layout("compare")}>مقایسه چهار مدل</button>
+        <button type="button" onClick={()=>layout("actual")}>فقط واقعی</button>
+        <button type="button" onClick={()=>layout("off")}>خاموش کردن همه</button>
+        <span>بررسی یک مدل</span>
+        {["LightGBM","CatBoost","Toto","Chronos"].map(name=><button type="button" key={name}
+          aria-pressed={eventFocus && layers.model===name.toLowerCase()}
+          onClick={()=>{layers.setModel(name.toLowerCase());layout("solo")}}>{name}</button>)}
+        {!eventFocus && <label><input type="checkbox" checked={future} onChange={()=>setFuture(v=>!v)}/> ادامه پیش‌بینی مدل‌ها</label>}
+        <small>{eventFocus?"مرکز و مرزهای ثبت‌شده پیش از دریافت داده · انتخاب مدل از نوار بالا":"خط پررنگ آبی، داده واقعی است. خط‌چین آینده پیش‌بینی موقت است. باندهای تشخیصی و رخداد را جداگانه فعال کنید."}</small>
+      </div>}
+      {sid && !eventFocus && <div style={{display:"flex", flexWrap:"wrap", gap:12''').replace('onClick={()=>setFocusRequested(v=>!v)}','onClick={()=>layout(eventFocus?"compare":"solo")}').replace('>Outer band</button>','>Formula V3 · Outer band</button>').replace('>50% band</button>','>Formula V3 · 50% band</button>')
+p.write_text(s)

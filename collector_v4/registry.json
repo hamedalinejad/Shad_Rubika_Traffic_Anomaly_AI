@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "endpoint": "main",
+  "base_url": "http://172.21.19.40:3000",
+  "auth_mode": "basic",
+  "username_env": "GRAFANA_USER",
+  "password_env": "GRAFANA_PASSWORD",
+  "timeout_seconds": 45,
+  "verify_tls": false,
+  "initial_history_days": 100,
+  "hot_days": 100,
+  "chunk_days": 5,
+  "collection_interval_seconds": 120,
+  "graphs": [
+    {
+      "graph_id": "shad_rubika_traffic",
+      "display_name": "Shad/Rubika Traffic",
+      "series_id": "SHAD_RUBIKA_TRAFFIC",
+      "query_file": "config/queries/shad_traffic_query.json",
+      "itemid": "771910",
+      "value_alias": "Shad-Traffic",
+      "semantic": "traffic_rate",
+      "unit": "bps",
+      "transform": "none"
+    },
+    {
+      "graph_id": "shad_rubika_sessions",
+      "display_name": "Shad/Rubika Sessions",
+      "series_id": "SHAD_RUBIKA_SESSIONS",
+      "query_file": "config/queries/shad_sessions_query.json",
+      "itemid": "771818",
+      "value_alias": "Shad-Sessions",
+      "semantic": "session_count",
+      "unit": "count",
+      "transform": "none"
+    }
+  ],
+  "initial_fetch_workers": 4,
+  "chunk_retries": 3,
+  "incremental_overlap_seconds": 900,
+  "max_recovery_chunks_per_cycle": 2,
+  "fallback_cadence_seconds": 10,
+  "max_data_points_per_chunk": 1000000,
+  "max_source_lag_seconds": 1800,
+  "future_timestamp_tolerance_seconds": 120,
+  "ledger_retention_days": 30,
+  "max_concurrent_graphs": 4,
+  "max_concurrent_grafana_requests": 4,
+  "minimum_payload_chunk_seconds": 60,
+  "minimum_cycle_pause_seconds": 5,
+  "expected_source_lag_seconds": 300,
+  "arrival_grace_seconds": 60,
+  "collection_offsets_seconds": [
+    12,
+    37,
+    65
+  ]
+}

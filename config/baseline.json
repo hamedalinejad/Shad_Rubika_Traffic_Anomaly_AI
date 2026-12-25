@@ -1,0 +1,36 @@
+{
+  "version": "3.0",
+  "description": "Formula V3 causal walk-forward baseline configuration for Shad/Rubika Traffic and Sessions.",
+  "algorithm": {
+    "formula_v3": {
+      "enabled": true,
+      "history_weeks": 6,
+      "window_radius_slots": 0,
+      "minimum_reference_samples": 4,
+      "minimum_reference_weeks": 4,
+      "minimum_level_samples": 180,
+      "series_overrides": {
+        "SHAD_RUBIKA_TRAFFIC": {
+          "level_window_hours": 1,
+          "level_exclusion_hours": 0.25,
+          "minimum_level_samples": 20,
+          "outer_band_multiplier": 1.1
+        },
+        "SHAD_RUBIKA_SESSIONS": {
+          "level_window_hours": 1,
+          "level_exclusion_hours": 0.25,
+          "minimum_level_samples": 20,
+          "outer_band_multiplier": 1.1
+        }
+      },
+      "sigma_floor": 0.07,
+      "level_window_hours": 24,
+      "level_exclusion_hours": 2,
+      "calibration_days": 14,
+      "minimum_calibration_coverage_ratio": 0.95,
+      "preview_only": true,
+      "reference_workers": 5,
+      "reference_chunk_rows": 50000
+    }
+  }
+}

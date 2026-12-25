@@ -1,0 +1,180 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createChart, LineSeries, LineStyle, PriceScaleMode, type MouseEventParams, type IChartApi, type ISeriesApi, type Time } from "lightweight-charts";
+
+const numberFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const fmt = (value?: number, unit?: string) => {
+  if (value === undefined || !Number.isFinite(value)) return "—";
+  const magnitude = Math.abs(value);
+  if (unit === "bps") {
+    const divisor = magnitude >= 1e12 ? 1e12 : magnitude >= 1e9 ? 1e9 : magnitude >= 1e6 ? 1e6 : magnitude >= 1e3 ? 1e3 : 1;
+    const suffix = divisor === 1e12 ? "Tb/s" : divisor === 1e9 ? "Gb/s" : divisor === 1e6 ? "Mb/s" : divisor === 1e3 ? "kb/s" : "b/s";
+    return numberFormat.format(value / divisor) + " " + suffix;
+  }
+  if (unit === "count") {
+    const divisor = magnitude >= 1e6 ? 1e6 : magnitude >= 1e3 ? 1e3 : 1;
+    const suffix = divisor === 1e6 ? "M sessions" : divisor === 1e3 ? "K sessions" : "sessions";
+    return numberFormat.format(value / divisor) + " " + suffix;
+  }
+  if (unit === "short") {
+    return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 }).format(value);
+  }
+  return numberFormat.format(value);
+};
+const timeText = (s:number) => new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Tehran",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(s*1000));
+const visibleTimeFormatter = (time: Time): string => {
+  if (typeof time !== "number") return String(time);
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Tehran", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date(time * 1000));
+};
+
+export type TelemetryLineItem = {
+  key: string; label: string; color: string;
+  unit?: string; semantic?: string;
+  points: Array<{timestamp_ms:number;value:number}>;
+  baseline: Array<{timestamp_ms:number;value:number;low?:number|null;high?:number|null;innerLow?:number|null;innerHigh?:number|null}>;
+};
+type TelemetryProps = {
+  series: TelemetryLineItem[];
+  bands: { outer: boolean; inner: boolean; median: boolean };
+  thresholds: { abovePercent: number | null; belowPercent: number | null };
+  label: string;
+  onNavigateWindow?: (direction: -1 | 1) => void;
+  canNavigateLater?: boolean;
+  windowFromMs?: number | null;
+  windowToMs?: number | null;
+};
+export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWindow,canNavigateLater=false,windowFromMs,windowToMs}:TelemetryProps) {
+  const host=useRef<HTMLDivElement>(null), chartRef=useRef<IChartApi|null>(null);
+  const visibleRangeRef=useRef<{from:Time;to:Time}|null>(null);
+  const followLatestRef=useRef(true);
+  const lastDataTimestampRef=useRef<number|null>(null);
+  const [hover,setHover]=useState<{time:number;rows:Array<{label:string;value?:number;color:string;unit?:string}>}|null>(null);
+  const [logScale,setLogScale]=useState(false);
+  const logScaleRef=useRef(false);
+  const baselineVisible = bands.outer || bands.inner || bands.median || thresholds.abovePercent !== null || thresholds.belowPercent !== null;
+  const allTimes=useMemo(()=>Array.from(new Set([
+    ...series.flatMap(s=>[...s.points,...(baselineVisible?s.baseline:[])].map(p=>p.timestamp_ms)),
+    ...(typeof windowFromMs === "number" && Number.isFinite(windowFromMs) ? [windowFromMs] : []),
+    ...(typeof windowToMs === "number" && Number.isFinite(windowToMs) ? [windowToMs] : []),
+  ].filter(Number.isFinite))).sort((a,b)=>a-b),[series,baselineVisible,windowFromMs,windowToMs]);
+  const span=allTimes.length>1?allTimes[allTimes.length-1]-allTimes[0]:0;
+  const plottedValues = series.flatMap(item => [
+    ...item.points.map(point => point.value),
+    ...item.baseline.flatMap(point => [point.value, point.low, point.high, point.innerLow, point.innerHigh]),
+  ]);
+  const canUseLogScale = plottedValues.length > 0 && plottedValues.every(value => typeof value === "number" && Number.isFinite(value) && value > 0) && (thresholds.belowPercent === null || thresholds.belowPercent < 100);
+  useEffect(() => {
+    if (canUseLogScale || !logScaleRef.current) return;
+    logScaleRef.current = false;
+    setLogScale(false);
+    chartRef.current?.priceScale("right").applyOptions({ mode: PriceScaleMode.Normal, autoScale: true });
+  }, [canUseLogScale]);
+  useEffect(()=>{
+    if(!host.current||!series.length||!allTimes.length)return;
+    const chart=createChart(host.current,{autoSize:true,height:310,layout:{background:{color:"#fff"},textColor:"#52657a",fontFamily:"Inter, Segoe UI, sans-serif",fontSize:11},grid:{vertLines:{color:"#edf2f7"},horzLines:{color:"#e8eef5"}},crosshair:{mode:0,vertLine:{color:"#64748b",width:1,style:LineStyle.Dashed,labelBackgroundColor:"#334155"},horzLine:{color:"#94a3b8",width:1,style:LineStyle.Dotted,labelBackgroundColor:"#334155"}},rightPriceScale:{borderColor:"#dce5ee",autoScale:true,mode:logScaleRef.current?PriceScaleMode.Logarithmic:PriceScaleMode.Normal,scaleMargins:{top:.12,bottom:.12}},timeScale:{borderColor:"#dce5ee",timeVisible:true,secondsVisible:false,rightOffset:2,minBarSpacing:.5,tickMarkFormatter:visibleTimeFormatter},localization:{locale:"en-GB",timeFormatter:visibleTimeFormatter},handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:false},handleScale:{axisPressedMouseMove:{price:true,time:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}});
+    chartRef.current=chart;
+    const refs:Array<{api:ISeriesApi<"Line">;label:string;color:string;unit?:string}>=[];
+    const gapData=(rows:Array<{timestamp_ms:number;value:number}>)=>{
+      const sorted=rows.slice().sort((a,b)=>a.timestamp_ms-b.timestamp_ms);
+      const ordered=sorted.reduce<Array<{timestamp_ms:number;value:number}>>((acc,p)=>{const second=Math.floor(p.timestamp_ms/1000);if(acc.length&&Math.floor(acc[acc.length-1].timestamp_ms/1000)===second)acc[acc.length-1]=p;else acc.push(p);return acc;},[]);
+      const deltas=ordered.slice(1).map((p,i)=>p.timestamp_ms-ordered[i].timestamp_ms).filter(d=>d>0).sort((a,b)=>a-b);
+      const typical=deltas.length?deltas[Math.floor((deltas.length-1)/2)]:120000;
+      const out:Array<{time:Time; value?:number}>=[];
+      ordered.forEach((p,i)=>{if(i&&p.timestamp_ms-ordered[i-1].timestamp_ms>Math.max(120000,typical*1.5)){const missing=Math.floor((ordered[i-1].timestamp_ms+p.timestamp_ms)/2000);out.push({time:missing as Time});}out.push({time:Math.floor(p.timestamp_ms/1000) as Time,value:p.value});});
+      // Explicit whitespace anchors preserve the full requested source window.
+      // Without them fitContent() compresses a 24h request to the last 5–6h if
+      // the earlier portion contains no eligible samples. No values are filled.
+      const firstSecond=Math.floor(ordered[0].timestamp_ms/1000);
+      const lastSecond=Math.floor(ordered[ordered.length-1].timestamp_ms/1000);
+      const fromSecond=typeof windowFromMs === "number" && Number.isFinite(windowFromMs)?Math.floor(windowFromMs/1000):firstSecond;
+      const toSecond=typeof windowToMs === "number" && Number.isFinite(windowToMs)?Math.floor(windowToMs/1000):lastSecond;
+      if(fromSecond<firstSecond)out.unshift({time:fromSecond as Time});
+      if(toSecond>lastSecond)out.push({time:toSecond as Time});
+      return out;
+    };
+    const add=(title:string,color:string,rows:Array<{timestamp_ms:number;value:number}>,width:1|2,style=LineStyle.Solid,showLastValue=false,unit?:string)=>{
+      const clean=rows.filter(p=>Number.isFinite(p.timestamp_ms)&&Number.isFinite(p.value));
+      if(!clean.length)return;
+      const line=chart.addSeries(LineSeries,{title,color,lineWidth:width,lineStyle:style,priceLineVisible:false,lastValueVisible:showLastValue,crosshairMarkerVisible:showLastValue,priceFormat:{type:"custom",minMove:0.000001,formatter:(price:number)=>fmt(price,unit)}});
+      line.setData(gapData(clean));refs.push({api:line,label:title,color,unit});
+    };
+    for(const item of series){
+      if(bands.outer){
+        add(item.label+" 80% lower","#9ac4ee",item.baseline.filter(p=>typeof p.low==="number").map(p=>({timestamp_ms:p.timestamp_ms,value:p.low as number})),1,LineStyle.Dashed,false,item.unit);
+        add(item.label+" 80% upper","#9ac4ee",item.baseline.filter(p=>typeof p.high==="number").map(p=>({timestamp_ms:p.timestamp_ms,value:p.high as number})),1,LineStyle.Dashed,false,item.unit);
+      }
+      if(bands.inner){
+        add(item.label+" 50% lower","#4db6ac",item.baseline.filter(p=>typeof p.innerLow==="number").map(p=>({timestamp_ms:p.timestamp_ms,value:p.innerLow as number})),1,LineStyle.Dotted,false,item.unit);
+        add(item.label+" 50% upper","#4db6ac",item.baseline.filter(p=>typeof p.innerHigh==="number").map(p=>({timestamp_ms:p.timestamp_ms,value:p.innerHigh as number})),1,LineStyle.Dotted,false,item.unit);
+      }
+      if(bands.median)add(item.label+" median","#c026d3",item.baseline.map(p=>({timestamp_ms:p.timestamp_ms,value:p.value})),2,LineStyle.Dashed,true,item.unit);
+      if(thresholds.abovePercent!==null)add("Upper threshold","#d97706",item.baseline.map(p=>({timestamp_ms:p.timestamp_ms,value:p.value+Math.abs(p.value)*thresholds.abovePercent!/100})),1,LineStyle.LargeDashed,false,item.unit);
+      if(thresholds.belowPercent!==null)add("Lower threshold","#dc6b6b",item.baseline.map(p=>({timestamp_ms:p.timestamp_ms,value:p.value-Math.abs(p.value)*thresholds.belowPercent!/100})),1,LineStyle.LargeDashed,false,item.unit);
+      // Observed telemetry is deliberately added last so it remains visible
+      // when it overlaps the expected curve or prediction-band boundaries.
+      add(item.label,item.color,item.points,2,LineStyle.Solid,true,item.unit);
+    }
+    const savedRange=visibleRangeRef.current;
+    const previousLastTimestamp=lastDataTimestampRef.current;
+    const currentLastTimestamp=allTimes[allTimes.length-1] ?? null;
+    const wasFollowingLatest=followLatestRef.current;
+    if(savedRange){
+      try{
+        if(wasFollowingLatest && previousLastTimestamp !== null && currentLastTimestamp !== null && currentLastTimestamp > previousLastTimestamp){
+          const shiftSeconds=(currentLastTimestamp-previousLastTimestamp)/1000;
+          chart.timeScale().setVisibleRange({
+            from:(Number(savedRange.from)+shiftSeconds) as Time,
+            to:(Number(savedRange.to)+shiftSeconds) as Time,
+          });
+          followLatestRef.current=true;
+        }else{
+          chart.timeScale().setVisibleRange(savedRange);
+        }
+      }catch{chart.timeScale().fitContent();visibleRangeRef.current=null;followLatestRef.current=true;}
+    }else{
+      chart.timeScale().fitContent();
+      followLatestRef.current=true;
+    }
+    lastDataTimestampRef.current=currentLastTimestamp;
+    const updateFollowState=()=>{
+      const visible=chart.timeScale().getVisibleRange();
+      const latestSeconds=currentLastTimestamp === null ? null : currentLastTimestamp/1000;
+      followLatestRef.current=Boolean(
+        visible && latestSeconds !== null && Number(visible.to) >= latestSeconds-240,
+      );
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(updateFollowState);
+    const cross=(p:MouseEventParams<Time>)=>{if(!p?.time||!p.seriesData){setHover(null);return;}const rows=refs.map(ref=>{const d=p.seriesData.get(ref.api);return {label:ref.label,value:d && "value" in d && typeof d.value==="number"?d.value:undefined,color:ref.color,unit:ref.unit};});setHover({time:typeof p.time==="number"?p.time:0,rows});};
+    chart.subscribeCrosshairMove(cross);
+    const ro=new ResizeObserver(()=>{if(host.current)chart.resize(host.current.clientWidth,310);});ro.observe(host.current);
+    return()=>{
+      const range=chart.timeScale().getVisibleRange();
+      if(range)visibleRangeRef.current=range;
+      const latestSeconds=currentLastTimestamp === null ? null : currentLastTimestamp/1000;
+      followLatestRef.current=Boolean(
+        range && latestSeconds !== null && Number(range.to) >= latestSeconds-240,
+      );
+      lastDataTimestampRef.current=allTimes[allTimes.length-1] ?? lastDataTimestampRef.current;
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(updateFollowState);
+      ro.disconnect();chart.unsubscribeCrosshairMove(cross);chart.remove();chartRef.current=null;
+    };
+  },[series,bands,thresholds,allTimes,windowFromMs,windowToMs]);
+  const toggleLogScale = () => {
+    if (!canUseLogScale) return;
+    const next = !logScaleRef.current;
+    logScaleRef.current = next;
+    setLogScale(next);
+    chartRef.current?.priceScale("right").applyOptions({
+      mode: next ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal,
+      autoScale: true,
+    });
+  };
+  const zoom=(factor:number)=>{const c=chartRef.current,r=c?.timeScale().getVisibleRange();if(!c||!r||typeof r.from!=="number"||typeof r.to!=="number")return;const mid=(r.from+r.to)/2,half=(r.to-r.from)*factor/2;c.timeScale().setVisibleRange({from:Math.max(allTimes[0]/1000,mid-half) as Time,to:Math.min(allTimes[allTimes.length-1]/1000,mid+half) as Time});};
+  return <section className="formula-v3-pro-chart" aria-label={"Interactive line chart for "+label}>
+    <div className="formula-v3-pro-toolbar"><span className="formula-v3-z-heading">TELEMETRY · LINE SERIES · VISIBLE-RANGE AUTOSCALE</span><div className="formula-v3-chart-actions">{onNavigateWindow&&<><button type="button" onClick={()=>onNavigateWindow(-1)} title="Load the previous full source window">Earlier data</button><button type="button" disabled={!canNavigateLater} onClick={()=>onNavigateWindow(1)} title="Load the next full source window">Later data</button></>}<button type="button" onClick={()=>zoom(.65)}>Time +</button><button type="button" onClick={()=>zoom(1.55)}>Time −</button><button type="button" onClick={()=>chartRef.current?.priceScale("right").applyOptions({autoScale:true})}>Fit Y</button><button type="button" className={logScale?"is-active":""} aria-pressed={logScale} disabled={!canUseLogScale} title={canUseLogScale?"Logarithmic Y scale · equal percentage changes use equal vertical distance":"Log scale requires positive plotted values and a lower threshold below 100%"} onClick={toggleLogScale}>Log Y</button><button type="button" onClick={()=>{followLatestRef.current=true;chartRef.current?.timeScale().fitContent();}}>Reset</button></div></div>
+    <div ref={host} className="formula-v3-pro-canvas"/>
+    {hover&&<div className="formula-v3-crosshair-readout"><strong>{timeText(hover.time)} Iran</strong>{hover.rows.map(row=><span key={row.label}><i style={{display:"inline-block",width:7,height:7,borderRadius:8,background:row.color,marginRight:5}}/>{row.label} <b>{fmt(row.value,row.unit)}</b></span>)}</div>}
+    <small className="formula-v3-pro-foot">{allTimes.length.toLocaleString("en-US")} timestamps · {span>0?(span/3600000).toFixed(2)+" hours loaded":"single timestamp"} · no candle aggregation · line gaps preserved · wheel/pinch zoom · drag pan</small>
+  </section>;
+}

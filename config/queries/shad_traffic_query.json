@@ -1,0 +1,18 @@
+{
+  "from": "now-15m",
+  "to": "now",
+  "queries": [
+    {
+      "refId": "A",
+      "datasource": {
+        "type": "mysql",
+        "uid": "32DK0lc4z"
+      },
+      "rawSql": "SELECT clock*1000, value as 'Shad-Traffic' FROM zabbix.history_uint WHERE itemid = '771910' ORDER BY clock DESC LIMIT 10",
+      "format": "table",
+      "rawQuery": true,
+      "maxDataPoints": 50,
+      "intervalMs": 120000
+    }
+  ]
+}

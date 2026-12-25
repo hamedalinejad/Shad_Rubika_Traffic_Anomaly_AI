@@ -1,0 +1,78 @@
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/InterVariable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --line: #e2e8f0;
+  --bg: #f4f7fb;
+  --surface: #ffffff;
+  --accent: #2563eb;
+  --accent-2: #0891b2;
+  --good: #059669;
+  --warn: #d97706;
+  --bad: #dc2626;
+  --glow-blue: rgba(37, 99, 235, 0.08);
+  --glow-cyan: rgba(8, 145, 178, 0.06);
+  --font: Inter, "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--font);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html, body, #root { min-height: 100%; width: 100%; }
+body {
+  margin: 0;
+  min-width: 320px;
+  color: var(--ink);
+  font-family: var(--font);
+  background: var(--bg);
+  overflow-x: hidden;
+}
+
+/* Soft ambient glow — light mode */
+body::before,
+body::after {
+  content: "";
+  position: fixed;
+  inset: auto;
+  width: 50vw;
+  height: 50vw;
+  max-width: 640px;
+  max-height: 640px;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 0;
+  filter: blur(48px);
+  opacity: 0.7;
+  animation: ambient-drift 24s ease-in-out infinite alternate;
+}
+body::before {
+  top: -16vw;
+  left: -10vw;
+  background: radial-gradient(circle, var(--glow-blue), transparent 70%);
+}
+body::after {
+  right: -12vw;
+  bottom: -18vw;
+  background: radial-gradient(circle, var(--glow-cyan), transparent 70%);
+  animation-delay: -9s;
+  animation-duration: 30s;
+}
+@keyframes ambient-drift {
+  0% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(2%, 3%) scale(1.04); }
+  100% { transform: translate(-1%, 1%) scale(0.98); }
+}
+
+#root { position: relative; z-index: 1; }
+* { box-sizing: border-box; }
+button, input, select, textarea { font: inherit; }

@@ -1,0 +1,364 @@
+# Embedded Python may exclude the script directory and installed packages.
+import sys, sysconfig
+from pathlib import Path
+for directory in (str(Path(__file__).resolve().parent), sysconfig.get_path("purelib")):
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+
+"""Local single-signal shadow forecasts and daily head fine-tuning."""
+import argparse, shutil, uuid, math
+from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import sqlite3
+import time
+import traceback
+from pathlib import Path
+
+from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, read_graph_revision_token
+from collector_v4.grid import STEP_MS as STEP, DAY_MS, canonical_rows_by_time, due_slot, is_current
+from ai_engine.generation_lock import generation_lock
+from ai_engine.foundation import torch, Family, REPOS, H, CONTEXT
+from offline import WEIGHTS
+from ai_engine.durable import publish_head as publish, replace as durable_replace, head_event
+
+
+def prepare(rows, now, *, context=None):
+    points = canonical_rows_by_time(rows, model_time=True)
+    points = [p for p in points if p['timestamp_ms'] <= min(now,due_slot(now)+STEP)]
+    if not points or not is_current(points[-1]['timestamp_ms'], now):
+        raise ValueError('Waiting for current data')
+    t = torch.tensor([p['timestamp_ms'] for p in points])
+    y = torch.tensor([float(p['value']) for p in points], dtype=torch.float32)
+    valid = torch.isfinite(y) & (y >= 0)
+    from ai_engine.normal_context import build_context
+    guard = context or build_context(t.tolist(), (p['value'] for p in points))
+    context = torch.tensor(guard.clean,dtype=y.dtype)
+    grid = torch.full((CONTEXT,), float("nan"))
+    offsets = (t[-1]-t)//STEP
+    ok = valid & (offsets < CONTEXT)
+    grid[CONTEXT-1-offsets[ok]] = context[ok]
+    if grid.isnan().sum() > 8 or grid[-16:].isnan().any():
+        raise ValueError('Waiting for 768 slots (max 8 gaps, last 16 complete)')
+    size = CONTEXT+H
+    windows = None
+    if len(y) >= size:
+        good = (t[size-1:]-t[:len(y)-size+1] == STEP*(size-1))
+        if not valid.all():
+            good &= valid.unfold(0, size, 1).all(1)
+        # Reserve chronologically latest, disjoint target intervals for selection.
+        # Include the exact upcoming two-minute slot in each available prior week.
+        starts = torch.where(good)[0].tolist()
+        if starts:
+            timestamps = t.tolist()
+            by_origin = {timestamps[i+CONTEXT-1]: i for i in starts}
+            anchor = int(t[-1])
+            weekly = [by_origin[anchor-w*7*DAY_MS] for w in range(1,7)
+                      if anchor-w*7*DAY_MS in by_origin]
+            nonoverlap = []
+            for i in reversed(starts):
+                if any(abs(i-w)<H for w in weekly):
+                    continue
+                if not nonoverlap or nonoverlap[-1]-i >= H:
+                    nonoverlap.append(i)
+            pool = sorted(nonoverlap + weekly)
+            if len(pool) >= 16:
+                count = min(160, len(pool), max(16, 3*int(len(pool)**.5)))
+                reserve = min(36, max(8, count//4))
+                recent = min(count-reserve-len(weekly), max(0, count//5))
+                tail = max(reserve, reserve+recent)
+                chosen = set(pool[-tail:]).union(weekly)
+                candidates = [i for i in pool if i not in chosen]
+                remaining = count-len(chosen)
+                if remaining > 0:
+                    idx = torch.linspace(0,len(candidates)-1,remaining).round().long().tolist()
+                    chosen.update(candidates[j] for j in idx)
+                indexes = torch.tensor(sorted(chosen), dtype=torch.long)
+                samples = y.unfold(0, size, 1)[indexes]
+                samples[:, :CONTEXT] = context.unfold(0,size,1)[indexes,:CONTEXT]
+                # The cutoff precedes early stopping and the entire reserved block,
+                # even if only a subset of the reserve is fresh at fit time.
+                fit_count = len(indexes)-reserve
+                stop_n = min(16, max(2, fit_count//6))
+                cutoff = int(t[indexes[fit_count-stop_n-1]+size-1])
+                weights = torch.tensor([[guard.weight(timestamps[i+CONTEXT+j], cutoff)
+                                         for j in range(H)] for i in indexes.tolist()])
+                windows = (samples, t[indexes+CONTEXT], reserve, weights)
+    return int(t[-1]), grid[None], windows
+
+
+def restore(model, path):
+    for filename in ('head.pt', 'head.previous.pt'):
+        checkpoint = path / filename
+        if not checkpoint.exists():
+            continue
+        try:
+            state = torch.load(checkpoint, weights_only=True, map_location='cpu')
+            info = state['info']
+            if not isinstance(info, dict) or not isinstance(info.get('trained'), int):
+                raise ValueError('Missing training timestamp')
+            if not all(torch.isfinite(t).all() for t in state['head'].values()):
+                raise ValueError('Invalid head weights')
+            model.head.load_state_dict(state['head'], strict=True)
+            return info, filename
+        except Exception as exc:
+            print('Checkpoint rejected', checkpoint, str(exc)[:160], flush=True)
+    model.head.load_state_dict(model.base)
+    return {}, 'base'
+
+
+def fit(model, path, prepared, now):
+    origin, x, windows = prepared
+    prior, source = restore(model, path)
+    samples, target_starts, reserve, protected = windows
+    fresh = int((target_starts[-reserve:] > int(prior.get("training_end",0))).sum())
+    if fresh < 8:
+        return prior
+    started = time.monotonic()
+    info = model.train_head(samples, fresh, protected)
+    info.update(fit_seconds=round(time.monotonic()-started, 3), fresh_windows=fresh)
+    retained = info["selected"] == "previous" and prior.get("version")
+    info.update(trained=now, training_end=origin, policy=6,
+                version=prior["version"] if retained else uuid.uuid4().hex)
+    json.dumps(info, allow_nan=False)
+    tmp = path / 'head.tmp'
+    torch.save(dict(head=model.snapshot(), info=info), tmp)
+    candidate = torch.load(tmp, weights_only=True, map_location='cpu')
+    model.head.load_state_dict(candidate['head'], strict=True)
+    if not all(torch.isfinite(t).all() for t in candidate['head'].values()):
+        raise ValueError('Nonfinite checkpoint')
+    with torch.no_grad():
+        model.predict(x)
+    if source == 'head.pt':
+        shutil.copyfile(path/'head.pt', path/'previous.tmp')
+        durable_replace(path/'previous.tmp', path/'head.previous.pt')
+    durable_replace(tmp, path/'head.pt')
+    return info
+
+
+def fit_private(name, path, prepared, now):
+    # The live Family is shared across signals. Never mutate it from this thread.
+    with generation_lock(path.parents[2]/"training_queue",wait_seconds=3600):
+        from ai_engine.adaptive import memory_guard
+        memory_guard()
+        return fit(Family(name, WEIGHTS), path, prepared, now)
+
+
+class TrainingQueue:
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.jobs = {}
+        self.retry = {}
+
+    def poll(self):
+        for path, job in list(self.jobs.items()):
+            if job.done():
+                del self.jobs[path]
+                try:
+                    job.result()
+                    self.retry.pop(path, None)
+                except Exception:
+                    traceback.print_exc()
+                    head_event(path,'training_failed',{'retry_seconds':900})
+                    self.retry[path] = time.monotonic() + 900
+
+    def schedule(self, name, path, prepared, now):
+        if path not in self.jobs and time.monotonic() >= self.retry.get(path, 0):
+            self.jobs[path] = self.pool.submit(fit_private, name, path, prepared, now)
+
+
+def archive(path, origin, now, preds, version, observations, *, context=None, shadow=None, residual=None):
+    if len(preds) != H or any(len(row) != 5 or not all(math.isfinite(v) for v in row)
+                               or row != sorted(row) for row in preds):
+        raise ValueError('Invalid forecast shape or quantiles')
+    with closing(sqlite3.connect(path/'history.db')) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS forecasts(t INTEGER PRIMARY KEY,lo REAL,l REAL,m REAL,u REAL,hi REAL)')
+        db.execute('''CREATE TABLE IF NOT EXISTS horizons(
+            origin INTEGER, target INTEGER, step INTEGER, version TEXT, generated INTEGER,
+            lo REAL,l REAL,m REAL,u REAL,hi REAL, PRIMARY KEY(origin,step,version))''')
+        db.executemany('INSERT OR IGNORE INTO horizons VALUES(?,?,?,?,?,?,?,?,?,?)',
+                       [(origin, origin+i*STEP, i, version, now, *row)
+                        for i, row in enumerate(preds, 1)])
+        if residual is not None:
+            db.execute('''CREATE TABLE IF NOT EXISTS residual_shadow(
+                origin INTEGER, target INTEGER, step INTEGER, version TEXT, generated INTEGER,
+                lo REAL,l REAL,m REAL,u REAL,hi REAL, PRIMARY KEY(origin,step,version))''')
+            db.executemany('INSERT OR IGNORE INTO residual_shadow VALUES(?,?,?,?,?,?,?,?,?,?)',
+                           [(origin, origin+i*STEP, i, version, now, *row)
+                            for i, row in enumerate(residual, 1)])
+            db.execute('DELETE FROM residual_shadow WHERE origin < ?', (origin-100*DAY_MS,))
+        previous = db.execute('SELECT MAX(t) FROM forecasts').fetchone()[0]
+        first=db.execute('INSERT OR IGNORE INTO forecasts VALUES(?,?,?,?,?,?)', (origin+STEP,*preds[0])).rowcount
+        db.execute('DELETE FROM forecasts WHERE t < ?', (origin-100*DAY_MS,))
+        db.execute('DELETE FROM horizons WHERE origin < ?', (origin-100*DAY_MS,))
+    if first:
+        if previous is not None and previous < origin:
+            head_event(path, 'forecast_gap', {'first_missing_ms': previous + STEP,
+                       'last_missing_ms': origin, 'slots': (origin - previous) // STEP})
+        from ai_engine.band_evidence import record
+        record(path.parents[3],path.parent.name,path.name,origin,version,preds[0],observations,
+               context=context, shadow=shadow, residual_shadow=residual[0][2] if residual else None)
+
+
+def weekly_inputs(context, origin):
+    """Build once per signal. Each residual uses a prior-issued weekly estimate."""
+    from ai_engine.legacy_context import normal_context
+    raw = context.raw
+    clean = dict(zip(raw, context.clean, strict=True))
+    legacy, _ = normal_context(raw, (math.expm1(x) for x in raw.values()))
+    legacy = dict(zip(raw, legacy))
+    times = range(origin-(CONTEXT-1)*STEP, origin+STEP, STEP)
+    old_grid = torch.tensor([[legacy.get(t, math.nan) for t in times]], dtype=torch.float32)
+    future = [context.weekly(origin, origin+i*STEP) for i in range(1, H+1)]
+    if any(p.matches < 2 or p.confidence < .4 for p in future):
+        return old_grid, future, None
+    residuals = []
+    for t in times:
+        p = context.weekly(t-STEP) if t in clean and t-STEP in raw else None
+        residuals.append(math.log1p(clean[t])-p.expected if p and p.matches >= 2 else math.nan)
+    grid = torch.tensor([residuals], dtype=torch.float32)
+    if grid.isnan().sum() > 8 or grid[:, -16:].isnan().any():
+        return old_grid, future, None
+    return old_grid, future, grid
+
+
+def _forecast(model, x, inputs, guarded):
+    preds = model.predict(x)[0].T
+    if inputs is None:
+        return preds.tolist(), None, None
+    legacy, future, residual = inputs
+    # A bounded, horizon-dependent shift preserves quantile order. The
+    # experimental signed residual forecast is never fed to the live learner.
+    if not guarded:
+        for i, p in enumerate(future):
+            if p.confidence >= .6 and p.matches >= 2 and p.agreement >= .6:
+                center = math.log1p(float(preds[i, 2]))
+                limit = .015+.004*i
+                shift = .5*p.confidence*max(-limit, min(limit, p.expected-center))
+                preds[i] = torch.expm1(torch.log1p(preds[i])+shift).clamp_min(0)
+    old_mid = alternative = None
+    try:
+        old_mid = float(model.predict(legacy)[0, 2, 0])
+        if residual is not None:
+            z = model.predict(residual, signed=True)[0].T
+            expected = torch.tensor([p.expected for p in future])[:, None]
+            restored = torch.expm1(z+expected).clamp_min(0)
+            if torch.isfinite(restored).all():
+                alternative = restored.tolist()
+    except (ValueError, RuntimeError, OverflowError) as exc:
+        print("Foundation shadow unavailable", model.name, str(exc)[:120], flush=True)
+    return preds.tolist(), old_mid, alternative
+
+
+def process(model, path, prepared, now, force=False, queue=None, actual=None, observations=(),
+            *, context=None, inputs=None):
+    origin, x, windows = prepared
+    info, source = restore(model, path)
+    duration = DAY_MS
+    if actual is not None:
+        from ai_engine.adaptive import interval
+        duration = interval(path.parents[3],path.parent.name,model.name,
+                            "adaptive6:" + str(info.get("version") or info.get("trained", "base")))
+    due = (windows is not None and (force or info.get("policy") != 6 or now-info.get("trained", 0) >= duration)
+           and int((windows[1][-windows[2]:] > int(info.get("training_end",0))).sum()) >= 8)
+    if due and (queue is None or force):
+        info = fit(model, path, prepared, now)
+        source = 'head.pt'
+    with torch.no_grad():
+        preds, shadow, residual = _forecast(model, x, inputs, context is not None and origin in context.blocked)
+    version = "adaptive6:" + str(info.get('version') or info.get('trained', 'base'))
+    if actual is not None:
+        from ai_engine.adaptive import calibrate
+        preds = calibrate(path.parents[3],path.parent.name,model.name,origin,version,preds,actual,
+                          info.get("trained"),bool(due or (queue and path in queue.jobs)),context=context)
+    archive(path, origin, int(time.time()*1000), preds, version, observations,
+            context=context, shadow=shadow, residual=residual)
+    if due and queue is not None and not force:
+        queue.schedule(model.name, path, prepared, now)
+    return dict(status='ready', origin=origin, info=info, future=preds, updated=now,
+                checkpoint=source, version=version, residual_shadow=residual, legacy_input_mid=shadow,
+                training=bool(queue and path in queue.jobs),
+                training_failed=bool(queue and path in queue.retry))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--once', action='store_true')
+    parser.add_argument('--train', action='store_true', help='Force a single training and prediction pass')
+    parser.add_argument('--root', type=Path, default=ROOT)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    out = root/'data/foundation'
+    torch.set_num_threads(2)
+    print("Toto 2.0 + Chronos-3 Mini |", sys.executable, "|", WEIGHTS, flush=True)
+    messages = {}
+    models, done = {}, {}
+    queue = None if args.train or args.once else TrainingQueue()
+    with generation_lock(out):
+        while True:
+            if queue:
+                queue.poll()
+            failed = False
+            try:
+                registry = load_v4_registry(root)
+            except Exception as exc:
+                print("Registry unavailable", type(exc).__name__,flush=True)
+                if args.once or args.train:
+                    return 1
+                time.sleep(15)
+                continue
+            for sid, graph in registry.items():
+                now = int(time.time()*1000)
+                try:
+                    sig = (read_graph_revision_token(graph, project_root=root), due_slot(now))
+                    if sig[0] and done.get(sid) == sig:
+                        continue
+                    rows, _ = read_graph_points(graph, project_root=root, lower_ms=now-51*DAY_MS, now_ms=now)
+                    rows = [r for r in rows if math.isfinite(float(r["value"])) and float(r["value"]) >= 0]
+                    observations = [r for r in canonical_rows_by_time(rows, model_time=True)
+                                    if r['timestamp_ms'] <= min(now,due_slot(now)+STEP)]
+                    from ai_engine.normal_context import build_context
+                    context = build_context((r["timestamp_ms"] for r in observations),
+                                            (r["value"] for r in observations))
+                    prepared = prepare(rows, now, context=context)
+                    inputs = weekly_inputs(context, prepared[0])
+                    actual = {int(r["timestamp_ms"]):float(r["value"]) for r in observations
+                              if r["timestamp_ms"]<=prepared[0]}
+                except Exception as exc:
+                    if messages.get(sid) != str(exc):
+                        print(sid, str(exc)[:240], flush=True)
+                        for name in REPOS:
+                            head_event(out/sid/name, 'source_unavailable', str(exc)[:180])
+                        messages[sid] = str(exc)
+                    for name in REPOS:
+                        path = out/sid/name
+                        publish(path/'status.json', dict(status=str(exc)[:180], updated=now))
+                    failed = True
+                    continue
+                messages.pop(sid, None)
+                success = True
+                for name in REPOS:
+                    path = out/sid/name
+                    try:
+                        path.mkdir(parents=True, exist_ok=True)
+                        if name not in models:
+                            models[name] = Family(name, WEIGHTS)
+                        status = process(models[name], path, prepared, now, args.train, queue, actual, observations,
+                                         context=context, inputs=inputs)
+                        print(sid, name, status['origin'], status['checkpoint'], flush=True)
+                    except Exception as exc:
+                        traceback.print_exc()
+                        status = dict(status=f'{type(exc).__name__}: {exc}'[:180], updated=now)
+                        failed, success = True, False
+                    if not publish(path/'status.json', status):
+                        failed, success = True, False
+                if success:
+                    done[sid] = sig
+            if args.once or args.train:
+                return int(failed)
+            time.sleep(15)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

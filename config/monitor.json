@@ -1,0 +1,9 @@
+{
+  "history_weeks": 8,
+  "minimum_weeks": 3,
+  "target_coverage": 0.99,
+  "calibration_days": 7,
+  "minimum_half_width_pct": 1.5,
+  "sustained_slots": 10,
+  "forecast_slots": 10
+}

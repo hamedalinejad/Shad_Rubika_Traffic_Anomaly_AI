@@ -1,0 +1,10 @@
+.formula-v3-analysis .compare-bar{display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding:13px 15px;background:#f1f6fb;border:1px solid #cbdbea;border-radius:12px;color:#17354b;font-size:12px}
+.compare-bar button{border:1px solid #b6cede;background:white;color:#143850;cursor:pointer;padding:6px 11px;font:inherit;border-radius:7px;min-height:34px}
+.compare-bar button:hover,.compare-bar button:focus-visible{border-color:#087c9d;background:#e2f6ff}
+.compare-bar button[aria-pressed=true]{color:#fff;background:#095b78;border-color:#095b78}
+.compare-bar span{border-inline-start:1px solid #b6cede;padding-inline-start:12px;margin-inline-start:6px}
+.compare-bar small{flex-basis:100%;font-size:11px;color:#425f73}
+.formula-v3-analysis .event-comparison table{font-variant-numeric:tabular-nums;min-width:590px;width:100%;text-align:center}
+.event-comparison tbody tr:hover{background:#e9f6ff}
+.formula-v3-analysis .event-comparison>div{overflow:auto}
+@media(max-width:700px){.compare-bar span{flex-basis:100%;border:0;padding:0}.compare-bar button{flex:auto}}

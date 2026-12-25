@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from collector_v4.baseline_source import ROOT, load_v4_registry, latest_eligible_timestamp_ms, read_graph_points
+
+SERIES = ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS")
+DAY_MS = 86_400_000
+GRID_MS = 120_000
+
+
+def _dashboard_asset() -> dict[str, Any]:
+    path = ROOT / "Other-Data" / "grafana-rubika.json"
+    if not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _canonical(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from collector_v4.grid import canonical_rows_by_time
+    return canonical_rows_by_time(rows, model_time=False)
+
+
+def _panel_map(dashboard: dict[str, Any], by_item: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    panels: list[dict[str, Any]] = []
+    elements = ((dashboard.get("spec") or {}).get("elements") or {})
+    for key, wrapper in elements.items() if isinstance(elements, dict) else []:
+        spec = (wrapper or {}).get("spec") or {}
+        queries = (((spec.get("data") or {}).get("spec") or {}).get("queries") or [])
+        series = []
+        for query_wrapper in queries:
+            query_spec = (query_wrapper or {}).get("spec") or {}
+            query = query_spec.get("query") or {}
+            sql = str((query.get("spec") or {}).get("rawSql") or "")
+            match = re.search(r"\bitemid\s*=\s*['\"]?(\d+)['\"]?", sql, re.I)
+            if not match:
+                continue
+            itemid = match.group(1)
+            graph = by_item.get(itemid)
+            if not graph:
+                continue
+            series.append({"series_id": graph["series_id"], "itemid": itemid,
+                           "label": graph.get("value_alias") or graph.get("display_name") or graph["series_id"]})
+        if not series:
+            continue
+        try:
+            panel_id = int(spec.get("id"))
+        except (TypeError, ValueError):
+            found = re.search(r"panel-(\d+)", str(key))
+            panel_id = int(found.group(1)) if found else len(panels) + 1
+        viz = spec.get("vizConfig") if isinstance(spec.get("vizConfig"), dict) else {}
+        panels.append({"panel_id": panel_id, "title": str(spec.get("title") or "Shad / Rubika"),
+                       "viz_type": str(viz.get("group") or "timeseries"), "series": series})
+    if not panels:
+        panels = [
+            {"panel_id": 1, "title": "Shad / Rubika Traffic", "viz_type": "timeseries",
+             "series": [{"series_id": "SHAD_RUBIKA_TRAFFIC", "itemid": by_item.get("771910", {}).get("itemid", "771910"), "label": "Traffic"}]},
+            {"panel_id": 2, "title": "Shad / Rubika Sessions", "viz_type": "timeseries",
+             "series": [{"series_id": "SHAD_RUBIKA_SESSIONS", "itemid": by_item.get("771818", {}).get("itemid", "771818"), "label": "Sessions"}]},
+        ]
+    return sorted(panels, key=lambda row: row["panel_id"])
+
+
+def api_source_dashboard(source: str, limit: int = 180, from_ms: int | None = None, to_ms: int | None = None,
+                         *, follow_latest: bool = False, window_hours: float = 24.0) -> dict[str, Any]:
+    if source not in {"shad-rubika", "shad", "rubika"}:
+        return {"status": "unavailable", "error": "Only Shad/Rubika is supported in this release.", "panels": []}
+    try:
+        limit = max(1, min(int(limit), 10_000))
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        registry = load_v4_registry(ROOT)
+        if set(SERIES) - set(registry):
+            raise RuntimeError("Collector V4 registry must define both Shad/Rubika Traffic and Sessions")
+        latest_by_series = {sid: latest_eligible_timestamp_ms(registry[sid], project_root=ROOT, now_ms=now_ms) for sid in SERIES}
+        latest_values = [v for v in latest_by_series.values() if isinstance(v, int) and v > 0]
+        latest = max(latest_values) if latest_values else None
+        if follow_latest:
+            if from_ms is not None or to_ms is not None:
+                raise ValueError("follow_latest cannot be combined with from_ms/to_ms")
+            if not math.isfinite(float(window_hours)) or not 0.25 <= float(window_hours) <= 168:
+                raise ValueError("window_hours must be between 0.25 and 168")
+            to_ms = latest if latest else now_ms
+            from_ms = int(to_ms - float(window_hours) * 3_600_000)
+        else:
+            from_ms = int(from_ms if from_ms is not None else now_ms - DAY_MS)
+            to_ms = int(to_ms if to_ms is not None else now_ms)
+        if from_ms <= 0 or to_ms <= from_ms or to_ms > now_ms + 120_000:
+            raise ValueError("invalid Shad/Rubika time range")
+        if to_ms - from_ms > 7 * 86_400_000:
+            raise ValueError("A single Shad/Rubika chart window cannot exceed seven days")
+        previous_by_series = {sid: latest_eligible_timestamp_ms(registry[sid], project_root=ROOT, now_ms=now_ms, before_ms=int(from_ms)) for sid in SERIES}
+        previous_candidates = [v for v in previous_by_series.values() if isinstance(v, int) and v > 0]
+        previous_latest = max(previous_candidates) if previous_candidates else None
+    except Exception as exc:
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "panels": []}
+
+    series_results: dict[str, dict[str, Any]] = {}
+    for sid in SERIES:
+        graph = registry[sid]
+        try:
+            rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=from_ms, upper_ms=to_ms, now_ms=now_ms)
+            canonical = _canonical(rows)
+            points = [{
+                "timestamp_ms": int(r["timestamp_ms"]),
+                "baseline_slot_timestamp_ms": int(r.get("baseline_slot_timestamp_ms") or r["timestamp_ms"]),
+                "baseline_slot_offset_ms": int(r.get("baseline_slot_offset_ms") or 0),
+                "value": float(r["value"]),
+                "grid_status": str(r.get("source_quality") or "unknown"),
+                "source_lag_seconds": r.get("source_lag_seconds"),
+            } for r in canonical]
+            series_results[sid] = {
+                "series_id": sid, "itemid": str(graph.get("itemid") or ""),
+                "label": str(graph.get("display_name") or sid), "enabled": True,
+                "status": "ready" if points else "no_data",
+                "reason": None if points else "No eligible Collector V4 points in the selected window.",
+                "source": "collector_v4_hot_cold_sqlite", "semantic": graph.get("semantic"),
+                "unit": graph.get("unit"), "points": points, "source_audit": audit,
+            }
+        except Exception as exc:
+            series_results[sid] = {"series_id": sid, "itemid": str(graph.get("itemid") or ""),
+                "label": str(graph.get("display_name") or sid), "enabled": True, "status": "source_unavailable",
+                "reason": f"{type(exc).__name__}: {exc}", "source": "collector_v4_hot_cold_sqlite",
+                "semantic": graph.get("semantic"), "unit": graph.get("unit"), "points": []}
+
+    by_item = {str(graph.get("itemid")): graph for graph in registry.values()}
+    panels = _panel_map(_dashboard_asset(), by_item)
+    output_panels = []
+    for panel in panels:
+        entries = []
+        for item in panel["series"]:
+            sid = item["series_id"]
+            entries.append({**series_results[sid], "label": item.get("label") or series_results[sid]["label"]})
+        output_panels.append({**panel, "series": entries})
+    ready = sum(1 for item in series_results.values() if item["status"] == "ready")
+    return {
+        "status": "ok", "dashboard_title": "Shad / Rubika", "dashboard_name": "collector-v4-native",
+        "panel_count": len(output_panels), "raw_query_count": len(SERIES),
+        "unique_series_count": len(SERIES), "registry_series_count": len(SERIES),
+        "ready_series_count": ready, "point_limit_per_series": limit,
+        "data_source": "collector_v4_hot_cold_sqlite",
+        "time_window": {"from_ms": from_ms, "to_ms": to_ms, "duration_ms": to_ms-from_ms,
+                        "follow_latest": bool(follow_latest), "anchor_timestamp_ms": latest if follow_latest else None,
+                        "latest_data_timestamp_ms": latest, "latest_data_by_series": latest_by_series,
+                        "latest_data_errors": {}, "previous_data_timestamp_ms": previous_latest,
+                        "previous_data_by_series": previous_by_series},
+        "panels": output_panels,
+    }
+
+
+def _downsample(points: list[dict[str, Any]], maximum_points: int = 1800) -> list[dict[str, Any]]:
+    maximum = max(4, min(int(maximum_points), 5000))
+    if len(points) <= maximum:
+        return points
+    buckets = max(1, (maximum - 2) // 2)
+    selected = {0, len(points)-1}
+    for i in range(buckets):
+        start = int(i * len(points) / buckets)
+        end = min(len(points), max(start+1, int((i+1)*len(points)/buckets)))
+        selected.add(min(range(start,end), key=lambda j: points[j]["value"]))
+        selected.add(max(range(start,end), key=lambda j: points[j]["value"]))
+    return [points[i] for i in sorted(selected)]
+
+
+def api_source_dashboard_overview(source: str, days: int = 90, maximum_points: int = 1800) -> dict[str, Any]:
+    if source not in {"shad-rubika", "shad", "rubika"}:
+        return {"status": "unavailable", "error": "overview_not_supported_for_source", "series": []}
+    try:
+        days = max(1, min(int(days), 100))
+        maximum_points = max(100, min(int(maximum_points), 5000))
+    except (TypeError, ValueError, OverflowError):
+        return {"status": "error", "error": "days and maximum_points must be integers", "series": []}
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    lower_ms = now_ms - days * DAY_MS
+    registry = load_v4_registry(ROOT)
+    output = []
+    for sid in SERIES:
+        graph = registry.get(sid)
+        if not graph:
+            output.append({"series_id": sid, "label": sid, "status": "unregistered", "points": []})
+            continue
+        try:
+            rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=lower_ms, upper_ms=now_ms, now_ms=now_ms)
+            canonical = _canonical(rows)
+            exact = [{"timestamp_ms": int(r["timestamp_ms"]), "value": float(r["value"])} for r in canonical if math.isfinite(float(r["value"]))]
+            sampled = _downsample(exact, maximum_points)
+            output.append({"series_id": sid, "label": str(graph.get("display_name") or sid),
+                "status": "ready" if exact else "no_data", "reason": None if exact else "No eligible Collector V4 samples exist.",
+                "source": "collector_v4_hot_cold_sqlite", "raw_unique_slots": len(exact),
+                "latest_timestamp_ms": int(exact[-1]["timestamp_ms"]) if exact else None,
+                "overview_points": len(sampled), "downsample_method": "time_bucket_min_max_preserving",
+                "points": sampled, "source_audit": audit})
+        except Exception as exc:
+            output.append({"series_id": sid, "label": str(graph.get("display_name") or sid),
+                "status": "unavailable", "reason": f"{type(exc).__name__}: {exc}",
+                "source": "collector_v4_hot_cold_sqlite", "points": []})
+    latest = [int(x["latest_timestamp_ms"]) for x in output if isinstance(x.get("latest_timestamp_ms"), int)]
+    return {"status": "ok", "source": "collector_v4_hot_cold_sqlite", "days": days,
+            "window_start_ms": lower_ms, "window_end_ms": now_ms,
+            "latest_data_timestamp_ms": max(latest) if latest else None,
+            "maximum_points_per_series": maximum_points, "series": output,
+            "note": "Overview is navigation-only; model inputs always use exact Collector V4 observations."}

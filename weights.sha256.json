@@ -1,0 +1,6 @@
+{
+  "Datadog/Toto-2.0-22m/model.safetensors": "9cd503d82df3aa71747862688f47a31c1d0a4b80f898df6e046189016eaa21dd",
+  "Datadog/Toto-2.0-22m/config.json": "abeaf0fcd54aaac66757fde69ec3ddb4d3bfdcf96e0c8f767aefd03ab4c9e8d9",
+  "amazon/chronos-3-mini/model.safetensors": "dc42c2b3f18cfac3838af76fc325a54a88ddf44b170268a80f719b133504ca4c",
+  "amazon/chronos-3-mini/config.json": "3cef5aa4c2a8621292c12b2918b43a817a303efca30af38859726c4245a7b014"
+}

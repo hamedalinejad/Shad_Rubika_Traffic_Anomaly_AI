@@ -1,0 +1,322 @@
+{
+  "source": "synthetic",
+  "target_coverage_pct": 99.0,
+  "days": 7,
+  "series": {
+    "SHAD_RUBIKA_TRAFFIC": {
+      "scored": 5040,
+      "outside": 78,
+      "coverage": 98.45238095238095,
+      "missing": 0,
+      "paired": 5039,
+      "wape": 1.1617841593964708,
+      "naive_wape": 1.191122540711332,
+      "width_pct": 6.657168887545927,
+      "excursions": 57,
+      "multi_slot": 9,
+      "sustained": 1,
+      "by_local_day": {
+        "2026-12-14 Mon": {
+          "scored": 360,
+          "outside": 3,
+          "coverage": 99.16666666666667,
+          "missing": 0,
+          "paired": 359,
+          "wape": 1.0188785750702611,
+          "naive_wape": 1.0209021876121998,
+          "width_pct": 6.385412175016031
+        },
+        "2026-12-15 Tue": {
+          "scored": 720,
+          "outside": 6,
+          "coverage": 99.16666666666667,
+          "missing": 0,
+          "paired": 719,
+          "wape": 1.0222546536531238,
+          "naive_wape": 1.1334411320393907,
+          "width_pct": 6.917034955364751
+        },
+        "2026-12-16 Wed": {
+          "scored": 720,
+          "outside": 8,
+          "coverage": 98.88888888888889,
+          "missing": 0,
+          "paired": 719,
+          "wape": 1.035556603192099,
+          "naive_wape": 1.140067591252251,
+          "width_pct": 6.761213204722078
+        },
+        "2026-12-17 Thu": {
+          "scored": 720,
+          "outside": 16,
+          "coverage": 97.77777777777777,
+          "missing": 0,
+          "paired": 719,
+          "wape": 1.0719248209568968,
+          "naive_wape": 1.126942322810407,
+          "width_pct": 6.796111725837576
+        },
+        "2026-12-18 Fri": {
+          "scored": 720,
+          "outside": 8,
+          "coverage": 98.88888888888889,
+          "missing": 0,
+          "paired": 719,
+          "wape": 1.0210064819550093,
+          "naive_wape": 1.089174165035191,
+          "width_pct": 6.336221274727972
+        },
+        "2026-12-19 Sat": {
+          "scored": 720,
+          "outside": 10,
+          "coverage": 98.61111111111111,
+          "missing": 0,
+          "paired": 719,
+          "wape": 1.0511110489433217,
+          "naive_wape": 1.1126287259839411,
+          "width_pct": 6.500935694273118
+        },
+        "2026-12-20 Sun": {
+          "scored": 720,
+          "outside": 6,
+          "coverage": 99.16666666666667,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.9597045835998587,
+          "naive_wape": 1.0565799648198653,
+          "width_pct": 6.439272846251066
+        },
+        "2026-12-21 Mon": {
+          "scored": 360,
+          "outside": 21,
+          "coverage": 94.16666666666667,
+          "missing": 0,
+          "paired": 359,
+          "wape": 2.884557546455625,
+          "naive_wape": 2.1509465422519614,
+          "width_pct": 7.221230044831208
+        }
+      },
+      "end_ms": 1797841740000,
+      "without_injected_events": {
+        "scored": 5040,
+        "outside": 60,
+        "coverage": 98.80952380952381,
+        "missing": 0,
+        "paired": 5039,
+        "wape": 1.0251163906633767,
+        "naive_wape": 1.1349240106962852,
+        "width_pct": 6.6493474889844
+      },
+      "injected_events": [
+        {
+          "start": 1797814260000,
+          "side": "above",
+          "count": 10,
+          "end": "returned",
+          "returned": 1797815460000,
+          "peak": 17981244891.192863,
+          "peak_t": 1797814500000,
+          "kind": "sustained",
+          "last": 1797815340000
+        },
+        {
+          "start": 1797821460000,
+          "side": "below",
+          "count": 1,
+          "end": "returned",
+          "returned": 1797821580000,
+          "peak": 21071195462.61461,
+          "peak_t": 1797821460000,
+          "kind": "restored",
+          "last": 1797821460000
+        },
+        {
+          "start": 1797831540000,
+          "side": "above",
+          "count": 4,
+          "end": "returned",
+          "returned": 1797832020000,
+          "peak": 45178849271.328896,
+          "peak_t": 1797831900000,
+          "kind": "excursion",
+          "last": 1797831900000
+        },
+        {
+          "start": 1797837420000,
+          "side": "below",
+          "count": 3,
+          "end": "returned",
+          "returned": 1797837780000,
+          "peak": 13262794663.078743,
+          "peak_t": 1797837540000,
+          "kind": "excursion",
+          "last": 1797837660000
+        }
+      ]
+    },
+    "SHAD_RUBIKA_SESSIONS": {
+      "scored": 5038,
+      "outside": 68,
+      "coverage": 98.65025803890433,
+      "missing": 2,
+      "paired": 5036,
+      "wape": 0.7645483915959767,
+      "naive_wape": 0.7916629559018702,
+      "width_pct": 4.249391939199312,
+      "excursions": 48,
+      "multi_slot": 8,
+      "sustained": 1,
+      "by_local_day": {
+        "2026-12-14 Mon": {
+          "scored": 360,
+          "outside": 6,
+          "coverage": 98.33333333333333,
+          "missing": 0,
+          "paired": 359,
+          "wape": 0.6589959752346264,
+          "naive_wape": 0.7084170519008561,
+          "width_pct": 4.303115598546079
+        },
+        "2026-12-15 Tue": {
+          "scored": 720,
+          "outside": 5,
+          "coverage": 99.30555555555556,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.6456352101490161,
+          "naive_wape": 0.7363685018353298,
+          "width_pct": 4.3639273019558
+        },
+        "2026-12-16 Wed": {
+          "scored": 720,
+          "outside": 5,
+          "coverage": 99.30555555555556,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.6334332150555472,
+          "naive_wape": 0.6980437473183102,
+          "width_pct": 4.2764683754642725
+        },
+        "2026-12-17 Thu": {
+          "scored": 720,
+          "outside": 5,
+          "coverage": 99.30555555555556,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.6229427127081881,
+          "naive_wape": 0.7077070722423999,
+          "width_pct": 4.209517548096952
+        },
+        "2026-12-18 Fri": {
+          "scored": 720,
+          "outside": 6,
+          "coverage": 99.16666666666667,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.6502188143868934,
+          "naive_wape": 0.7640180335344234,
+          "width_pct": 4.250982922059444
+        },
+        "2026-12-19 Sat": {
+          "scored": 720,
+          "outside": 10,
+          "coverage": 98.61111111111111,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.6204180286196321,
+          "naive_wape": 0.7277875692194637,
+          "width_pct": 4.209406676962847
+        },
+        "2026-12-20 Sun": {
+          "scored": 720,
+          "outside": 4,
+          "coverage": 99.44444444444444,
+          "missing": 0,
+          "paired": 719,
+          "wape": 0.6086560588453872,
+          "naive_wape": 0.7034577836435848,
+          "width_pct": 4.21355424342966
+        },
+        "2026-12-21 Mon": {
+          "scored": 358,
+          "outside": 27,
+          "coverage": 92.45810055865921,
+          "missing": 2,
+          "paired": 356,
+          "wape": 2.4998411667962603,
+          "naive_wape": 1.547004103343681,
+          "width_pct": 4.129696706336675
+        }
+      },
+      "end_ms": 1797841740000,
+      "without_injected_events": {
+        "scored": 5040,
+        "outside": 46,
+        "coverage": 99.08730158730158,
+        "missing": 0,
+        "paired": 5039,
+        "wape": 0.6358185654476849,
+        "naive_wape": 0.750472709656094,
+        "width_pct": 4.252088147070472
+      },
+      "injected_events": [
+        {
+          "start": 1797814260000,
+          "side": "above",
+          "count": 10,
+          "end": "returned",
+          "returned": 1797815460000,
+          "peak": 989373.1634768285,
+          "peak_t": 1797814260000,
+          "kind": "sustained",
+          "last": 1797815340000
+        },
+        {
+          "start": 1797821460000,
+          "side": "below",
+          "count": 1,
+          "end": "returned",
+          "returned": 1797821580000,
+          "peak": 1115675.829816206,
+          "peak_t": 1797821460000,
+          "kind": "restored",
+          "last": 1797821460000
+        },
+        {
+          "start": 1797831540000,
+          "side": "above",
+          "count": 4,
+          "end": "returned",
+          "returned": 1797832020000,
+          "peak": 1192414.7314098151,
+          "peak_t": 1797831660000,
+          "kind": "excursion",
+          "last": 1797831900000
+        },
+        {
+          "start": 1797837420000,
+          "side": "below",
+          "count": 3,
+          "end": "returned",
+          "returned": 1797837780000,
+          "peak": 970237.9377000532,
+          "peak_t": 1797837540000,
+          "kind": "excursion",
+          "last": 1797837660000
+        },
+        {
+          "start": 1797841500000,
+          "side": "above",
+          "count": 3,
+          "end": "open",
+          "returned": null,
+          "peak": 1001289.115984825,
+          "peak_t": 1797841500000,
+          "kind": "excursion",
+          "last": 1797841740000
+        }
+      ]
+    }
+  }
+}

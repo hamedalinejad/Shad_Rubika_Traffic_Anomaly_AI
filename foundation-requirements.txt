@@ -1,0 +1,5 @@
+-r requirements.txt
+torch==2.16.0
+toto-2==2.0.0
+chronos-forecasting==3.0.0
+transformers==5.27.1

@@ -1,0 +1,5 @@
+# Complete CPU runtime for Shad/Rubika dual-candidate training and River online learning.
+-r ../requirements.txt
+lightgbm>=4.3,<5
+catboost>=1.2,<2
+river>=0.21,<1

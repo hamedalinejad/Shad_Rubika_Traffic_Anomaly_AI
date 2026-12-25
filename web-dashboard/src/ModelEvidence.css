@@ -1,0 +1,36 @@
+.model-evidence {
+  min-width:0; max-width:100%; overflow:hidden; border:1px solid var(--stroke,var(--line,#dce5ef));
+  border-radius:10px; background:var(--surface,#fff); color:var(--ink,#17304c);
+  font: 12px/1.65 "Vazirmatn Variable",Tahoma,sans-serif; font-variant-numeric:tabular-nums;
+}
+.model-evidence .model-tools { display:flex; flex-wrap:wrap; gap:5px 14px; align-items:center; padding:7px 12px; }
+.model-evidence .model-tools strong[role=status] { color:#b45309; }
+.model-evidence .model-tools button,.model-evidence th button {
+  border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; padding:2px 4px;
+}
+.model-evidence .model-tools button { color:#1666c8; }
+.model-evidence button:hover { text-decoration:underline; }
+.model-evidence .model-scroll { overflow-x:auto; }
+.model-evidence .model-scroll table { width:100%; border-collapse:collapse; white-space:nowrap; font:inherit; }
+.model-evidence .model-scroll :is(th,td) {
+  border:0; border-top:1px solid var(--stroke,var(--line,#dce5ef)); padding:5px 9px;
+  text-align:right; font-size:12px;
+}
+.model-evidence .model-scroll thead th { background:var(--surface-soft,#f5f8fc); color:var(--muted,#526782); }
+.model-evidence tr[data-active=true] { background:#3384ef0d; }
+.model-evidence .model-scroll tbody th { position:sticky; right:0; z-index:1; background:var(--surface,#fff); }
+.model-evidence .model-error { color:#bf2544; max-width:260px; white-space:normal; overflow-wrap:anywhere; }
+.model-evidence .model-error summary { cursor:pointer; }
+.nm-card .model-layers { display:flex; flex-wrap:wrap; gap:5px 16px; margin:4px 14px; font-size:12px; }
+.nm-card .model-layers label { display:flex; align-items:center; gap:4px; cursor:pointer; }
+.model-evidence th div { display:flex; align-items:center; gap:5px; }
+.model-evidence th i { width:12px; border-radius:2px; height:3px; }
+.model-evidence input { accent-color:#1666c8; cursor:pointer; }
+.nm-card .model-evidence { margin:6px 12px 12px; }
+.nm-card .model-evidence .model-scroll table { min-width:0; }
+.nm-card .model-evidence .model-scroll tr:hover { background:#f6f9ff; }
+.ai-live-matrix { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; min-width:0; font:13px/1.8 "Vazirmatn Variable",Tahoma,sans-serif; }
+.ai-live-matrix>div { min-width:0; }
+.ai-live-matrix label { margin-inline-start:14px; cursor:pointer; }
+.ai-live-matrix small { display:block; font-size:12px; color:var(--muted); }
+.ai-live-matrix summary { cursor:pointer; }

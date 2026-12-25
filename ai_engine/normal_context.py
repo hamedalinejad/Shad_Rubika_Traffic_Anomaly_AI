@@ -1,0 +1,268 @@
+"""Causal inputs, frozen incident references and separate delayed learning labels."""
+from collections import deque
+from dataclasses import dataclass, field
+from math import expm1, isfinite, log1p
+from statistics import median
+
+from collector_v4.grid import STEP_MS as STEP
+from ai_engine.weekly import historical_pattern, pattern, recurring_level
+
+
+WEIGHT = dict(NORMAL=1., EXPECTED_TREND=1., RECOVERY=1., SUSTAINED_CHANGE=.70,
+              SUSPECTED_SHOCK=.25, SHORT_SPIKE=.05, POSSIBLE_INCIDENT=.02,
+              REFERENCE_UNCERTAIN=.02, DATA_GAP=0.)
+
+# An instantaneous level cannot stand in for an hour of diurnal movement.
+# Expiring that level never by itself confirms recovery or permits learning.
+REFERENCE_TTL = 30
+CONFIRM_SLOTS = 5
+DEFER_SLOTS = 8
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    state: str = "NORMAL"
+    start: int | None = None
+    age: int = 0
+    reference: float | None = None
+    reason: str = "within_noise"
+    release: str | None = None
+
+    @property
+    def protected(self):
+        return self.reference is not None or self.state in ("REFERENCE_UNCERTAIN", "DATA_GAP")
+
+
+NORMAL = Decision()
+
+
+@dataclass
+class Context:
+    raw: dict[int, float] = field(default_factory=dict)
+    clean: list[float] = field(default_factory=list)
+    decisions: dict[int, Decision] = field(default_factory=dict)
+    blocked: set[int] = field(default_factory=set)
+    # Labels can mature after the forecast. They are never feature inputs.
+    labels: dict[int, tuple[int, str]] = field(default_factory=dict)
+    pending: set[int] = field(default_factory=set)
+
+    def decision(self, t):
+        return self.decisions.get(t, NORMAL)
+
+    def label(self, t, cutoff):
+        if t in self.labels:
+            at, state = self.labels[t]
+            if at <= cutoff:
+                return state
+        return self.decision(t).state
+
+    def weight(self, t, cutoff):
+        return WEIGHT[self.label(t, cutoff)]
+
+    def weekly(self, origin, target=None):
+        # Recursive forecasts may change the lag vector, never the observed scale.
+        observed = min(origin, next(reversed(self.raw)))
+        d = self.decision(observed)
+        anchor = d.start-STEP if d.protected and d.start is not None else observed
+        target = target or origin+STEP
+        if d.protected and d.start is not None and target-d.start >= REFERENCE_TTL*STEP:
+            return historical_pattern(self.raw, origin, target, anchor)
+        # A later confirmation can release samples for subsequent estimates.
+        # Reconstructing an earlier forecast must not see the later label.
+        excluded = {t for t in range(anchor-15*STEP, anchor+STEP, STEP)
+                    if t in self.blocked and self.label(t, observed) != "EXPECTED_TREND"}
+        p = pattern(self.raw, origin, target, anchor=anchor, excluded=excluded)
+        if p.matches < 2:
+            fallback = historical_pattern(self.raw, origin, target, anchor)
+            if fallback.matches >= 3 and fallback.confidence >= .4:
+                return fallback
+        return p
+
+    def describe(self, t):
+        if t != next(reversed(self.raw)):
+            raise ValueError("Guard diagnostics require the most recent observation")
+        d = self.decision(t)
+        p = self.weekly(t)
+        slope = ((self.raw[t]-self.raw[t-5*STEP])/5
+                 if all(t-i*STEP in self.raw for i in range(6)) else None)
+        value = expm1(self.raw[t])
+        clean = self.clean[-1]
+        state = d.state
+        if (state == "NORMAL" and slope is not None and p.confidence >= .6
+                and abs(slope) > .001 and p.growth[0]*slope > 0 and p.agreement >= .6
+                and abs(self.raw[t]-p.expected) < .06):
+            state = "EXPECTED_TREND"
+        matured = [{"slot_ms":stamp, "label":self.labels[stamp][1], "weight":self.weight(stamp, t)}
+                   for stamp in range(max(d.start or t, t-DEFER_SLOTS*STEP), t, STEP)
+                   if stamp in self.labels and self.labels[stamp][0] == t]
+        return dict(guard_state=state, guard_start_ms=d.start, guard_age_slots=d.age,
+                    guard_reason="weekly_match" if state == "EXPECTED_TREND" else d.reason,
+                    guard_reference=expm1(d.reference) if d.reference is not None else None,
+                    reference_expired=d.age >= REFERENCE_TTL, weekly_source=p.source,
+                    guard_release_reason=d.release, matured_labels=matured,
+                    recovery_detected=state == "RECOVERY", training_sample_weight=self.weight(t, t),
+                    weekly_target_ms=t+STEP, weekly_confidence=p.confidence, weekly_match_count=p.matches,
+                    weekly_valid_weeks=p.valid_weeks, weekly_spread_log=p.spread,
+                    weekly_direction_agreement=p.agreement, weekly_pattern_similarity=p.similarity,
+                    weekly_scale_factor=p.scale if isfinite(p.scale) else None,
+                    weekly_expected=expm1(p.expected) if isfinite(p.expected) else None,
+                    live_slope=slope, historical_slope=p.growth[0]/5 if isfinite(p.growth[0]) else None,
+                    raw_guard_difference_pct=100*(value-clean)/value if value else None,
+                    persistence_error=expm1(self.raw[t-STEP])-value if t-STEP in self.raw else None)
+
+
+@dataclass
+class Shock:
+    start: int
+    base: float
+    jump: float
+    drift: float
+    noise: float
+    severe: bool
+    compatible: int = 0
+    supported: int = 0
+    quiet: int = 0
+
+
+def _detect(t, x, history):
+    diff = x-history[-1]
+    severe = diff <= log1p(-.10) or diff >= log1p(.20)
+    if len(history) < 8:
+        return Shock(t, history[-1], diff, 0., .002, severe) if abs(diff) >= .055 else None
+    if abs(diff) < .038 and abs(x-history[-4]) < .09:
+        return None
+    changes = [b-a for a, b in zip(history, list(history)[1:])]
+    drift = median(changes)
+    noise = max(.002, 1.4826*median(abs(v-drift) for v in changes))
+    if (severe or abs(diff-drift) >= min(.135, max(.039, 4.8*noise))
+            or abs(x-history[-4]-4*drift) >= max(.09, 6*noise)):
+        jump = diff if abs(diff) >= .038 else x-history[-4]
+        return Shock(t, history[-1], jump, max(-.008, min(.008, drift)), noise, severe)
+    return None
+
+
+def _advance(ctx, shock, t, x):
+    age = (t-shock.start)//STEP
+    base = shock.base
+    delta = x-base
+    tol = min(.05, max(.012, 2.5*shock.noise))
+    p = ctx.weekly(t-STEP, t)
+    reference = max(0., base+shock.drift*min(age+1, 8))
+    reliable = p.matches >= 2 and p.confidence >= .4
+    if reliable:
+        reference = p.expected
+    short = age <= 5 and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
+    if age and (short or (age < REFERENCE_TTL and abs(delta) <= tol) or
+                (age > 5 and x > 0 and reliable and abs(x-reference) <= tol and p.confidence >= .6)):
+        reason = "SHORT_SPIKE" if short else "return_to_reference"
+        if short:
+            for stamp in range(shock.start, t, STEP):
+                ctx.labels[stamp] = (t, "SHORT_SPIKE")
+        return Decision("RECOVERY", shock.start, age, reason=reason, release="returned"), x, None
+
+    # Compare direction AND amplitude across distinct weeks; confidence alone
+    # cannot release a large loss, an outage or an exceptional positive surge.
+    change = x-ctx.raw[t-STEP]
+    shock.severe |= change <= log1p(-.10) or change >= log1p(.20)
+    quiet = abs(change) <= min(.045, max(.018, 4*shock.noise))
+    shock.quiet = shock.quiet+1 if quiet else 0
+    # Check absolute levels as well as trajectory. A flat outage can look
+    # identical to a normal curve after scaling it to today's reduced level.
+    if age >= 15:
+        absolute = (p if p.source == "historical_median" else
+                    historical_pattern(ctx.raw, t-STEP, t, shock.start-STEP))
+        supported = (quiet and x > 0 and absolute.matches >= 3 and absolute.confidence >= .4
+                     and abs(x-absolute.expected) <= min(.10, max(.04, 2*absolute.spread)))
+        shock.supported = shock.supported+1 if supported else 0
+        if shock.supported >= CONFIRM_SLOTS:
+            return Decision("RECOVERY", shock.start, age, reason="historical_level",
+                            release="independent_weekly_confirmation"), x, None
+    if age >= REFERENCE_TTL:
+        if shock.quiet >= CONFIRM_SLOTS and recurring_level(ctx.raw, t, shock.start-STEP):
+            return Decision("RECOVERY", shock.start, age, reason="recurring_level",
+                            release="independent_weekly_confirmation"), x, None
+        if reliable:
+            return Decision("POSSIBLE_INCIDENT", shock.start, age, reference,
+                            "historical_deviation"), x, shock
+        # Without a credible counterfactual, keep serious losses under review.
+        # A smaller settled shift can resume after repeated quiet observations.
+        if not shock.severe and x > 0 and -.10 < delta < .18 and shock.quiet >= 10:
+            return Decision("SUSTAINED_CHANGE", shock.start, age, reason="settled_shift",
+                            release="stable_level"), x, None
+        return Decision("REFERENCE_UNCERTAIN", shock.start, age,
+                        reason="expired_without_consensus"), x, shock
+    close = max(.025, min(.085, 2*p.spread+tol))
+    matches = sum(move*delta > 0 and abs(move-delta) <= close for move in p.moves)
+    compatible = (not shock.severe and p.confidence >= .4 and matches >= 2
+                  and abs(x-reference) <= close and delta*shock.jump > 0)
+    shock.compatible = shock.compatible+1 if compatible else 0
+    wait = 1 if p.confidence >= .8 else 3 if p.confidence >= .6 else 5 if p.confidence >= .4 else 8
+    if age >= wait and shock.compatible >= 2:
+        for stamp in range(max(shock.start, t-min(DEFER_SLOTS, shock.compatible-1)*STEP), t, STEP):
+            ctx.labels[stamp] = (t, "EXPECTED_TREND")
+        return Decision("EXPECTED_TREND", shock.start, age, reason="weekly_match",
+                        release="confirmed_trend"), x, None
+
+    severe = shock.severe or x-reference < -.12 or x-reference > .20
+    if severe:
+        state, reason = "POSSIBLE_INCIDENT", "extreme_change"
+    elif age >= max(5, wait):
+        state, reason = "SUSTAINED_CHANGE", "persistent_shift"
+        recent = [ctx.raw[t-i*STEP] for i in range(5)]
+        if age >= 15 and max(recent)-min(recent) <= max(.035, 4*shock.noise):
+            return Decision(state, shock.start, age, reason=reason, release="stable_level"), x, None
+    else:
+        state, reason = "SUSPECTED_SHOCK", "awaiting_confirmation"
+    # Live forecasts can follow a sustained change, even while monitoring
+    # remains anchored to the pre-event trajectory.
+    delay = 1 if compatible else max(2, min(3, wait))
+    blend = min(1., max(0., (age-delay+1)/3))
+    live = max(0., reference + blend*(x-reference))
+    return Decision(state, shock.start, age, reference, reason), live, shock
+
+
+def build_context(times, values):
+    ctx = Context()
+    history = deque(maxlen=30)
+    shock = previous = None
+    for stamp, value in zip(times, values, strict=True):
+        t, value = int(stamp), float(value)
+        if previous is not None and t <= previous:
+            raise ValueError("Expected strictly ordered, unique observations")
+        gap = previous is not None and t-previous != STEP
+        previous = t
+        if gap or not isfinite(value) or value < 0:
+            history.clear()
+            shock = None
+            ctx.decisions[t] = Decision("DATA_GAP", reason="missing_or_invalid")
+            ctx.blocked.add(t)
+            if not isfinite(value) or value < 0:
+                ctx.clean.append(float("nan"))
+                continue
+        x = ctx.raw[t] = log1p(value)
+        if shock is None and history:
+            shock = _detect(t, x, history)
+        if shock is not None:
+            d, live, shock = _advance(ctx, shock, t, x)
+            ctx.decisions[t] = d
+            if d.protected:
+                ctx.blocked.add(t)
+            if d.release:
+                # Restore a contiguous, accepted noise history, without feeding
+                # the spike or the transition into the next shock detector.
+                history.clear()
+                if d.release in ("stable_level", "independent_weekly_confirmation"):
+                    history.extend(ctx.raw[t-i*STEP] for i in range(4, 0, -1))
+            if live != x:
+                value = expm1(live)
+            x = live
+        history.append(x)
+        ctx.clean.append(value)
+    if shock is not None and not shock.severe and previous-shock.start <= DEFER_SLOTS*STEP:
+        ctx.pending.update(range(shock.start, previous+STEP, STEP))
+    return ctx
+
+
+def normal_context(times, values):
+    ctx = build_context(times, values)
+    return ctx.clean, ctx.blocked

@@ -1,0 +1,10 @@
+# Direct dependencies tested with Python 3.12 on Linux.
+numpy==2.3.5
+pandas==2.2.3
+scikit-learn==1.8.0
+joblib==1.5.3
+tzdata==2026.6
+river==0.22.0
+catboost==1.2.10
+lightgbm==4.7.0
+pytest==9.2.0
