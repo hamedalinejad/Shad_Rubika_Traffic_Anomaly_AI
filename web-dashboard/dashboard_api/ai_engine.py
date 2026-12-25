@@ -18,7 +18,7 @@ from urllib.parse import parse_qs
 from typing import Any
 
 from ai_engine.state import AIStateStore
-from ai_engine.dual_state import DualStateStore
+from ai_engine.dual_state import DualStateStore, replay_path
 from ai_engine.dual_models import (FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, predict_quantiles,
                                    live_feature_dict, model_artifact_path,
                                    river_feature_dict, predict_live_payload)
@@ -512,7 +512,8 @@ def _generate_holdout_replay(
     it does not fit on, or learn from, the target values being displayed.
     """
     if (not report or report.get("status") != "ready_for_shadow"
-            or int(report.get("model_version", 0)) != MODEL_VERSION):
+            or int(report.get("model_version", 0)) != MODEL_VERSION
+            or int(report.get("feature_version", 0)) != FEATURE_VERSION):
         return {"generated": 0, "reason": "current_model_generation_report_unavailable"}
     series_report = next((item for item in report.get("series", []) if item.get("series_id") == series_id), None)
     if not series_report:
@@ -547,6 +548,8 @@ def _generate_holdout_replay(
 
     try:
         payload = joblib.load(model_path)
+        if payload.get("model_version") != MODEL_VERSION:
+            return {"generated": 0, "reason": "model_version_mismatch"}
         if int(payload.get("feature_version", -1)) != FEATURE_VERSION:
             return {"generated": 0, "reason": "feature_schema_mismatch"}
         if payload.get("series_id") != series_id or payload.get("model_key", model_key) != model_key:
@@ -903,8 +906,7 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
 
     dual_state = DualStateStore(active_state(ROOT / "data" / "ai_engine") / "dual_comparison_v5.sqlite")
     event_time = payload.get("event_time") is True
-    replay_file = "walkforward_event_time_v1.sqlite" if event_time else "walkforward_replay_v1.sqlite"
-    walkforward_state = DualStateStore(ROOT / "data" / "ai_engine" / replay_file)
+    walkforward_state = DualStateStore(replay_path(ROOT / "data" / "ai_engine", event_time))
     items: dict[str, Any] = {}
     registry: dict[str, dict[str, Any]] = {}
     latest_by_series: dict[str, int | None] = {sid: None for sid in SERIES}

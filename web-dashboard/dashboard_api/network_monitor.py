@@ -35,7 +35,7 @@ def _review_band(band):
     return item
 
 
-def _live_status(root, sid, now, latest):
+def _live_status(root, sid, now, latest, lag, grace):
     """Keep process health separate from the cached as-issued observations."""
     try:
         worker = json.loads((root / "data/ai_engine/dual_worker_status.json").read_bytes())
@@ -46,7 +46,7 @@ def _live_status(root, sid, now, latest):
     heartbeat = worker.get("heartbeat_timestamp_ms") or worker.get("timestamp_ms") or 0
     aligned = latest is not None and signal.get("latest_timestamp_ms") == latest
     for key in ("lightgbm", "catboost"):
-        if now - heartbeat > 90_000:
+        if now - heartbeat >= 60_000:
             errors.setdefault(key, "وضعیت تازه از Worker دریافت نشده است")
         elif signal.get("status") not in ("ready", "partial"):
             errors.setdefault(key, signal.get("reason") or signal.get("status") or worker.get("status") or "waiting")
@@ -56,7 +56,7 @@ def _live_status(root, sid, now, latest):
         head = read_head(root / "data/foundation" / sid / key)
         if head.get("status") != "ready":
             errors[key] = str(head.get("status") or "وضعیت مدل در دسترس نیست")[:180]
-        elif not is_current(head.get("origin"), now):
+        elif not is_current(head.get("origin"), now, lag, grace):
             errors[key] = "پیش‌بینی تازه در دسترس نیست"
     return dict(errors=errors, river=(signal.get("impulse_diagnostics") or {}).get("river_eligibility")
                 if aligned else None)
@@ -167,7 +167,7 @@ def monitor(hours=12, end_ms=None, *, root: Path = ROOT, now_ms=None, example=Fa
             item = present(sid, points, events, latest, first, end, pending, excluded)
             if not historical and not example:
                 try:
-                    item["live"] = _live_status(root, sid, now, latest)
+                    item["live"] = _live_status(root, sid, now, latest, lag, grace)
                 except (TypeError, AttributeError, ValueError):
                     item["live"] = {"unavailable": True}
             items.append(item)

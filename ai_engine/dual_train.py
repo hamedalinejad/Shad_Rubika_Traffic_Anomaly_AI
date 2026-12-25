@@ -17,7 +17,7 @@ from typing import Any
 import joblib
 
 from collector_v4.baseline_source import ROOT, load_v4_registry
-from ai_engine.dual_models import ENGINE_VERSION, MODEL_KEYS, MODEL_VERSION, train_one_series
+from ai_engine.dual_models import ENGINE_VERSION, MODEL_KEYS, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, train_one_series
 from ai_engine.model import FEATURE_VERSION, STEP_MS
 from ai_engine.weekly import WEEK, slot as time_slot
 from ai_engine.dual_state import DualStateStore
@@ -243,8 +243,6 @@ def _train_all(days, root, progress_file):
     _write_progress(progress_file, status="running", phase="validating_source", percent=2,
                     days=int(days), message="Validating Collector V4 source")
     registry = load_v4_registry(root)
-    if set(registry) != set(SERIES):
-        raise RuntimeError("Collector V4 registry must contain exactly Shad/Rubika Traffic and Sessions")
     unavailable = {}
     data = {}
     data_load_seconds: dict[str, float] = {}
@@ -309,8 +307,24 @@ def _train_all(days, root, progress_file):
         except ValueError as exc:
             unavailable[sid] = str(exc)[:180]
             continue
-        holdout_predictions = result.pop("_holdout_predictions", {})
-        winner = str(result.get("winner_by_selection_pinball") or result["winner_by_holdout_pinball"])
+        if not isinstance(result, dict) or result.get("series_id") != sid:
+            raise ValueError(f"{sid}: training result has an invalid series identity")
+        models = result.get("models")
+        winner = result.get("winner_by_selection_pinball") or result.get("winner_by_holdout_pinball")
+        if not isinstance(models, dict) or set(models) != set(MODEL_KEYS) or winner not in MODEL_KEYS:
+            raise ValueError(f"{sid}: invalid training result: expected both candidate models and a selected candidate")
+        for key, meta in models.items():
+            if not isinstance(meta, dict) or not meta.get("model_file"):
+                raise ValueError(f"{sid}/{key}: missing trained model metadata")
+            start = meta.get("holdout_start_timestamp_ms")
+            end = meta.get("holdout_end_timestamp_ms")
+            if not isinstance(start, int) or not isinstance(end, int) or not 0 < start <= end:
+                raise ValueError(f"{sid}/{key}: invalid holdout timestamps")
+        holdout_predictions = result.pop("_holdout_predictions", None)
+        if not isinstance(holdout_predictions, dict) or any(
+            not isinstance(holdout_predictions.get(key), list) for key in MODEL_KEYS
+        ):
+            raise ValueError(f"{sid}: missing per-model holdout predictions")
         historical_rows_by_series[sid] = holdout_predictions
         result["historical_replay"] = {
             "winner_model_key": winner,
@@ -387,7 +401,7 @@ def _train_all(days, root, progress_file):
                 sid, model_key, model_rows.get(model_key, [])
             )
             result["historical_replay"]["model_points_persisted"][model_key] = int(persisted)
-        winner = str(result.get("winner_by_selection_pinball") or result["winner_by_holdout_pinball"])
+        winner = result["historical_replay"]["winner_model_key"]
         selected_state.upsert_historical_holdout(sid, model_rows.get(winner, []))
         selected_state.set_model_state(sid, trained_at_ms=int(result["trained_at_ms"]), clear_drift=True)
     shutil.rmtree(staging, ignore_errors=True)
@@ -447,7 +461,7 @@ def _train_all(days, root, progress_file):
                 (generation_dir / 'previous_report.json').write_bytes(old)
                 from collector_v4.storage import write_json_atomic
                 write_json_atomic(output/'last_good.json',previous)
-                if previous.get("model_version") == 11 and previous.get("feature_version") == 9:
+                if (previous.get("model_version"), previous.get("feature_version")) == FROZEN_SHADOW_SCHEMA:
                     report["shadow_generation"] = previous.get("model_generation_id")
                 elif previous.get("shadow_generation"):
                     report["shadow_generation"] = previous["shadow_generation"]

@@ -18,7 +18,7 @@ from collector_v4.baseline_source import (
 )
 from collector_v4.storage import GraphStore, write_json_atomic, StorageError
 from ai_engine.dual_models import (
-    FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, live_feature_dict, model_artifact_path,
+    FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, live_feature_dict, model_artifact_path,
     predict_live_payload, river_feature_dict,
 )
 from ai_engine.model import FEATURE_GROUPS, FEATURE_NAMES, STEP_MS
@@ -494,7 +494,7 @@ class DualAIWorker:
         try:
             path = self.output / "generations" / generation / "report.json"
             previous = json.loads(path.read_text(encoding="utf8"))
-            if previous.get("model_version") != 11 or previous.get("feature_version") != 9:
+            if (previous.get("model_version"), previous.get("feature_version")) != FROZEN_SHADOW_SCHEMA:
                 return {}
             clean, _ = normal_context(timestamps, values)
             features = live_feature_dict(timestamps, clean, [], [], legacy=True)

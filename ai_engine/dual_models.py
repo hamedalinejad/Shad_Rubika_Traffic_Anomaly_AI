@@ -21,6 +21,7 @@ from ai_engine.model import (
 
 ENGINE_VERSION = 6
 MODEL_VERSION = 13
+FROZEN_SHADOW_SCHEMA = (11, 9)
 MODEL_KEYS = ("lightgbm", "catboost")
 try:
     _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "4"))
@@ -62,6 +63,17 @@ def model_artifact_path(output: Path, series_id: str, model_key: str,
                 raise ValueError(f"Model artifact path escapes AI output directory: {relative}")
             return candidate
     return Path(output) / f"{series_id.lower()}_{model_key}_v4.joblib"
+
+
+def split_counts(n: int) -> tuple[int, int, int]:
+    """Reserve training rows before allocating validation/calibration and holdout."""
+    holdout = min(max(2_520, n // 10), max(500, n // 4))
+    calibration = min(max(1_440, n // 20), max(300, n // 8))
+    budget = n - MIN_TRAIN_ROWS
+    if budget < holdout + calibration:
+        calibration = max(300, min(calibration, budget - 500))
+        holdout = max(500, budget - calibration)
+    return n - calibration - holdout, calibration, holdout
 
 
 def _fit_size(train_y: np.ndarray) -> int:
@@ -504,10 +516,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
 
     # Strict chronological split shared by both algorithms: train -> validation ->
     # conformal calibration -> untouched final holdout.
-    holdout_n = min(max(2_520, int(len(y) * 0.10)), max(500, len(y) // 4))
-    calibration_n = min(max(1_440, int(len(y) * 0.05)), max(300, len(y) // 8))
+    calibration_start, _, holdout_n = split_counts(len(y))
     test_start = len(y) - holdout_n
-    calibration_start = test_start - calibration_n
     if calibration_start < MIN_TRAIN_ROWS:
         raise ValueError(
             f"{series_id}: insufficient training partition after chronological split "
@@ -773,6 +783,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 "holdout_pct": round(len(test_y) / len(y) * 100, 3),
                 "holdout_formula": "min(max(2520, floor(n*0.10)), max(500, floor(n/4)))",
                 "calibration_formula": "min(max(1440, floor(n*0.05)), max(300, floor(n/8)))",
+                "small_window_policy": "Reserve 2500 fit rows; reduce holdout to 500 before reducing combined validation/calibration to 300.",
                 "validation_policy": "first_half_of_reserved_calibration_window",
             },
             "feature_formula": feature_formula_config(),
@@ -814,10 +825,8 @@ def fit_walkforward_snapshot(
     if len(y) < MIN_TRAIN_ROWS:
         raise ValueError(f"{series_id}: need at least {MIN_TRAIN_ROWS} feature rows; got {len(y)}")
 
-    holdout_n = min(max(2_520, int(len(y) * 0.10)), max(500, len(y) // 4))
-    calibration_n = min(max(1_440, int(len(y) * 0.05)), max(300, len(y) // 8))
+    calibration_start, _, holdout_n = split_counts(len(y))
     test_start = len(y) - holdout_n
-    calibration_start = test_start - calibration_n
     if calibration_start < MIN_TRAIN_ROWS or test_start <= calibration_start:
         raise ValueError(
             f"{series_id}: insufficient past-only train/calibration/holdout rows "
@@ -856,8 +865,8 @@ def fit_walkforward_snapshot(
         fitted[model_key] = {
             "model_key": model_key,
             "models": models,
-            "model_version": 11 if legacy_guard is not None else MODEL_VERSION,
-            "feature_version": 9 if legacy_guard is not None else FEATURE_VERSION,
+            "model_version": FROZEN_SHADOW_SCHEMA[0] if legacy_guard is not None else MODEL_VERSION,
+            "feature_version": FROZEN_SHADOW_SCHEMA[1] if legacy_guard is not None else FEATURE_VERSION,
             "series_id": series_id,
             "quantiles": list(QUANTILES),
             "pad50_log": _finite_sample_quantile(score50, 0.50),

@@ -18,9 +18,9 @@ from collector_v4.baseline_source import ROOT, load_v4_registry
 from collector_v4.storage import StorageError
 from ai_engine.dual_models import (
     MODEL_KEYS, MODEL_VERSION, fit_walkforward_snapshot, predict_quantiles,
-    river_feature_dict,
+    river_feature_dict, split_counts,
 )
-from ai_engine.dual_state import DualStateStore
+from ai_engine.dual_state import DualStateStore, replay_path
 from ai_engine.model import STEP_MS, FEATURE_VERSION
 from ai_engine.model import MIN_TRAIN_ROWS, build_feature_rows
 from ai_engine.normal_context import build_context, DEFER_SLOTS
@@ -60,13 +60,6 @@ def _publish_report(root: Path, report: dict[str, Any]) -> None:
         temp = path.with_suffix(".json.tmp")
         temp.write_text(content, encoding="utf-8")
         durable_replace(temp, path)
-
-
-def _split_counts(n: int) -> tuple[int, int, int]:
-    holdout_n = min(max(2_520, int(n * 0.10)), max(500, n // 4))
-    calibration_n = min(max(1_440, int(n * 0.05)), max(300, n // 8))
-    train_n = n - holdout_n - calibration_n
-    return train_n, calibration_n, holdout_n
 
 
 def _finite_sample_quantile(values: deque[float], coverage: float) -> float:
@@ -167,7 +160,7 @@ def _prepare_series(
         window_start_ms = checkpoint_ms - int(days) * DAY_MS
         first_usable_target_ms = window_start_ms + 61 * STEP_MS
         train_start = int(np.searchsorted(target_ts, first_usable_target_ms, side="left"))
-        train_count, calibration_count, holdout_count = _split_counts(index + 1 - train_start)
+        train_count, calibration_count, holdout_count = split_counts(index + 1 - train_start)
         if train_count >= MIN_TRAIN_ROWS and calibration_count >= 300 and holdout_count >= 500:
             first_checkpoint_index = index
             break
@@ -203,7 +196,7 @@ def _prepare_series(
         train_feature_start_ms = window_start_ms + 61 * STEP_MS
         train_start_index = int(np.searchsorted(target_ts, train_feature_start_ms, side="left"))
         train_end_index = checkpoint_index + 1
-        train_count, calibration_count, holdout_count = _split_counts(train_end_index - train_start_index)
+        train_count, calibration_count, holdout_count = split_counts(train_end_index - train_start_index)
         if train_count < MIN_TRAIN_ROWS or calibration_count < 300 or holdout_count < 500:
             continue
         segment_indices = np.arange(checkpoint_index + 1, next_checkpoint_index + 1, dtype=np.int64)
@@ -489,8 +482,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
                         report=report)
         return report
 
-    filename = "walkforward_event_time_v1.sqlite" if event_time else "walkforward_replay_v1.sqlite"
-    store = DualStateStore(Path(root) / "data" / "ai_engine" / filename)
+    store = DualStateStore(replay_path(Path(root) / "data" / "ai_engine", event_time, for_write=True))
     replay_reset_for_window_change = store.ensure_walkforward_window(
         int(days), REPLAY_PROTOCOL_VERSION,
     )
@@ -661,7 +653,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
         "model_version": MODEL_VERSION,
         "replay_protocol_version": REPLAY_PROTOCOL_VERSION,
         "source": "collector_v4_hot_cold_sqlite_read_only",
-        "storage": f"data/ai_engine/{filename}", "event_time": event_time,
+        "storage": f"data/ai_engine/{store.path.name}", "event_time": event_time,
         "training_window_days": int(days),
         "replay_reset_for_window_change": replay_reset_for_window_change,
         "retrain_interval_hours": RETRAIN_INTERVAL_MS / 3_600_000,

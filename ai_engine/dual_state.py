@@ -12,6 +12,15 @@ from ai_engine.dual_models import MODEL_KEYS, MODEL_VERSION
 from collector_v4.grid import STEP_MS
 
 
+def replay_path(directory: Path, event_time: bool, *, for_write: bool = False) -> Path:
+    stem = "walkforward_event_time_v1" if event_time else "walkforward_replay_v1"
+    current = directory / f"{stem}_model{MODEL_VERSION}.sqlite"
+    legacy = directory / f"{stem}.sqlite"
+    if not for_write and not current.exists() and legacy.is_file():
+        return legacy
+    return current
+
+
 class DualStateStore:
     """Independent comparison ledger for LightGBM and CatBoost candidate forecasts."""
     def __init__(self, path: Path):

@@ -107,8 +107,8 @@ def _feature_vector(
         math.sin(2 * math.pi * minute / 1440), math.cos(2 * math.pi * minute / 1440),
         math.sin(2 * math.pi * dow / 7), math.cos(2 * math.pi * dow / 7),
     ]
-    for lag in (1, 2, 3, 5, 10, 15, 30, 60):
-        features.append(float(logv[index - lag + 1]))
+    for lag_from_target in (1, 2, 3, 5, 10, 15, 30, 60):
+        features.append(float(logv[index + 1 - lag_from_target]))
     for window in (5, 15, 30, 60):
         values = logv[index - window + 1:index + 1]
         features.extend((float(np.mean(values)), float(np.std(values))))

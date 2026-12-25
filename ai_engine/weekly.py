@@ -69,6 +69,7 @@ def historical_pattern(raw, origin, target, cutoff):
     Never infer a scale from the suspect samples themselves. Require a quorum
     even for a fallback, and do not claim a shape match without a recent prefix.
     """
+    cutoff = min(origin, cutoff)
     estimates = []
     growth = [[] for _ in range(4)]
     for week, weight in enumerate(WEIGHTS, 1):

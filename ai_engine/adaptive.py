@@ -41,7 +41,7 @@ def update(folder, origin, version, bands, actual, trained, training, context=No
             db.execute("INSERT OR IGNORE INTO history VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)",
                        (origin,h,origin+h*STEP,str(version),now,*final,*raw))
     report = dict(origin=origin,updated=now,version=str(version),trained=trained,training=training,
-                  horizons=scores,maturity=min(100,round(min(s['n'] for s in scores)*100/720)))
+                  horizons=scores,maturity=min(100,round(min((s['n'] for s in scores), default=0)*100/720)))
     try:
         publish_json(folder/'quality.json',report)
     except OSError as exc:
@@ -212,8 +212,11 @@ def benefit(store,sid,key):
     if len(rows)<60:
         return None
     pred,corr,y=np.asarray([tuple(row) for row in rows]).T
-    error=pred-np.log1p(y)
-    return float(1-np.sum(abs(error))/max(1e-10,np.sum(abs(error-corr))))
+    corrected_error = pred - np.log1p(y)
+    baseline_loss = np.sum(abs(corrected_error - corr))
+    if baseline_loss <= 1e-10:
+        return None
+    return float(1 - np.sum(abs(corrected_error)) / baseline_loss)
 
 
 def retain_compatible(output,previous,online,results):

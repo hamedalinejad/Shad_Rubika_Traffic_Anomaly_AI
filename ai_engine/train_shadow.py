@@ -24,17 +24,17 @@ def canonical_rows(graph: dict, days: int, root: Path, *, bounded_read: bool = F
     rows, _audit = read_graph_points(
         graph, project_root=root, lower_ms=lower_ms, upper_ms=upper_ms,
     )
-    if rows:
+    if rows and not bounded_read:
         cutoff = max(int(r["timestamp_ms"]) for r in rows) - days * 86_400_000
         rows = [r for r in rows if int(r["timestamp_ms"]) >= cutoff]
     from collector_v4.grid import canonical_rows_by_time
     return canonical_rows_by_time(rows, model_time=True)
 
 
-def train_all(days: int = 100, root: Path = ROOT, force: bool = True) -> dict:
+def train_all(days: int = 100, root: Path = ROOT) -> dict:
     registry = load_v4_registry(root)
-    if set(registry) != set(SERIES):
-        raise RuntimeError("Collector V4 registry must contain exactly the Shad/Rubika Traffic and Sessions series")
+    if missing := set(SERIES) - registry.keys():
+        raise RuntimeError(f"Collector V4 registry is missing: {sorted(missing)}")
     data = {sid: canonical_rows(registry[sid], days, root, bounded_read=True) for sid in SERIES}
     output = root / "data" / "ai_engine"
     state = AIStateStore(output / "ai_state_v3.sqlite")
