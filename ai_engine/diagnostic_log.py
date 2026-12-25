@@ -399,6 +399,7 @@ class DiagnosticLog:
                 series_records.append({
                     "series_id": series.get("series_id"),
                     "winner_by_validation_pinball": series.get("winner_by_selection_pinball"),
+                    "holdout_comparison": series.get("holdout_comparison"),
                     "source_rows": series.get("source_rows"),
                     "feature_rows": series.get("feature_rows"),
                     "source": _pick(source,"valid_rows","expected_canonical_slots","missing_slots_estimate",

@@ -79,13 +79,16 @@ def seed(path, X, residual, targets):
 
 def backfill(worker):
     from collector_v4.history_sync import sync_history
+    from ai_engine.train_shadow import SERIES
     status = worker._read_worker_status()
     previous = int(status.get("timestamp_ms") or 0)
     elapsed = time.time()*1000-previous
-    if previous and elapsed<3*STEP:
-        return
-    days = min(worker.days, max(1,math.ceil(elapsed/DAY))) if previous else min(worker.days,28)
-    for graph in worker.registry.values():
+    # Even a brief restart can cross a slot boundary. Sync skips valid slots.
+    days = min(worker.days, max(1,math.ceil((elapsed+STEP)/DAY))) if previous else min(worker.days,28)
+    for sid in SERIES:
+        graph = worker.registry.get(sid)
+        if not graph:
+            continue
         try:
             summary = sync_history(graph['graph_id'],days,root=worker.root)
             from collector_v4.storage import write_json_atomic

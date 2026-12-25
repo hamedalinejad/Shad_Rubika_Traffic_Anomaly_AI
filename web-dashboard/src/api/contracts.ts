@@ -54,7 +54,9 @@ type Model = {
 };
 type Report = {
   status?: string; model_generation_id?: string;
-  series?: { series_id: string; status?: string; feature_version?: number; winner_by_selection_pinball?: string; models?: Record<string, Model> }[];
+  series?: { series_id: string; status?: string; feature_version?: number; winner_by_selection_pinball?: string;
+    holdout_comparison?: { leaders: string[]; selected_excess_loss: number; mean_pinball_loss: Record<string,number> };
+    models?: Record<string, Model> }[];
   trained_at_ms?: number; model_version?: number; feature_version?: number;
 };
 type Signal = {

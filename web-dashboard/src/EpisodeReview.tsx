@@ -131,6 +131,18 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
   const [paired,setPaired] = useState(false);
   const [all,setAll] = useState(false);
   const changes = useMemo(()=>rows.flatMap(p=>p.change?[p.change]:[]).reverse(),[rows]);
+  const gaps = useMemo(()=>{
+    const ranges:{first:number;last:number;kind:"missing"|"unverified"|"noBounds"}[]=[];
+    for (const p of rows) {
+      const band=p.bands[model];
+      if (band?.published && band.side!=null) continue;
+      const kind=!band ? "missing" : !band.published ? "unverified" : "noBounds";
+      const previous=ranges.at(-1);
+      if (previous?.kind===kind && previous.last+120000===p.t) previous.last=p.t;
+      else ranges.push({first:p.t,last:p.t,kind});
+    }
+    return ranges.reverse();
+  },[rows,model]);
   const [expanded,setExpanded]=useState(false);
   const scores = useMemo(()=>summarize(rows,paired),[rows,paired]);
   const lines = useRef<ISeriesApi<"Line">[]>([]);
@@ -228,6 +240,16 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
         unavailable={report?.unavailable} format={v=>format(v,unit)}/>
     </details>}
     {!!report?.unavailable.length && <span>آرشیو در دسترس نیست · {report.unavailable.map(k=>names[k]).join("، ")}</span>}
+    {report && !report.unavailable.includes(model) && gaps.length>0 && <details className="event-comparison">
+      <summary>{names[model]} · {gaps.length} بازه با دادهٔ واقعی و بدون ارزیابی معتبر رخداد</summary>
+      <p>شکاف در نمودار صدور به معنی عادی بودن وضعیت نیست. تغییرات سریع دادهٔ واقعی جداگانه بررسی می‌شوند.</p>
+      <div className="episode-list">{gaps.map(({first,last,kind})=>
+        <button type="button" key={first} onClick={()=>zoom(Math.max(start,first-360000),Math.min(end,last+360000))}>
+          <bdi dir="ltr">{clock.format(first)}{last!==first && ` – ${clock.format(last)}`}</bdi>
+          {" · "}{(last-first)/120000+1} مشاهده · {kind==="missing" ? "پیش‌بینی یک‌گام در آرشیو نیست" :
+            kind==="unverified" ? "صدور به‌موقع تأیید نشد" : "پیش‌بینی ثبت شده؛ باند معتبر نیست"}
+        </button>)}</div>
+    </details>}
     {changes.length>0 && <div className="direct-changes">
       <strong>تغییر سریع در دادهٔ واقعی · {changes.length}</strong>
       <div className="episode-list">

@@ -149,9 +149,8 @@ def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
     if progress is not None:
         class _ProgressCallback:
             def after_iteration(self, info):
-                # CatBoost reports a zero-based iteration index.
-                current = int(info.iteration) + 1
-                total = 180
+                total = int(CATBOOST_PARAMS["iterations"])
+                current = int(info.iteration)
                 if current == total or current % 10 == 0:
                     progress(current, total)
                 # CatBoost callbacks return True to continue; False stops training.
@@ -757,6 +756,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     # Candidate selection uses a dedicated earlier validation slice. The final
     # chronological holdout remains untouched for final out-of-sample reporting.
     winner = min(MODEL_KEYS, key=lambda key: selection_losses[key])
+    holdout_losses = {key: results[key]["metrics"]["mean_pinball_loss"] for key in MODEL_KEYS}
+    holdout_best = min(holdout_losses.values())
+    leaders = [key for key, loss in holdout_losses.items() if loss == holdout_best]
     return {
         "series_id": series_id, "status": "ready", "model_version": MODEL_VERSION,
         "feature_version": FEATURE_VERSION, "model_generation_id": generation_id,
@@ -789,7 +791,12 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "feature_formula": feature_formula_config(),
         },
         "winner_by_selection_pinball": winner,
-        "winner_by_holdout_pinball": winner,  # compatibility alias for V6 reports/clients
+        "winner_by_holdout_pinball": leaders[0] if len(leaders) == 1 else None,
+        "holdout_comparison": {
+            "mean_pinball_loss": holdout_losses, "leaders": leaders,
+            "selected_excess_loss": holdout_losses[winner] - holdout_best,
+            "used_for_selection": False,
+        },
         "selection_metric": "validation_mean_pinball_loss",
         "models": results,
         # Internal payload consumed by dual_train and deliberately excluded from the public JSON report.

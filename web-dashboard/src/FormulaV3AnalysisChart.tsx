@@ -224,9 +224,9 @@ function canonicalSlotTimestamp(timestampMs: number): number {
   const signedOffset = remainder <= gridMs / 2 ? remainder : remainder - gridMs;
   return Math.trunc(timestampMs) - signedOffset;
 }
-function actualChartTimestamp(point: ActualPoint): number {
+function actualChartTimestamp(point: Pick<ActualPoint,"timestamp_ms"|"baseline_slot_timestamp_ms">): number {
   const slot = Number(point.baseline_slot_timestamp_ms);
-  return Number.isSafeInteger(slot) && slot > 0
+  return Number.isSafeInteger(slot) && slot > 0 && slot === canonicalSlotTimestamp(slot)
     ? slot
     : canonicalSlotTimestamp(Number(point.timestamp_ms));
 }
@@ -656,7 +656,7 @@ export function FormulaV3AnalysisChart({
     const canonical=series.series_id==="SHAD_RUBIKA_SESSIONS" || series.series_id==="SHAD_RUBIKA_TRAFFIC";
     for (const point of [...(series.formula_v3_points??[])].sort((a,b)=>a.timestamp_ms-b.timestamp_ms)) {
       if (!Number.isFinite(point.timestamp_ms)) continue;
-      const t=canonical ? point.baseline_slot_timestamp_ms || canonicalSlotTimestamp(point.timestamp_ms) : point.timestamp_ms;
+      const t=canonical ? actualChartTimestamp(point) : point.timestamp_ms;
       bySlot.set(t,{...point,timestamp_ms:t});
     }
     return [...bySlot.values()].sort((a,b)=>a.timestamp_ms-b.timestamp_ms);

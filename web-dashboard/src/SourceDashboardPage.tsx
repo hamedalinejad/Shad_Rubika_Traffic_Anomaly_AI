@@ -941,15 +941,16 @@ function QueryAnalytics({
 
 
 
+type FoundationHealthItem = {status:string;origin?:number;training?:boolean;training_failed?:boolean;info?:{trained?:number}};
 function FoundationHealth() {
-  const [signals,setSignals] = useState<Record<string,Record<string,{status:string;origin?:number}>>>({});
+  const [signals,setSignals] = useState<Record<string,Record<string,FoundationHealthItem>>>({});
   useEffect(()=>{
     const controller = new AbortController();
     let seq=0;
     const refresh = () => {
       const ticket=++seq;
       for (const key of ["TRAFFIC","SESSIONS"]) {
-        fetchJson<Record<string,{status:string;origin?:number}>>("/api/ai/foundation?summary=1&sid=SHAD_RUBIKA_"+key,controller.signal)
+        fetchJson<Record<string,FoundationHealthItem>>("/api/ai/foundation?summary=1&sid=SHAD_RUBIKA_"+key,controller.signal)
           .then(data=>{ if(ticket===seq && !controller.signal.aborted) setSignals(prev=>({...prev,[key]:data})); })
           .catch(()=>{ if(ticket===seq && !controller.signal.aborted) setSignals(prev=>({...prev,[key]:{}})); });
       }
@@ -966,6 +967,8 @@ function FoundationHealth() {
       return <div key={signal+model} style={{borderInlineStart:"3px solid "+(model==="toto"?"#e44e96":"#16a34a"),paddingInline:9,overflowWrap:"anywhere"}}>
         <strong>{signal} · {model==="toto"?"Toto":"Chronos"}</strong>
         <div>{info?.status ?? (signals[signal]?"API unavailable":"Checking…")}</div>
+        {info && <div dir="rtl">آموزش مستقل · {info.training ? "در حال اجرا" : info.training_failed ? "ناموفق؛ در انتظار تلاش مجدد" : "در حال اجرا نیست"}
+          {info.info?.trained ? ` · آخرین آموزش: ${new Date(info.info.trained).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})}` : ""}</div>}
         {!!info?.origin && <small>Last input · {new Date(info.origin).toLocaleString("en-GB",{timeZone:"Asia/Tehran"})} Tehran</small>}
       </div>;
     }))}
@@ -1151,7 +1154,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         <div className="ai-action-buttons">
           {!isTraining ? (
             <button className="ai-action primary" disabled={isBusy || isWorker || isWalkforward} onClick={() => void runAction("train", () => startAiTraining(Number(days)), "Training started for both models and both signals.")}>
-              {busy === "train" ? <LoaderCircle className="ai-spin" size={15} /> : <Play size={15} />} Train both models
+              {busy === "train" ? <LoaderCircle className="ai-spin" size={15} /> : <Play size={15} />} Train LightGBM + CatBoost
             </button>
           ) : (
             <button className="ai-action danger" disabled={isBusy} onClick={() => void runAction("stop-train", stopAiTraining, "Training stop requested.")}>
@@ -1301,6 +1304,15 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
           <div><strong>MODEL DATA CARDS</strong><small>Artifact identity, training evidence, validation and live adaptation for each signal/model pair.</small></div>
           <span>Generation · {String(report?.model_generation_id || "legacy").slice(0, 12)}</span>
         </div>
+        {seriesReports.map(s=>{
+          const comparison=s.holdout_comparison;
+          return comparison && <div key={s.series_id} dir="rtl" className="ai-learning-note">
+            <bdi>{s.series_id.split("_").at(-1)}</bdi> · منتخب اعتبارسنجی: <bdi>{s.winner_by_selection_pinball}</bdi>
+            {" · "}کمترین خطای Holdout: <bdi>{comparison.leaders.join(" = ")}</bdi>
+            {" · "}اختلاف خطای Pinball مدل منتخب با بهترین نتیجه: {comparison.selected_excess_loss.toPrecision(4)}
+            {" · "}این مقایسه فقط برای ارزیابی است.
+          </div>;
+        })}
         <div className="ai-data-card-grid">
           {["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"].flatMap((sid) => ["lightgbm", "catboost"].map((model) => {
             const meta = modelMeta(sid, model);
@@ -1333,7 +1345,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
             </article>;
           }))}
         </div>
-        <small className="ai-learning-note">LightGBM and CatBoost are not refitted for every incoming sample. They are batch-retrained on the 24-hour schedule or when drift is detected. River updates the residual learner for each model only after its forecast is matched with an actual, non-impulse observation. Missing timestamps during downtime are not fabricated or replay-trained.</small>
+        <small className="ai-learning-note" dir="rtl">پس از راه‌اندازی مجدد، سیستم برای بازیابی مشاهدات جاافتاده تلاش می‌کند. River می‌تواند از نمونه‌های معتبر بازیابی‌شده یاد بگیرد. این یادگیری پیش‌بینی زنده یا رخداد ثبت‌شده برای زمان توقف ایجاد نمی‌کند.</small>
       </section>
       {(actionError || actionMessage || progress.error) && <div className={`ai-action-feedback ${actionError || progress.status === "failed" ? "is-error" : "is-ok"}`} role="status">{actionError || progress.error || actionMessage}</div>}
       {training.log_tail && <details className="ai-log-details"><summary>Training process log · latest output</summary><pre>{training.log_tail}</pre></details>}
