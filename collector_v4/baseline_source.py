@@ -160,6 +160,9 @@ def load_v4_registry(project_root: Path = ROOT) -> dict[str, dict[str, Any]]:
             if series_id in result:
                 raise ValueError(f"Duplicate Formula V4 series_id: {series_id}")
             result[series_id] = dict(graph)
+            for key in ("expected_source_lag_seconds", "arrival_grace_seconds"):
+                if key in payload:
+                    result[series_id].setdefault(key, payload[key])
     return result
 
 
@@ -167,6 +170,7 @@ def read_graph_revision_token(
     graph: dict[str, Any],
     *,
     project_root: Path = ROOT,
+    live_now_ms: int | None = None,
 ) -> str | None:
     """Return a cheap, consistent token for raw Hot/Cold telemetry revisions.
 
@@ -208,6 +212,14 @@ def read_graph_revision_token(
                 if row is None:
                     return None
                 revisions[str(path.relative_to(project_root))] = int(row[0])
+                if live_now_ms is not None:
+                    # A previously future native point may become usable without a write.
+                    # Probe the timestamp index inside this snapshot, not under a second lock.
+                    grid = live_now_ms - (live_now_ms - GRID_PHASE_MS) % GRID_MS
+                    ceiling = min(live_now_ms, grid + GRID_MS//2)
+                    revisions[path.name + ":head"] = int(conn.execute(
+                        "SELECT MAX(timestamp_ms) FROM raw_points WHERE timestamp_ms<=?", (ceiling,)
+                    ).fetchone()[0] or 0)
     identity = {"graph_id": graph.get("graph_id"), "series_id": graph.get("series_id"), "revisions": revisions}
     return hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -271,6 +283,14 @@ def latest_eligible_timestamp_ms(
             for path in equal:
                 heads[path] = cursors[path].fetchone()
     return None
+
+
+def read_live_rows(graph, project_root, now_ms, days=51):
+    """One bounded Hot/Cold snapshot for inference. No extra latest-row probe."""
+    from collector_v4.grid import DAY_MS, live_rows
+    rows, _ = read_graph_points(graph, project_root=project_root,
+                                lower_ms=now_ms-days*DAY_MS, upper_ms=now_ms, now_ms=now_ms)
+    return live_rows(rows, now_ms)
 
 
 def read_graph_points(

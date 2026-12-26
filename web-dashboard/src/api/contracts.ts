@@ -57,6 +57,7 @@ type Model = {
 type Report = {
   status?: string; model_generation_id?: string;
   series?: { series_id: string; status?: string; feature_version?: number; winner_by_selection_pinball?: string;
+    training_diagnostics?: {feature_matrix?: {weekly_missing?: Stats}};
     holdout_comparison?: { leaders: string[]; selected_excess_loss: number; mean_pinball_loss: Record<string,number> };
     models?: Record<string, Model> }[];
   trained_at_ms?: number; model_version?: number; feature_version?: number;
@@ -66,12 +67,14 @@ type Signal = {
   impulse_samples_excluded?: number; forecast_horizon_points?: number;
   active_model?: string; river_model_cards?: Record<string, Fields>; adaptation?: Fields;
   river_updates_by_model_this_cycle?: Stats; latest_timestamp_ms?: number;
-  impulse_diagnostics?: {river_eligibility?: Record<string,string>; deferred_slots?:number};
-  live_behavior?: {guard?: {guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string}};
+  impulse_diagnostics?: {river_eligibility?: Record<string,string>; deferred_slots?:number;
+    one_step?: Record<string,string>; missing_forecast_reason?: Record<string,string>};
+  live_behavior?: {clock?: {state:string; checked_ms:number; due_ms:number}; guard?: {guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string}};
   model_errors?: Record<string,string>;
 };
 type DayScores = Record<string,{n:number; wape?:number|null; coverage?:number|null}>;
 type Worker = { status?: string; series?: Record<string, Signal>; auto_training?: Fields; batch_training?: Fields;
+  worker_session_id?:string; pid?:number; started_ms?:number; stop_reason?:string;
   episodes?: Record<string,{latest?:Sample;day?:{models:DayScores;paired:DayScores};unavailable?:string[];error?:string;observed_slots?:number}> };
 type ReplayReport = {status?:string; event_time?:boolean; completed_at_ms?:number; training_window_days?:number; series?:Record<string,{
   status:string; source_rows:number; rows:number; feature_rows:number; reason?:string;
@@ -98,8 +101,10 @@ export type AIStatus = {
   live_health?: {
     overall?: string; heartbeat_ok?: boolean; worker_running?: boolean; model_generation_ready?: boolean; ready_tree_models?:number;
     last_cycle_ms?: number; watch_status?: string; training_status?: string;
+    schedule_driver?: {signal:string; model:string};
     signals?: Record<string, {
       models?: Record<string, Stats>; source_state?: string; latest_source_ms?: number;
+      arrival?:string; source_error?:string;
       source_age_ms?: number; cycle_status?: string; forecast_horizon_points?: number;
       next_forecast_ms?: number; last_cycle_river_updates?: number; last_cycle_impulses_skipped?: number;
       drift_detected?: boolean;

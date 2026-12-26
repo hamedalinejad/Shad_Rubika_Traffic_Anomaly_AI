@@ -14,7 +14,7 @@ import numpy as np
 import joblib
 
 from collector_v4.baseline_source import (
-    ROOT, load_v4_registry, latest_eligible_timestamp_ms, read_graph_revision_token,
+    ROOT, load_v4_registry, latest_eligible_timestamp_ms, read_graph_revision_token, read_live_rows,
 )
 from collector_v4.storage import GraphStore, write_json_atomic, StorageError
 from ai_engine.dual_models import (
@@ -30,7 +30,8 @@ from ai_engine.river_online import (
     load_model, load_model_state, learn_residual, predict_correction, save_model,
 )
 from ai_engine.state import AIStateStore
-from ai_engine.train_shadow import SERIES, canonical_rows
+from ai_engine.train_shadow import SERIES
+from collector_v4.grid import freshness, is_current, timing, due_slot
 from ai_engine.dual_train import train_all
 from src.session_spike import compute_short_term_impulse_signal
 
@@ -117,7 +118,7 @@ class DualAIWorker:
         self._read_failures = {}
         for sid in SERIES:
             try:
-                data[sid] = canonical_rows(self.registry[sid], 51, self.root, bounded_read=True)
+                data[sid] = read_live_rows(self.registry[sid], self.root, int(time.time()*1000))
             except Exception as exc:
                 self._read_failures[sid] = f"{type(exc).__name__}: {exc}"[:240]
                 print(f"{sid}: source unavailable: {exc}", file=sys.stderr)
@@ -134,6 +135,8 @@ class DualAIWorker:
         """
         self.output.mkdir(parents=True, exist_ok=True)
         path = self.output / "dual_worker_status.json"
+        if hasattr(self, "session_id"):
+            payload.update(worker_session_id=self.session_id, pid=os.getpid(), started_ms=self.started_ms)
         previous_failures = getattr(self, "_status_write_failures", 0)
         if previous_failures:
             payload = {**payload, "status_publish_failures_since_success": previous_failures}
@@ -170,6 +173,7 @@ class DualAIWorker:
             return True
 
     def _training_reason(self) -> str | None:
+        self._schedule_driver = None
         previous_status = self._read_worker_status()
         previous_auto = previous_status.get("auto_training") or {}
         retry_after = int(previous_auto.get("retry_after_ms") or 0)
@@ -191,10 +195,13 @@ class DualAIWorker:
             duration = self.retrain_ms
             if duration == 86400000 and report.get("isolated_state"):
                 from ai_engine.adaptive import interval
-                duration = min(interval(self.root,sid,k,report["model_generation_id"]) for sid in SERIES for k in MODEL_KEYS)
+                duration, sid, key = min((interval(self.root,sid,k,report["model_generation_id"]),sid,k)
+                                         for sid in SERIES for k in MODEL_KEYS)
+                if duration != self.retrain_ms:
+                    self._schedule_driver = dict(signal=sid, model=key)
             self._effective_interval = duration
             if age >= duration:
-                return "scheduled_24h_refresh"
+                return "scheduled_refresh"
             if age < min(self.retrain_ms, 3*3600000):
                 return None
             if any(bool(row.get("drift_detected")) and row.get("series_id") not in report.get("unavailable", {}) for row in self.selected_state.status().get("models", [])):
@@ -366,7 +373,8 @@ class DualAIWorker:
                     settled_by_model[model_key] += 1
                     # A horizon left over from a stopped worker is useful for
                     # inspection but is not a one-step River training target.
-                    if not one_step or impulse_map.get(target_ms) or impulse_map.get((model_key, target_ms)):
+                    if (not one_step or forecast["model_version"] != MODEL_VERSION
+                            or impulse_map.get(target_ms) or impulse_map.get((model_key, target_ms))):
                         self.dual_state.mark_river_updated(sid, model_key, target_ms, True)
                         excluded += 1
                         continue
@@ -538,9 +546,10 @@ class DualAIWorker:
         settlement_timings: dict[str, float] = {}
         forecast_timings: dict[str, float] = {}
         training_reason = self._training_reason()
-        if getattr(self,"_syncing",False) and training_reason in ("detected_model_drift","scheduled_24h_refresh","restore_missing_signal"):
+        if getattr(self,"_syncing",False) and training_reason in ("detected_model_drift","scheduled_refresh","restore_missing_signal"):
             training_reason = None
-        previous_auto = (self._read_worker_status().get("auto_training") or {})
+        previous_status = self._read_worker_status()
+        previous_auto = previous_status.get("auto_training") or {}
         retry_after = int(previous_auto.get("retry_after_ms") or 0)
         if (previous_auto.get("status") == "failed" and retry_after > int(time.time() * 1000)
                 and not training_reason):
@@ -566,7 +575,11 @@ class DualAIWorker:
             progress = self.output / "dual_worker_training_progress.json"
             auto_training = dict(status="running", reason=training_reason,
                                  started_at_ms=int(time.time()*1000), days=self.days)
-            if self.report_path.exists() and training_reason in ("scheduled_24h_refresh", "detected_model_drift","restore_missing_signal"):
+            if training_reason == "scheduled_refresh":
+                auto_training.update(interval_hours=self._effective_interval/3_600_000,
+                                     driver=self._schedule_driver,
+                                     policy="adaptive" if self._schedule_driver else "standard")
+            if self.report_path.exists() and training_reason in ("scheduled_refresh", "detected_model_drift","restore_missing_signal"):
                 self._fit_status = dict(auto_training)
                 self._fit = self._pool.submit(train_all, self.days, self.root, progress_file=progress)
             else:
@@ -614,6 +627,7 @@ class DualAIWorker:
                 "retrain_interval_hours": getattr(self,"_effective_interval",self.retrain_ms) / 3_600_000,
                 "retrain_due_at_ms": int(report.get("trained_at_ms", 0)) + getattr(self,"_effective_interval",self.retrain_ms),
                 "retrain_trigger": "adaptive schedule or detected drift",
+                "schedule_driver": self._schedule_driver,
                 "training_window_days": self.days,
             },
         }
@@ -621,7 +635,9 @@ class DualAIWorker:
             try:
                 own = data[sid]
                 if sid in self._read_failures:
-                    summary["series"][sid] = dict(status="source_unavailable",reason=self._read_failures[sid])
+                    error = self._read_failures[sid]
+                    summary["series"][sid] = dict(status="source_unavailable", reason=error,
+                        error_stage="source", source_busy=".snapshot.lock" in error)
                     continue
                 if sid in report.get("unavailable", {}):
                     summary["series"][sid] = {"status":"waiting_for_history","reason":report["unavailable"][sid]}
@@ -677,6 +693,29 @@ class DualAIWorker:
                 marker = (sid,report.get("model_generation_id"))
                 river_updates, impulse_excluded, river_updates_by_model, settled_by_model = self._settle_and_learn(sid, own, impulse_map)
                 outcomes = self.dual_state.river_outcomes(sid, until)
+                continuity = self.dual_state.one_step_status(sid, until, MODEL_KEYS)
+                prior = (previous_status.get("series") or {}).get(sid) or {}
+                reasons = {}
+                for key in MODEL_KEYS:
+                    if key in outcomes:
+                        continue
+                    reason = continuity[key]
+                    if reason == "version_mismatch":
+                        reasons[key] = reason
+                        continue
+                    if until-STEP_MS not in context.raw:
+                        reason = "source_gap"
+                    elif prior.get("latest_timestamp_ms") == until-STEP_MS:
+                        if key in (prior.get("model_errors") or {}):
+                            reason = "prior_model_error"
+                        elif prior.get("status") in ("source_stale", "waiting_for_contiguous_source"):
+                            reason = prior["status"]
+                        elif prior.get("model_generation_id") and prior["model_generation_id"] != marker[1]:
+                            reason = "generation_changed"
+                    elif prior.get("latest_timestamp_ms") == until:
+                        reason = ((prior.get("impulse_diagnostics") or {}).get("missing_forecast_reason") or {}).get(key, reason)
+                    reasons[key] = reason
+                impulse_diagnostics.update(one_step=continuity, missing_forecast_reason=reasons)
                 impulse_diagnostics["river_eligibility"] = {
                     key: ("failed" if key in self._learn_errors else
                           "learned" if outcomes.get(key) == "learned" else
@@ -688,13 +727,9 @@ class DualAIWorker:
                           outcomes.get(key, "no_forecast"))
                     for key in MODEL_KEYS
                 }
-                if marker not in self._recovery and not getattr(self,"_syncing",False):
-                    from ai_engine.adaptive import catch_up
-                    try:
-                        catch_up(self,sid,own,impulse_map,report,context=context)
-                        self._recovery.add(marker)
-                    except Exception as exc:
-                        print("River catch-up deferred",str(exc)[:160],flush=True)
+                # Recovery drains only the durable issued-forecast queue above.
+                if not getattr(self,"_syncing",False) and not self._learn_errors:
+                    self._recovery.add(marker)
                 state_after_learning = self.dual_state.comparison(7, model_version=MODEL_VERSION)
                 selected_settled = self.selected_state.settle_many(sid, own)
                 for settled_row in selected_settled:
@@ -711,8 +746,11 @@ class DualAIWorker:
                 own_ts = [int(r["timestamp_ms"]) for r in own]
                 own_values = [float(r["value"]) for r in own]
                 latest = own_ts[-1]
-                from collector_v4.grid import is_current
-                fresh = is_current(latest, int(time.time()*1000))
+                checked = int(time.time()*1000)
+                lag, grace = timing(self.registry[sid])
+                fresh = is_current(latest, checked, lag, grace)
+                live_behavior["clock"] = dict(checked_ms=checked, lag_seconds=lag, grace_seconds=grace,
+                    due_ms=due_slot(checked, lag), state=freshness(latest, checked, lag, grace))
                 # A missing source slot must not take down predictions for the OTHER
                 # series. Settlement and River updates above remain durable; resume
                 # forecasting this series once a complete 61-point window returns.
@@ -723,7 +761,7 @@ class DualAIWorker:
                         "status": "waiting_for_contiguous_source",
                         "rows": len(own), "latest_timestamp_ms": latest,
                         "river_updates_this_cycle": river_updates,
-                        "candidate_forecasts_settled": river_updates + impulse_excluded,
+                        "candidate_forecasts_settled": sum(settled_by_model.values()),
                         "impulse_samples_excluded": impulse_excluded,
                         "forecast_horizon_points": 0,
                         "source_gap_in_recent_61_points": True,
@@ -752,12 +790,14 @@ class DualAIWorker:
                                 for k,v in zip(keys,band):
                                     if k!="expected_log":
                                         row[k]=math.log1p(v)
+                        if not model_rows or model_rows[0]["target_timestamp_ms"] != latest + STEP_MS or model_rows[0]["forecast_origin_ms"] != latest:
+                            raise ValueError("Invalid one-step forecast origin or target")
                         forecasts[model_key] = model_rows
                         if fresh:
                             # Refresh all future targets. The point that has become actual
                             # was settled above and is never overwritten by this upsert.
                             written=self.dual_state.upsert_future_forecasts(sid, model_key, model_rows)
-                            if written and model_rows:
+                            if written:
                                 from ai_engine.band_evidence import record
                                 record(self.root,sid,model_key,latest,report.get("model_generation_id"),adjusted[0],own,
                                        context=context, shadow=shadow.get(model_key))
@@ -766,7 +806,7 @@ class DualAIWorker:
                         model_errors[model_key] = f"{type(exc).__name__}: {exc}"[:160]
                 model_errors.update(self._learn_errors)
                 if not forecasts:
-                    summary["series"][sid] = dict(status="failed",model_errors=model_errors,latest_timestamp_ms=latest,
+                    summary["series"][sid] = dict(status="failed",error_stage="model_pipeline",model_errors=model_errors,latest_timestamp_ms=latest,
                                                   live_behavior=live_behavior, impulse_diagnostics=impulse_diagnostics)
                     continue
                 forecast_timings[sid] = round((time.perf_counter() - forecast_started) * 1000, 2)
@@ -831,7 +871,7 @@ class DualAIWorker:
                     "candidate_models": list(forecasts), "model_errors": model_errors,
                     "river_updates_this_cycle": river_updates,
                     "selected_forecasts_settled": len(selected_settled),
-                    "candidate_forecasts_settled": river_updates + impulse_excluded,
+                    "candidate_forecasts_settled": sum(settled_by_model.values()),
                     "settled_by_model_this_cycle": settled_by_model,
                     "river_updates_by_model_this_cycle": river_updates_by_model,
                     "river_updates_total": {
@@ -900,7 +940,7 @@ class DualAIWorker:
                     "next_forecast_timestamp_ms": latest + STEP_MS if fresh else None,
                 }
             except Exception as exc:
-                summary["series"][sid] = dict(status="failed",reason=f"{type(exc).__name__}: {exc}"[:160])
+                summary["series"][sid] = dict(status="failed",error_stage="processing",reason=f"{type(exc).__name__}: {exc}"[:160])
         comparison = self.dual_state.comparison(7, model_version=MODEL_VERSION)
         states = {sid:r.get("status","unknown") for sid,r in summary["series"].items()}
         ready = sum(value == "ready" for value in states.values())
@@ -927,10 +967,11 @@ def _source_watch_signature(registry: dict[str, dict[str, Any]], root: Path) -> 
     """
     signature: list[tuple[Any, ...]] = []
     for sid in SERIES:
-        graph = registry[sid]
         try:
-            latest = latest_eligible_timestamp_ms(graph, project_root=root)
-            revision = read_graph_revision_token(graph, project_root=root)
+            graph = registry[sid]
+            now = int(time.time()*1000)
+            revision = read_graph_revision_token(graph, project_root=root, live_now_ms=now)
+            latest = None if revision else latest_eligible_timestamp_ms(graph, project_root=root, before_ms=now+1)
         except Exception as exc:
             signature.append((sid, "unavailable", type(exc).__name__))
             continue
@@ -1032,7 +1073,27 @@ def main():
                 worker._resync=True
         threading.Thread(target=sync,daemon=True).start()
     diagnostics = DiagnosticLog(worker.output)
-    registry = load_v4_registry(root)
+    worker.session_id = diagnostics.run_id
+    worker.started_ms = int(time.time()*1000)
+    reason = "error"
+    try:
+        startup = worker._read_worker_status()
+        startup.pop("stopped_ms", None)
+        startup.pop("stop_reason", None)
+        startup.update(source_watch_status="starting", status="starting", heartbeat_timestamp_ms=worker.started_ms)
+        worker._write_worker_status(startup)
+        reason = _watch(worker, args, diagnostics)
+    except KeyboardInterrupt:
+        reason = "interrupted"
+    finally:
+        diagnostics.session_end(reason)
+        final = worker._read_worker_status()
+        final.update(source_watch_status="stopped", stopped_ms=int(time.time()*1000), stop_reason=reason)
+        worker._write_worker_status(final)
+
+
+def _watch(worker, args, diagnostics):
+    root, registry = worker.root, worker.registry
     print("Shad/Rubika AI Engine V6 · LightGBM + CatBoost + River · rolling 10-step forecast · Collector V4 read-only")
     last_signature: tuple[Any, ...] | None = None
     failed_signature: tuple[Any, ...] | None = None
@@ -1061,7 +1122,7 @@ def main():
                         retry_after_monotonic = time.monotonic()+12 if retry_read else 0.
                         result["heartbeat_timestamp_ms"] = int(time.time() * 1000)
                         result["last_source_check_ms"] = result["heartbeat_timestamp_ms"]
-                        result["source_watch_status"] = "source_changed_and_processed"
+                        result["source_watch_status"] = "source_retry" if retry_read else "source_changed_and_processed"
                         signature_text = json.dumps(signature, ensure_ascii=False, sort_keys=True, default=str)
                         result["source_signature_hash"] = hashlib.sha256(signature_text.encode("utf-8")).hexdigest()
                         worker._write_worker_status(result)
@@ -1092,9 +1153,9 @@ def main():
                 if args.once:
                     print(json.dumps({"status": "no_new_source_data", "source_signature": signature}, ensure_ascii=False, default=str))
             if args.once:
-                break
+                return "once_complete" if failed_signature is None else "once_failed"
         except KeyboardInterrupt:
-            break
+            return "interrupted"
         except Exception as exc:
             diagnostics.error("source_watch", exc)
             _publish_watch_heartbeat(
@@ -1102,6 +1163,8 @@ def main():
                 error=f"{type(exc).__name__}: {exc}",
             )
             print(json.dumps({"status": "error", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+            if args.once:
+                return "once_failed"
         time.sleep(max(5, args.interval))
 
 

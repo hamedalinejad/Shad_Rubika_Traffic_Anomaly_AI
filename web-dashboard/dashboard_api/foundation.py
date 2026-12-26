@@ -6,6 +6,8 @@ import time
 import json
 from urllib.parse import parse_qs
 from collector_v4.grid import STEP_MS, DAY_MS, is_current
+from collector_v4.baseline_source import load_v4_registry
+from collector_v4.grid import timing
 from dashboard_api.shad_rubika import SERIES
 from ai_engine.contracts import FOUNDATION_MODELS
 
@@ -13,8 +15,15 @@ from ai_engine.contracts import FOUNDATION_MODELS
 def curves(root, query):
     params = parse_qs(query)
     sid = params['sid'][0]
+    registry = load_v4_registry(root)
+    if sid == "*" and params.get("summary") == ["1"]:
+        return {key: _curves(root, params, key, timing(registry.get(key, {}))) for key in SERIES}
     if sid not in SERIES:
         raise ValueError('Unknown series')
+    return _curves(root, params, sid, timing(registry.get(sid, {})))
+
+
+def _curves(root, params, sid, clock):
     now = int(time.time()*1000)
     end = min(now+20*STEP_MS, int(params.get('end', [now])[0]))
     start = max(end-100*DAY_MS, int(params.get('start', [end-DAY_MS])[0]))
@@ -35,7 +44,7 @@ def curves(root, query):
                     not all(isinstance(x,(int,float)) and math.isfinite(x) for x in row) or sorted(row)!=row for row in future):
                 future = []
                 data["status"] = "Invalid quantiles"
-            data['stale'] = not is_current(origin, now)
+            data['stale'] = not is_current(origin, now, *clock)
             if data['stale'] or data.get('status') != 'ready':
                 future = []
                 if data['status'] == 'ready':

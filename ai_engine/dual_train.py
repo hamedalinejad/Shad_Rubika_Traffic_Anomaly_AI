@@ -475,7 +475,7 @@ def _train_all(days, root, progress_file):
     # Diagnostics are best-effort and must never fail an otherwise successful model publish.
     try:
         from ai_engine.diagnostic_log import DiagnosticLog
-        DiagnosticLog(output).training_completed(report)
+        DiagnosticLog(output, worker_session=False).training_completed(report)
     except Exception as diagnostic_exc:
         print(f"AI training diagnostics unavailable; training remains successful: {type(diagnostic_exc).__name__}: {diagnostic_exc}", flush=True)
     # Keep the active and one previous immutable generation for rollback/debugging.

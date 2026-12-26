@@ -24,7 +24,8 @@ def query(root, raw):
         raise ValueError('Invalid window')
     graph = load_v4_registry(root)[sid]
     with _locks[sid]:
-        rev = read_graph_revision_token(graph,project_root=root)
+        from collector_v4.grid import timing, live_rows
+        rev = read_graph_revision_token(graph,project_root=root,live_now_ms=now)
         key = (str(root),start,end,rev,revision(root,sid))
         previous = _cache.get(sid)
         if rev and previous and previous[0]==key:
@@ -32,8 +33,8 @@ def query(root, raw):
         else:
             rows,_ = read_graph_points(graph,project_root=root,
                 lower_ms=start-WARM-LOOKBACK*DAY-3*STEP, upper_ms=min(now,end+60000), now_ms=now)
-            report = analyze(canonical_rows_by_time(rows,model_time=True),start,end,root=root,sid=sid)
+            report = analyze(live_rows(rows,now),start,end,root=root,sid=sid)
             if rev and not report["unavailable"]:
                 _cache[sid] = (key,report)
         last = report['points'][-1]['t'] if report['points'] else None
-        return dict(report,sid=sid,last=last,stale=not is_current(last,now))
+        return dict(report,sid=sid,last=last,stale=not is_current(last,now,*timing(graph)))

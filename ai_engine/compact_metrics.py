@@ -97,14 +97,16 @@ def recent(output,sid,end):
         AND target_timestamp_ms-forecast_origin_ms=120000''',(sid,start,end)):
         forecasts[key][t]=[max(0,math.expm1(v)) for v in q]
     heads={}
-    for key in ('toto','chronos'):
+    from ai_engine.contracts import FOUNDATION_MODELS
+    for key in FOUNDATION_MODELS:
         folder=root/'data/foundation'/sid/key
         try:
             from ai_engine.durable import read_head
             status=read_head(folder)
             from collector_v4.grid import is_current
             import time
-            if status.get('status')=='ready' and not is_current(int(status.get('origin') or 0),int(time.time()*1000)):
+            if status.get('status')=='ready' and not is_current(int(status.get('origin') or 0),int(time.time()*1000),
+                    status.get('lag_seconds',300),status.get('grace_seconds',60)):
                 status['status']='stale'
             info=status.get('info',{})
             heads[key]=[str(status.get('status','unavailable'))[:90],status.get('origin'),info.get('trained'),info.get('selected'),

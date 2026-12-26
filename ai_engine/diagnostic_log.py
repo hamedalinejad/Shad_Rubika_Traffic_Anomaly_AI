@@ -105,7 +105,7 @@ def _formula_config() -> dict[str, Any]:
             "file": FILE_NAME, "schema_version": LOG_SCHEMA_VERSION,
             "snapshot_interval_ms": INTERVAL_MS,
             "max_file_bytes": MAX_BYTES,
-            "record_kinds": ["worker_session_start", "formula_config", "training_progress", "training_complete",
+            "record_kinds": ["worker_session_start", "worker_session_end", "formula_config", "training_progress", "training_complete",
                              "head_training", "snapshot", "error", "model_event", "incident_health",
                              "state_change", "slot", "training_decision"],
             "rotation_policy": "retain recent records and latest formula_config, training_complete and per-model head_training",
@@ -208,7 +208,7 @@ def _formula_config() -> dict[str, Any]:
             "max_learning_residual_log": MAX_LEARN_RESIDUAL_LOG,
             "feature_expansion": "each model feature becomes value plus missingness indicator; non-finite value is stored as 0 with missing flag 1",
             "residual_target": "actual_log1p - (batch_expected_log); batch_expected_log=final_expected_log-river_correction_log",
-            "update_timing": "after target actual settles; exactly-once timestamp watermark",
+            "update_timing": "issued one-step forecasts only; resume persisted settlements in timestamp order",
             "impulse_policy": "ordered delayed settlement; replay confirmed weekly targets, exclude shocks",
         },
         "forecast": {
@@ -252,7 +252,7 @@ def _compact_model_metrics(metric: dict[str, Any]) -> dict[str, Any]:
 
 
 class DiagnosticLog:
-    def __init__(self, output: Path, interval_ms: int = INTERVAL_MS):
+    def __init__(self, output: Path, interval_ms: int = INTERVAL_MS, *, worker_session=True):
         self.path = Path(output) / FILE_NAME
         self.interval_ms = max(60_000, int(interval_ms))
         self.last_snapshot_ms = self._last_snapshot_time()
@@ -270,10 +270,17 @@ class DiagnosticLog:
         self._slots = {}
         self._heads = {}
         self._decision = None
+        if not worker_session:
+            return
         self._append({"v": LOG_SCHEMA_VERSION, "kind": "worker_session_start",
                       "timestamp_ms": int(time.time() * 1000), "run_id": self.run_id,
                       "pid": os.getpid(), "interval_ms": self.interval_ms,
                       "python": platform.python_version(), "platform": platform.platform()})
+
+    def session_end(self, reason):
+        self._append(dict(v=LOG_SCHEMA_VERSION, kind="worker_session_end", timestamp_ms=int(time.time()*1000),
+                          pid=os.getpid(), run_id=self.run_id, reason=reason,
+                          uptime_seconds=round(time.monotonic()-self.started_monotonic, 2)))
 
     def _tail_items(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
@@ -408,7 +415,7 @@ class DiagnosticLog:
                                     "timestamp_exact_autocorrelation_log1p"),
                     "fit": _pick(training,"candidate_fit","feature_preparation_seconds","total_series_training_seconds","split"),
                     "features": _pick(matrix,"columns","overall_missing_pct","target_log1p","feature_group_missing_pct","feature_missing_pct",
-                                      "top_abs_feature_target_correlations"),
+                                      "weekly_missing","top_abs_feature_target_correlations"),
                     "models": models,
                 })
             self._append({
@@ -525,7 +532,7 @@ class DiagnosticLog:
             live = {}
         eligibility = (row.get("impulse_diagnostics") or {}).get("river_eligibility")
         signature = (t, actual, models, point.get("change"), point.get("gap"), live.get("guard"),
-                     live.get("input_value"), eligibility)
+                     live.get("input_value"), eligibility, row.get("status"))
         if self._slots.get(sid) == signature:
             return
         event = dict(v=LOG_SCHEMA_VERSION,kind="slot",timestamp_ms=now,signal=sid,slot_ms=t,
@@ -536,6 +543,8 @@ class DiagnosticLog:
                      missing_features=(row.get("feature_health") or {}).get("missing_count"),
                      river_updates=row.get("river_updates_by_model_this_cycle"),
                       river_eligibility=eligibility,
+                      **_pick(row.get("impulse_diagnostics"),"one_step","missing_forecast_reason"),
+                      clock=live.get("clock"),
                      change_pct_by_minutes={k:v.get("change_pct") for k,v in (live.get("exact_lag_changes") or {}).items()},
                      **_pick(live,"input_value","source_timestamp_ms","source_lag_seconds"),
                      **(live.get("guard") or {}),
@@ -548,7 +557,7 @@ class DiagnosticLog:
         if now >= getattr(self, "_progress_due", 0):
             self._progress_due = now + 60_000
             self._training_progress_event()
-        decision = _pick(status.get("auto_training"),"status","reason")
+        decision = _pick(status.get("auto_training"),"status","reason","policy","driver","interval_hours")
         if decision and decision != self._decision:
             self._append(dict(v=LOG_SCHEMA_VERSION,kind="training_decision",timestamp_ms=now,
                               schedule=_pick(status.get("batch_training"),"trained_at_ms","retrain_interval_hours",
@@ -560,13 +569,15 @@ class DiagnosticLog:
             from collector_v4.grid import is_current
             health = {}
             for sid, row in (status.get("series") or {}).items():
-                signal = dict(status=row.get("status"),reason=row.get("reason"),
+                signal = dict(status=row.get("status"),reason=row.get("reason"),error_stage=row.get("error_stage"),
                               errors=row.get("model_errors") or {})
                 guard = (row.get("impulse_diagnostics") or {}).get("protected_latest")
                 if guard is not None:
                     signal["input_guard"] = bool(guard)
                 if row.get("latest_timestamp_ms"):
-                    signal["source_fresh"]=is_current(row["latest_timestamp_ms"],now)
+                    clock = (row.get("live_behavior") or {}).get("clock") or {}
+                    signal["source_fresh"]=is_current(row["latest_timestamp_ms"],now,
+                                                      clock.get("lag_seconds",300), clock.get("grace_seconds",60))
                 for model in FOUNDATION_MODELS:
                     head=read_head(self.path.parent.parent/"foundation"/sid/model)
                     info = head.get("info") or {}
@@ -579,9 +590,10 @@ class DiagnosticLog:
                             "best_epoch","fit_seconds")))
                         self._heads[sid,model] = training_id
                     state=str(head.get("status","unavailable"))[:100]
-                    if state=="ready" and not is_current(head.get("origin"),now):
+                    if state=="ready" and not is_current(head.get("origin"),now,head.get("lag_seconds",300),
+                                                         head.get("grace_seconds",60)):
                         state="stale"
-                    signal[model]=[state,head.get("publication_error"),bool(head.get("training_failed"))]
+                    signal[model]=[state,head.get("error") or head.get("publication_error"),bool(head.get("training_failed"))]
                 health[sid]=signal
             if health!=getattr(self,"_health",None):
                 self._append(dict(v=LOG_SCHEMA_VERSION,kind="state_change",timestamp_ms=now,series=health))

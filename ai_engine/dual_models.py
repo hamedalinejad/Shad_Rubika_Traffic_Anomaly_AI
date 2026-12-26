@@ -437,6 +437,21 @@ def _feature_importance_summary(model_key: str, model: Any) -> dict[str, Any]:
         return {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"[:160]}
 
 
+def _weekly_missing(X, targets, source):
+    """Partition missing exact lags by timestamp, without guessing why a point was rejected."""
+    from ai_engine.model import WEEK_SLOTS
+    start, stop = FEATURE_GROUPS["exact_weekly_lags"]
+    missing = ~np.isfinite(X[:, start:stop])
+    required = np.asarray(targets)[:, None] - np.arange(1, stop-start+1)*WEEK_SLOTS*STEP_MS
+    warm = required < source[0]
+    absent = missing & ~warm & ~np.isin(required, source)
+    eligible = int((~warm).sum())
+    return dict(warmup=int((missing & warm).sum()), absent_source=int(absent.sum()),
+                unavailable_with_source=int((missing & ~warm & ~absent).sum()),
+                eligible=eligible, missing_after_warmup_pct=round(100*int((missing & ~warm).sum())/eligible, 3)
+                if eligible else None)
+
+
 def _feature_matrix_diagnostics(X: np.ndarray, y: np.ndarray) -> dict[str, Any]:
     """Compact but rich diagnostics for feature availability, scale and target association."""
     X = np.asarray(X, dtype=np.float64)
@@ -800,7 +815,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "feature_preparation_seconds": round(feature_elapsed_seconds, 3),
             "model_fit_seconds": model_fit_seconds,
             "total_series_training_seconds": round(time.perf_counter() - training_started, 3),
-            "feature_matrix": _feature_matrix_diagnostics(X, y),
+            "feature_matrix": {**_feature_matrix_diagnostics(X, y),
+                               "weekly_missing": _weekly_missing(X, target_ts, timestamps_ms)},
             "split": {
                 "train_rows": int(len(train_y)), "validation_rows": int(len(validation_y)),
                 "calibration_rows": int(len(calibration_y)), "holdout_rows": int(len(test_y)),

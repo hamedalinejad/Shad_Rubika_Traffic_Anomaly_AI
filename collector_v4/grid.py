@@ -48,12 +48,32 @@ def canonical_rows_by_time(rows: list[dict], *, model_time: bool = False) -> lis
     return [r for _, r in sorted(selected.items())]
 
 
-def is_current(slot_ms: int | None, now_ms: int, lag_seconds=LAG_SECONDS, grace_seconds=60) -> bool:
-    """Accept the previous slot only during the expected arrival interval."""
+def timing(graph: dict) -> tuple[int, int]:
+    return (int(graph.get("expected_source_lag_seconds", LAG_SECONDS)),
+            int(graph.get("arrival_grace_seconds", 60)))
+
+
+def freshness(slot_ms: int | None, now_ms: int, lag_seconds=LAG_SECONDS, grace_seconds=60) -> str:
+    """Lag is a delivery deadline, never a lower bound on observation age."""
     if slot_ms is None:
-        return False
+        return "missing"
+    if slot_ms > now_ms:
+        return "future_invalid"
     due = due_slot(now_ms, lag_seconds)
+    if slot_ms > due:
+        return "early_valid"
+    if slot_ms == due:
+        return "fresh"
     pending = now_ms <= due + (lag_seconds + grace_seconds) * 1000
-    # Already observed data can arrive one cycle earlier than the polling clock.
-    return slot_ms <= now_ms and (slot_ms in (due, due + STEP_MS)
-                                  or (pending and slot_ms == due - STEP_MS))
+    return "waiting" if pending and slot_ms == due - STEP_MS else "stale"
+
+
+def is_current(slot_ms: int | None, now_ms: int, lag_seconds=LAG_SECONDS, grace_seconds=60) -> bool:
+    return freshness(slot_ms, now_ms, lag_seconds, grace_seconds) in ("early_valid", "fresh", "waiting")
+
+
+def live_rows(rows, now_ms):
+    """Reject future native timestamps before choosing the winner for each slot."""
+    observed = [r for r in rows if int(r["timestamp_ms"]) <= now_ms]
+    return [r for r in canonical_rows_by_time(observed, model_time=True)
+            if r["timestamp_ms"] <= now_ms]

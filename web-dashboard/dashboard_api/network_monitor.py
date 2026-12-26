@@ -17,7 +17,7 @@ from ai_engine.network_bands import Settings, analyse, episodes, metrics, histor
 from dashboard_api.shad_rubika import SERIES
 from ai_engine.episodes import analyze
 from ai_engine.band_evidence import revision
-from collector_v4.grid import canonical_rows_by_time, is_current
+from collector_v4.grid import canonical_rows_by_time, is_current, timing
 from ai_engine.durable import read_head
 from ai_engine.contracts import TREE_MODELS, FOUNDATION_MODELS
 
@@ -47,7 +47,7 @@ def _live_status(root, sid, now, latest, lag, grace):
     heartbeat = worker.get("heartbeat_timestamp_ms") or worker.get("timestamp_ms") or 0
     aligned = latest is not None and signal.get("latest_timestamp_ms") == latest
     for key in TREE_MODELS:
-        if now - heartbeat >= 60_000:
+        if worker.get("source_watch_status") == "stopped" or now - heartbeat >= 60_000:
             errors.setdefault(key, "وضعیت تازه از Worker دریافت نشده است")
         elif signal.get("status") not in ("ready", "partial"):
             errors.setdefault(key, signal.get("reason") or signal.get("status") or worker.get("status") or "waiting")
@@ -56,7 +56,7 @@ def _live_status(root, sid, now, latest, lag, grace):
     for key in FOUNDATION_MODELS:
         head = read_head(root / "data/foundation" / sid / key)
         if head.get("status") != "ready":
-            errors[key] = str(head.get("status") or "وضعیت مدل در دسترس نیست")[:180]
+            errors[key] = str(head.get("error") or head.get("status") or "وضعیت مدل در دسترس نیست")[:180]
         elif not is_current(head.get("origin"), now, lag, grace):
             errors[key] = "پیش‌بینی تازه در دسترس نیست"
     return dict(errors=errors, river=(signal.get("impulse_diagnostics") or {}).get("river_eligibility")
@@ -66,7 +66,7 @@ def _live_status(root, sid, now, latest, lag, grace):
 def _calculate(sid, graph, root, end, cfg, now, pending, historical):
     # Prevent duplicate work when multiple tabs refresh on the same revision.
     with _LOCKS[sid]:
-        rev = read_graph_revision_token(graph, project_root=root)
+        rev = read_graph_revision_token(graph, project_root=root, live_now_ms=None if historical else now)
         rev=(rev,revision(root,sid)) if rev else None
         key = (str(root), sid, rev, end, cfg, pending, historical)
         with _CACHE_LOCK:
@@ -86,14 +86,15 @@ def _calculate(sid, graph, root, end, cfg, now, pending, historical):
                             prior = (str(root), sid, rev, end-STEP_MS, cfg, flag, False)
                             if prior in _CACHE and _CACHE[prior][2] == end-STEP_MS:
                                 return _CACHE[prior]
-        # A fresh observation can arrive one cycle before its nominal polling time.
-        upper = end if historical else end + STEP_MS
+        upper = end if historical else now
         rows, audit = read_graph_points(graph, project_root=root,
                                        lower_ms=history_start(end, cfg) - TOLERANCE_MS,
                                        upper_ms=min(upper + TOLERANCE_MS, now), now_ms=now)
+        if not historical:
+            rows = [r for r in rows if canonical_slot(int(r["timestamp_ms"]))[0] <= now]
         latest = canonical_slot(int(rows[-1]["timestamp_ms"]))[0] if rows else None
         waiting = pending and latest == end - STEP_MS
-        origin = latest if waiting or (not historical and latest == upper) else end
+        origin = latest if waiting or (not historical and latest and latest > end) else end
         p = analyse(rows, origin, cfg, forecast=not historical and latest == origin)
         # Keep the independent monitor interval and attach the operational
         # model decision at the identical observed slot.
@@ -158,17 +159,21 @@ def monitor(hours=12, end_ms=None, *, root: Path = ROOT, now_ms=None, example=Fa
     items = []
     for sid in SERIES:
         try:
+            graph_end = end
             if example:
                 points = analyse(generate(sid), end, cfg, forecast=not historical)
                 data = points, episodes(points), end, {}
             else:
-                data = _calculate(sid, registry[sid], root, end, cfg, now, pending, historical)
+                graph_lag, graph_grace = timing(registry[sid])
+                graph_end = end if historical else due_slot(now, graph_lag)
+                pending = not historical and now <= graph_end + (graph_lag + graph_grace)*1000
+                data = _calculate(sid, registry[sid], root, graph_end, cfg, now, pending, historical)
             points, events, latest, excluded = data
-            first = start + STEP_MS if latest == end + STEP_MS else start
-            item = present(sid, points, events, latest, first, end, pending, excluded)
+            first = max(graph_end, latest or graph_end) - hours * 3_600_000 + STEP_MS
+            item = present(sid, points, events, latest, first, graph_end, pending, excluded)
             if not historical and not example:
                 try:
-                    item["live"] = _live_status(root, sid, now, latest, lag, grace)
+                    item["live"] = _live_status(root, sid, now, latest, graph_lag, graph_grace)
                 except (TypeError, AttributeError, ValueError):
                     item["live"] = {"unavailable": True}
             items.append(item)

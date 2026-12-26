@@ -96,10 +96,11 @@ def publish_head(path, data):
         except (ValueError,TypeError,OSError,sqlite3.Error):
             mode='unavailable'
     state=(mode,data.get('status','unknown')[:120],data.get('version'),data.get('training_failed',False),
-           data.get('checkpoint'))
+           data.get('checkpoint'),data.get('error'))
     if state!=_last.get(path):
         head_event(folder,'publication',dict(storage=mode,status=state[1],version=state[2],
-                   training_failed=state[3],checkpoint=state[4],error=data.get('publication_error')))
+                   training_failed=state[3],checkpoint=state[4],error=data.get('publication_error'),
+                   error_stage=data.get('error_stage'),pipeline_error=data.get('error')))
         if mode!='sqlite':
             print('Foundation status',folder.parent.name,folder.name,mode,data.get('publication_error'),flush=True)
         _last[path]=state

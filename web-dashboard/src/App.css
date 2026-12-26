@@ -1593,6 +1593,12 @@ body { background: radial-gradient(ellipse 70% 48% at 90% -12%,rgba(51,130,224,.
 .ai-operations-kpis b,.ai-operations-total b{display:block;font-size:11px;margin-top:5px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .ai-operations-total b{font-size:17px}
 .ai-operations-signals{display:grid;gap:8px;margin-top:9px}
+.ai-continuity-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px;margin-block-start:12px}
+.ai-continuity-grid article{min-width:0;border:1px solid var(--line,#dbe2ea);border-radius:10px;padding:12px;overflow-wrap:anywhere}
+.ai-continuity-grid small{display:block;line-height:1.9;margin-top:5px;color:var(--muted)}
+.ai-continuity-grid table{width:100%;margin-block:10px;border-collapse:collapse;font-size:12px;text-align:center}
+.ai-continuity-grid :is(th,td){border-bottom:1px solid var(--line,#dbe2ea);padding:8px 4px;white-space:normal}
+.ai-continuity-grid .ai-step-warning{background:#e5a31726;font-weight:700}
 .ai-operations-signal{border:1px solid var(--line,#dbe2ea);padding:9px;border-radius:8px;min-width:0}
 .ai-operations-signal>strong{display:flex;align-items:center;justify-content:space-between;font-size:10px}
 .ai-operations-signal>small{display:block;font-size:9px;color:var(--muted);margin-top:5px;line-height:1.55;overflow-wrap:anywhere}

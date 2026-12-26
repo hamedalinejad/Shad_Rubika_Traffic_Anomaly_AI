@@ -50,19 +50,16 @@ def handle_source_dashboard_get(handler, path: str, parsed, services: dict) -> b
     if path == "/api/health":
         from collector_v4.baseline_source import load_v4_registry, latest_eligible_timestamp_ms, ROOT
         import time
-        from collector_v4.collector import load_registry
-        from collector_v4.grid import LAG_SECONDS, due_slot, canonical_slot, is_current
+        from collector_v4.grid import timing, due_slot, canonical_slot, is_current
         try:
             now = int(time.time() * 1000)
-            cfg = load_registry()
-            lag = int(cfg.get("expected_source_lag_seconds", LAG_SECONDS))
-            grace = int(cfg.get("arrival_grace_seconds", 60))
-            due = due_slot(now, lag)
             registry = load_v4_registry(ROOT)
             status = {}
             for sid in ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"):
                 graph = registry.get(sid)
-                latest = latest_eligible_timestamp_ms(graph, project_root=ROOT) if graph else None
+                lag, grace = timing(graph or {})
+                due = due_slot(now, lag)
+                latest = latest_eligible_timestamp_ms(graph, project_root=ROOT, before_ms=now+1) if graph else None
                 slot = canonical_slot(latest)[0] if latest is not None else None
                 status[sid] = {"registered": graph is not None, "latest_timestamp_ms": latest,
                                "latest_slot_ms": slot, "due_slot_ms": due,

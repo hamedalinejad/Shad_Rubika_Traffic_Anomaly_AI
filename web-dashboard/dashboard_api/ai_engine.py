@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from ai_engine.generation_state import active_state
-from collector_v4.grid import is_current
+from collector_v4.grid import is_current, timing as graph_timing, freshness
 import math
 import ctypes
 import os
@@ -591,11 +591,11 @@ def _generate_holdout_replay(
             "method": "strict_chronological_holdout_no_future_features"}
 
 
-def _filter_expired(curves, now):
+def _filter_expired(curves, now, clock=()):
     removed = set()
     for key, rows in curves.items():
         valid = [point for point in rows if point.get("status") != "FORECAST_PENDING"
-                 or is_current(point.get("forecast_origin_ms"), now)]
+                 or is_current(point.get("forecast_origin_ms"), now, *clock)]
         if len(valid) != len(rows):
             removed.add(key)
             curves[key] = valid
@@ -605,7 +605,7 @@ def _filter_expired(curves, now):
 def _candidate_model_curves(series_id: str, requested_slots: list[int],
                             dual_state: DualStateStore, include_future: bool,
                             latest_timestamp_ms: int | None = None,
-                            walkforward_state: DualStateStore | None = None) -> dict[str, list[dict[str, Any]]]:
+                            walkforward_state: DualStateStore | None = None, clock=()) -> dict[str, list[dict[str, Any]]]:
     if not requested_slots:
         return {key: [] for key in MODEL_KEYS}
     low, requested_high = min(requested_slots), max(requested_slots)
@@ -621,7 +621,7 @@ def _candidate_model_curves(series_id: str, requested_slots: list[int],
         )
         for model_key in MODEL_KEYS
     }
-    _filter_expired(live_curves, int(time.time()*1000))
+    _filter_expired(live_curves, int(time.time()*1000), clock)
     if walkforward_state is None:
         return live_curves
     combined: dict[str, list[dict[str, Any]]] = {}
@@ -765,7 +765,7 @@ def _build_live_preview_bundle(
                 result["reasons"][sid] = "last_61_source_slots_are_not_contiguous"
                 continue
             latest = own_ts[-1]
-            if not is_current(latest, int(time.time()*1000)):
+            if not is_current(latest, int(time.time()*1000), *graph_timing(registry[sid])):
                 result["reasons"][sid] = "source_stale"
                 continue
 
@@ -919,7 +919,7 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
                     continue
                 try:
                     latest_by_series[source_sid] = latest_eligible_timestamp_ms(
-                        registry[source_sid], project_root=ROOT,
+                        registry[source_sid], project_root=ROOT, before_ms=int(time.time()*1000)+1,
                     )
                 except Exception:
                     latest_by_series[source_sid] = None
@@ -959,7 +959,7 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
         models = _candidate_model_curves(
             sid, slots, dual_state, include_future,
             latest_timestamp_ms=chart_latest,
-            walkforward_state=walkforward_state,
+            walkforward_state=walkforward_state, clock=graph_timing(registry.get(sid, {})),
         )
         future_counts = {
             key: sum(1 for point in points if point.get("status") == "FORECAST_PENDING")
@@ -1010,8 +1010,9 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
                     by_timestamp[timestamp] = point
                 models[model_key] = [by_timestamp[key] for key in sorted(by_timestamp)]
         now_ms = int(time.time()*1000)
-        expired = _filter_expired(models, now_ms)
-        stale = bool(include_future and (expired or not is_current(source_slot, now_ms)))
+        clock = graph_timing(registry.get(sid, {}))
+        expired = _filter_expired(models, now_ms, clock)
+        stale = bool(include_future and (expired or not is_current(source_slot, now_ms, *clock)))
         if include_future:
             for model_key, rows in models.items():
                 models[model_key] = [p for p in rows if p.get("status")!="FORECAST_PENDING"
@@ -1101,7 +1102,8 @@ def shadow_curves(payload: dict[str, Any]) -> dict[str, Any]:
         for timestamp in timestamps:
             slot_to_requested[_canonical_slot(timestamp)] = timestamp
         requested_slots = sorted(slot_to_requested)
-        model_curves = _candidate_model_curves(sid, requested_slots, dual_state, include_future)
+        clock = graph_timing(registry.get(sid, {}))
+        model_curves = _candidate_model_curves(sid, requested_slots, dual_state, include_future, clock=clock)
         model_future_counts = {
             key: sum(1 for point in rows if point.get("status") == "FORECAST_PENDING")
             for key, rows in model_curves.items()
@@ -1131,7 +1133,7 @@ def shadow_curves(payload: dict[str, Any]) -> dict[str, Any]:
             points = state.get_points(sid, requested_slots)
             points = [p for p in points if int(p["timestamp_ms"]) in slot_to_requested]
         selected = {"selected": points}
-        _filter_expired(selected, int(time.time()*1000))
+        _filter_expired(selected, int(time.time()*1000), clock)
         points = selected["selected"]
         if not points:
             reason = replay_meta.get(sid, {}).get("reason", "No selected-model legacy points exist for this time window.")
@@ -1192,10 +1194,8 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
                          report: dict[str, Any] | None, artifacts: dict[str, Any]) -> dict[str, Any]:
     """Current system health from persisted evidence, not from assumptions about model accuracy."""
     now_ms = int(time.time() * 1000)
-    from collector_v4.grid import is_current, LAG_SECONDS
     timing = _read_json(ROOT / "collector_v4" / "registry.json") or {}
-    lag = int(timing.get("expected_source_lag_seconds", LAG_SECONDS))
-    grace = int(timing.get("arrival_grace_seconds", 60))
+    graphs = {g.get("series_id"): g for g in timing.get("graphs", []) if isinstance(g, dict)}
     worker = worker_control.get("worker") or {}
     series = worker.get("series") or {}
     metrics = comparison.get("metrics") or []
@@ -1209,6 +1209,7 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
     signals: dict[str, Any] = {}
     for sid in sorted(SERIES):
         item = series.get(sid) or {}
+        lag, grace = graph_timing({**timing, **graphs.get(sid, {})})
         timestamp = int(item.get("latest_timestamp_ms") or 0)
         age_ms = max(0, now_ms - timestamp) if timestamp else None
         # A two-minute cadence permits a modest ingestion grace period.
@@ -1232,6 +1233,8 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
                 "river_last_target_ms": river.get("last_update_target_timestamp_ms"),
             }
         signals[sid] = {
+            "arrival": freshness(timestamp or None, now_ms, lag, grace),
+            "source_error": item.get("reason") if item.get("status") == "source_unavailable" else None,
             "source_state": source_state, "latest_source_ms": timestamp or None,
             "source_age_ms": age_ms,
             "cycle_status": item.get("status") or "waiting",
@@ -1295,6 +1298,7 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
         "last_source_check_ms": worker_control.get("last_source_check_ms"),
         "watch_status": worker_control.get("source_watch_status"),
         "training_status": training.get("status") or "not_reported",
+        "schedule_driver": training.get("driver") or (worker.get("batch_training") or {}).get("schedule_driver"),
         "problems": problems, "signals": signals,
         "evaluation_policy": "Settled forecasts from last 7 days only; candidate models are not independent samples and must not be added together",
     }

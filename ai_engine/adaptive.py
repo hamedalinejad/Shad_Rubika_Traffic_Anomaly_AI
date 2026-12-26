@@ -98,47 +98,9 @@ def backfill(worker):
             print("History recovery deferred",str(exc)[:120],flush=True)
 
 
-def catch_up(worker,sid,rows,impulses,report,*,context=None):
-    from ai_engine.dual_models import model_artifact_path, predict_quantiles, river_feature_dict
-    from ai_engine.river_online import load_model_state,save_model,learn_residual
-    from ai_engine.model import _feature_vector
-    ts = np.array([r['timestamp_ms'] for r in rows],dtype=np.int64)
-    log = np.log1p([r['value'] for r in rows])
-    from ai_engine.normal_context import build_context
-    context = context or build_context(ts, (r['value'] for r in rows))
-    clean_log = np.log1p(context.clean)
-    # Prefer the actually issued feature vector when an interrupted settlement
-    # is still in SQLite. Synthetic catch-up must not jump over that queue.
-    waiting = worker.dual_state.pending_river_updates(sid)
-    for key in ('lightgbm','catboost'):
-        try:
-            path = worker.online/f'river_{sid.lower()}_{key}_v5.joblib'
-            learner,n,water = load_model_state(path)
-            floor = max(water,int(report['trained_at_ms'])+STEP)
-            stop = min([int(r["target_timestamp_ms"]) for r in waiting if r["model_key"] == key]
-                       + list(context.pending) + [int(ts[-1])+STEP])
-            indexes = [i for i in range(max(61,len(ts)-5040),len(ts))
-                       if floor < ts[i] < stop and not impulses.get(int(ts[i]))
-                       and not impulses.get((key,int(ts[i]))) and ts[i]-ts[i-61]==61*STEP]
-            if not indexes:
-                continue
-            from ai_engine.generation_state import verify_candidate
-            artifact = model_artifact_path(worker.output,sid,key,report)
-            verify_candidate(artifact,report,sid,key)
-            payload = worker._batch_payload(artifact)
-            X = np.asarray([_feature_vector(ts,clean_log,i-1,None,context.raw,context) for i in indexes],dtype=np.float32)
-            median = predict_quantiles(key,payload['models'],X)[.5]
-            for i,x,pred in zip(indexes,X,median):
-                features = river_feature_dict({f'f{j}':v for j,v in enumerate(x)})
-                learn_residual(learner,features,float(log[i]-pred))
-                n += 1
-            save_model(path,learner,n,int(ts[indexes[-1]]))
-        except Exception as exc:
-            print("Catch-up unavailable",sid,key,type(exc).__name__,flush=True)
-
-
 def quality(root):
-    from collector_v4.grid import is_current
+    from collector_v4.grid import is_current, timing
+    from ai_engine.contracts import SERIES, ALL_MODELS, FOUNDATION_MODELS
     now = int(time.time()*1000)
     def read(path):
         try:
@@ -148,16 +110,19 @@ def quality(root):
             return {}
     worker=read(root/'data/ai_engine/dual_worker_status.json')
     report=read(root/'data/ai_engine/dual_training_report.json')
-    for sid in ('SHAD_RUBIKA_SESSIONS','SHAD_RUBIKA_TRAFFIC'):
-        for key in ('lightgbm','catboost','toto','chronos'):
+    config = read(root/'collector_v4/registry.json')
+    graphs = {g.get("series_id"):g for g in config.get("graphs",[]) if isinstance(g,dict)}
+    for sid in SERIES:
+        clock = timing({**config, **graphs.get(sid,{})})
+        for key in ALL_MODELS:
             try:
                 item = json.loads((root/'data'/'quality'/sid/key/'quality.json').read_text('utf8'))
             except (ValueError,OSError):
                 item = {}
             if not isinstance(item,dict) or not isinstance(item.get('origin'),int):
                 item = {}
-            item.update(model=key,signal=sid.split('_')[-1],stale=bool(item.get('origin') and not is_current(item['origin'],now)))
-            if key in ('toto','chronos'):
+            item.update(model=key,signal=sid.split('_')[-1],stale=bool(item.get('origin') and not is_current(item['origin'],now,*clock)))
+            if key in FOUNDATION_MODELS:
                 state=read_head(root/'data/foundation'/sid/key)
                 item['error']=state.get('status') not in ('ready','Stale') or bool(state.get('training_failed'))
                 active=state.get('version')

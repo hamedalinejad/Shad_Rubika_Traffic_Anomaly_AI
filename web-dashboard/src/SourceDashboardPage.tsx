@@ -941,32 +941,35 @@ function QueryAnalytics({
 
 
 
-type FoundationHealthItem = {status:string;origin?:number;training?:boolean;training_failed?:boolean;info?:{trained?:number}};
+type FoundationHealthItem = {status:string;origin?:number;training?:boolean;training_failed?:boolean;error?:string;error_stage?:string;info?:{trained?:number};
+  last_gap?:{first_missing_ms:number;slots:number;reason:string}};
 function FoundationHealth() {
   const [signals,setSignals] = useState<Record<string,Record<string,FoundationHealthItem>>>({});
+  const [unavailable,setUnavailable] = useState(false);
   useEffect(()=>{
     const controller = new AbortController();
     let seq=0;
     const refresh = () => {
       const ticket=++seq;
-      for (const key of ["TRAFFIC","SESSIONS"]) {
-        fetchJson<Record<string,FoundationHealthItem>>("/api/ai/foundation?summary=1&sid=SHAD_RUBIKA_"+key,controller.signal)
-          .then(data=>{ if(ticket===seq && !controller.signal.aborted) setSignals(prev=>({...prev,[key]:data})); })
-          .catch(()=>{ if(ticket===seq && !controller.signal.aborted) setSignals(prev=>({...prev,[key]:{}})); });
-      }
+      fetchJson<Record<string,Record<string,FoundationHealthItem>>>("/api/ai/foundation?summary=1&sid=*",controller.signal)
+        .then(data=>{ if(ticket===seq && !controller.signal.aborted) {setSignals(data); setUnavailable(false);} })
+        .catch(()=>{ if(ticket===seq && !controller.signal.aborted) {setUnavailable(true); setSignals({});} });
     };
     refresh();
     const timer=window.setInterval(refresh,20000);
     return ()=>{controller.abort(); window.clearInterval(timer);};
   },[]);
-  return <section className="ai-operations-card" aria-label="Toto and Chronos worker">
-    <strong>TOTO 2.0 · 22M &amp; CHRONOS-3 MINI</strong>
+  return <section className="ai-operations-card" aria-label="Foundation worker">
+    <strong>FOUNDATION · LIVE</strong>
+    {!Object.keys(signals).length && <small>{unavailable?"API unavailable":"Checking…"}</small>}
     <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(195px,1fr))",gap:10,marginBlock:8}}>
-    {["TRAFFIC","SESSIONS"].flatMap(signal=>["toto","chronos"].map(model=>{
+    {Object.keys(signals).flatMap(signal=>Object.keys(signals[signal]).map(model=>{
       const info=signals[signal]?.[model];
       return <div key={signal+model} style={{borderInlineStart:"3px solid "+(model==="toto"?"#e44e96":"#16a34a"),paddingInline:9,overflowWrap:"anywhere"}}>
-        <strong>{signal} · {model==="toto"?"Toto":"Chronos"}</strong>
+        <strong>{signal.replace(/^SHAD_RUBIKA_/,"")} · {model.toUpperCase()}</strong>
         <div>{info?.status ?? (signals[signal]?"API unavailable":"Checking…")}</div>
+        {info?.error && <div className="ai-operations-issues" dir="auto">{info.error_stage} · {info.error}</div>}
+        {info?.last_gap && <small dir="rtl">آخرین وقفه در این اجرا: {info.last_gap.slots} گام · {new Date(info.last_gap.first_missing_ms).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})} · {info.last_gap.reason === "origin_not_published" ? "ورودی موجود، پیش‌بینی ثبت نشده" : "ورودی در دادهٔ خوانده‌شده نبود"}</small>}
         {info && <div dir="rtl">آموزش مستقل · {info.training ? "در حال اجرا" : info.training_failed ? "ناموفق؛ در انتظار تلاش مجدد" : "در حال اجرا نیست"}
           {info.info?.trained ? ` · آخرین آموزش: ${new Date(info.info.trained).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})}` : ""}</div>}
         {!!info?.origin && <small>Last input · {new Date(info.origin).toLocaleString("en-GB",{timeZone:"Asia/Tehran"})} Tehran</small>}
@@ -1003,10 +1006,11 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
   const liveHealth = status?.live_health || {};
   const liveSignals = liveHealth?.signals || {};
   const healthIssues: string[] = Array.isArray(liveHealth?.problems) ? liveHealth.problems : [];
-  const signalIds = ["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"];
+  const signalIds = Object.keys(liveSignals);
+  const signalName = (sid:string) => sid.replace(/^SHAD_RUBIKA_/, "");
   const episodes=status?.dual_worker?.episodes??{};
   const signalEvidence = signalIds.map(sid=>({sid,signal:liveSignals[sid]??{}}));
-  const treeEvidence = signalIds.flatMap(sid=>["lightgbm","catboost"].map(model=>({
+  const treeEvidence = signalIds.flatMap(sid=>Object.keys(liveSignals[sid]?.models??{}).map(model=>({
     sid,model,metrics:liveSignals[sid]?.models?.[model]??{}
   })));
   const percentOrDash = (value: number | null | undefined) =>
@@ -1070,8 +1074,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
       : "—";
   };
   const autoProgressPct = Math.max(0, Math.min(100, Number(autoTrainingProgress?.percent || 0)));
-  const trainedAtMs = Number(report?.trained_at_ms || 0);
-  const retrainDueAt = Number(batchTraining?.retrain_due_at_ms || (trainedAtMs > 0 ? trainedAtMs + 24 * 3600000 : 0));
+  const retrainDueAt = Number(batchTraining?.retrain_due_at_ms || 0);
   const pct = Math.max(0, Math.min(100, Number(progress.percent || 0)));
   const progressAge = Number.isFinite(Number(training.progress_age_seconds)) ? Number(training.progress_age_seconds) : null;
   const elapsedSeconds = Number.isFinite(Number(training.elapsed_seconds)) ? Number(training.elapsed_seconds) : null;
@@ -1088,14 +1091,14 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         </span>
       </div>
       <div className="ai-live-matrix" dir="rtl">
-        <div><strong>آخرین وضعیت چهار مدل · آمار باند رخداد در ۲۴ ساعت منتهی به آخرین مشاهده</strong>
+        <div><strong>آخرین وضعیت مدل‌ها · آمار باند رخداد در ۲۴ ساعت منتهی به آخرین مشاهده</strong>
           <label><input type="checkbox" checked={paired} onChange={e=>setPaired(e.target.checked)}/> فقط زمان‌های مشترک چهار مدل در هر نمودار</label></div>
         {signalIds.map(sid=>{
           const item=episodes[sid], point=item?.latest, state=workerSeries[sid];
           const guard=state?.live_behavior?.guard;
           const traffic=sid.endsWith("TRAFFIC");
           return <div key={sid}>
-            <ModelEvidence title={`${traffic?"Traffic":"Sessions"} · ${formatIranTime(point?.t)} · ${item?.observed_slots??0} مشاهده`}
+            <ModelEvidence title={`${signalName(sid)} · ${formatIranTime(point?.t)} · ${item?.observed_slots??0} مشاهده`}
               bands={point?.bands} value={point?.value} scores={(paired?item?.day?.paired:item?.day?.models)??{}}
               format={v=>traffic?`${(v/1e9).toFixed(2)} Gb/s`:Math.round(v).toLocaleString("en-US")}
               eligibility={state?.impulse_diagnostics?.river_eligibility} unavailable={item?.unavailable}
@@ -1107,6 +1110,40 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         })}
         <small>خطای نقطه، اختلاف پیش‌بینی با مقدار واقعی به درصد است. امتیازها فقط از باندهای معتبر ثبت‌شده پیش از دریافت مقدار واقعی محاسبه می‌شوند.</small>
       </div>
+      <section className="ai-operations-card ai-continuity" dir="rtl" aria-label="پیوستگی پیش‌بینی و یادگیری">
+        <div className="ai-operations-heading">
+          <strong>پیوستگی پیش‌بینی و یادگیری</strong>
+          <small dir="ltr">PID {worker.worker?.pid ?? "—"} · {worker.worker?.worker_session_id?.slice(0,8) ?? "—"} · {worker.worker?.stop_reason ?? formatIranTime(worker.worker?.started_ms)}</small>
+        </div>
+        {!liveHealth.heartbeat_ok && <div className="ai-operations-issues">ارتباط زنده تأیید نشده است؛ مقادیر مربوط به آخرین چرخهٔ ثبت‌شده‌اند.</div>}
+        {!signalIds.length && <small>در انتظار اطلاعات منبع و مدل‌ها…</small>}
+        <div className="ai-continuity-grid">
+          {signalIds.map(sid=>{
+            const state = workerSeries[sid];
+            const diag = state?.impulse_diagnostics;
+            const clock = state?.live_behavior?.clock;
+            const weekly = seriesReports.find(r=>r.series_id===sid)?.training_diagnostics?.feature_matrix?.weekly_missing;
+            return <article key={sid}>
+              <strong>{signalName(sid)}</strong>
+              <small>آخرین ورودی: <bdi>{formatIranTime(state?.latest_timestamp_ms)}</bdi> · زمان مورد انتظار: <bdi>{formatIranTime(clock?.due_ms)}</bdi></small>
+              <small>بررسی منبع: <bdi>{formatIranTime(clock?.checked_ms)}</bdi> · <bdi>{clock?.state?.replace(/_/g," ") ?? state?.status ?? "—"}</bdi></small>
+              <table>
+                <thead><tr><th>مدل</th><th>یک‌گام برای ورودی اخیر</th><th>River</th></tr></thead>
+                <tbody>{Object.keys(liveSignals[sid]?.models??{}).map(key=>{
+                  const reason=diag?.missing_forecast_reason?.[key];
+                  const outcome=diag?.one_step?.[key];
+                  return <tr key={key}>
+                    <th dir="ltr">{key}</th>
+                    <td className={reason?"ai-step-warning":""}>{outcome==="settled"?"تسویه شد":<bdi>{(reason??outcome??"—").replace(/_/g," ")}</bdi>}</td>
+                    <td dir="ltr">{diag?.river_eligibility?.[key]?.replace(/_/g," ")??"—"}</td>
+                  </tr>;
+                })}</tbody>
+              </table>
+              {weekly && <small>وقفه‌های هفتگی در آموزش · ابتدای تاریخچه: {weekly.warmup} · زمان فاقد داده: {weekly.absent_source} · ناموجود با وجود داده: {weekly.unavailable_with_source} · فقدان پس از دورهٔ اولیه: <bdi>{percentOrDash(weekly.missing_after_warmup_pct)}</bdi></small>}
+            </article>;
+          })}
+        </div>
+      </section>
       <FoundationHealth />
       <div className="ai-operations-grid" aria-label="Live AI operations and total performance">
         <article className="ai-operations-card" aria-label="Live AI system health">
@@ -1114,7 +1151,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
           <small>Verified against the latest status response · refreshes every 5 seconds</small>
           <div className="ai-operations-kpis">
             <div><span>Watcher / Worker</span><b>{liveHealth.heartbeat_ok ? "HEARTBEAT OK" : liveHealth.worker_running ? "WATCHER STALE" : "STOPPED"}</b></div>
-            <div><span>Tree models · both signals</span><b>{liveHealth.ready_tree_models??"—"} / 4 READY</b></div>
+            <div><span>Tree model artifacts</span><b>{liveHealth.ready_tree_models??"—"} / {treeEvidence.length} READY</b></div>
             <div><span>Last completed cycle</span><b>{formatIranTime(liveHealth.last_cycle_ms)}</b></div>
             <div><span>Source check</span><b>{String(liveHealth.watch_status || "not reported").replace(/_/g, " ")}</b></div>
             <div><span>Learning / retraining</span><b>{String(liveHealth.training_status || "not reported").replace(/_/g, " ")}</b></div>
@@ -1123,7 +1160,8 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
           <div className="ai-operations-signals">
             {signalEvidence.map(({ sid, signal }) => (
               <div className="ai-operations-signal" key={`health-${sid}`}>
-                <strong>{sid.endsWith("TRAFFIC") ? "TRAFFIC" : "SESSIONS"} <span className={`ai-health-indicator ai-health-${signal.source_state === "fresh" ? "healthy" : "degraded"}`}>{String(signal.source_state || "WAITING").toUpperCase()}</span></strong>
+                <strong>{signalName(sid)} <span className={`ai-health-indicator ai-health-${signal.source_state === "fresh" ? "healthy" : "degraded"}`}>{String(signal.source_error ? "source error" : signal.arrival || signal.source_state || "waiting").replace(/_/g," ").toUpperCase()}</span></strong>
+                {signal.source_error && <div className="ai-operations-issues" dir="auto">{signal.source_error}</div>}
                 <small>Source {formatIranTime(signal.latest_source_ms)} · age {durationOrDash(signal.source_age_ms)} · {String(signal.cycle_status || "waiting").replace(/_/g, " ")}</small>
                 <small>Forecast {Number(signal.forecast_horizon_points || 0)} / 10 · next {formatIranTime(signal.next_forecast_ms)}</small>
                 <small>River updates in last cycle {Number(signal.last_cycle_river_updates || 0)} · impulses skipped {Number(signal.last_cycle_impulses_skipped || 0)} · drift {signal.drift_detected ? "DETECTED" : "not flagged"}</small>
@@ -1135,7 +1173,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         <article className="ai-operations-card" aria-label="Tree model performance">
           <div className="ai-operations-heading"><strong>TREE MODEL PERFORMANCE</strong><span className="ai-health-indicator">SETTLED · 7 DAYS</span></div>
           {treeEvidence.map(({ sid, model, metrics }) => <div className="ai-operations-performance-row" key={`performance-${sid}-${model}`}>
-            <strong>{sid.endsWith("TRAFFIC") ? "TRAFFIC" : "SESSIONS"} · {String(model).toUpperCase()} · {metrics.settled_samples_7d??0} samples</strong>
+            <strong>{signalName(sid)} · {String(model).toUpperCase()} · {metrics.settled_samples_7d??0} samples</strong>
             <div><span>±5% hit rate</span><b>{Number(metrics.settled_samples_7d || 0) > 0 ? percentOrDash(metrics.success_rate_5pct) : "—"}</b></div>
             <div><span>WAPE</span><b>{Number(metrics.settled_samples_7d || 0) > 0 ? percentOrDash(metrics.wape_pct) : "—"}</b></div>
             <div><span>80% coverage</span><b>{Number(metrics.settled_samples_7d || 0) > 0 ? percentOrDash(metrics.coverage_80_pct) : "—"}</b></div>
@@ -1270,8 +1308,9 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         <div className="ai-learning-summary-grid">
           <div><span>LAST BATCH TRAINING</span><strong>{formatIranTime(batchTraining?.trained_at_ms || report?.trained_at_ms)}</strong></div>
           <div><span>NEXT SCHEDULED REFRESH</span><strong>{formatIranTime(retrainDueAt)}</strong></div>
-          <div><span>RETRAIN POLICY</span><strong>Every 24h or on drift</strong></div>
-          <div><span>RIVER LEARNING RULE</span><strong>After each settled non-impulse forecast</strong></div>
+          <div><span>RETRAIN POLICY</span><strong>{batchTraining.retrain_interval_hours ? `${batchTraining.retrain_interval_hours}h · adaptive / drift` : "—"}</strong>
+            {liveHealth.schedule_driver && <small>{signalName(liveHealth.schedule_driver.signal)} · {liveHealth.schedule_driver.model}</small>}</div>
+          <div><span>RIVER LEARNING RULE</span><strong>Eligible settled one-step forecasts only</strong></div>
         </div>
         <small className="ai-learning-note">Worker heartbeat: {formatIranTime(worker.heartbeat_timestamp_ms)} · Last completed cycle: {formatIranTime(worker.last_cycle_timestamp_ms)} · Source watcher: {String(worker.source_watch_status || "not_reported").replace(/_/g, " ")}{worker.last_source_check_error ? ` · Last check error: ${worker.last_source_check_error}` : ""}</small>
         {worker.watcher_stale && <div className="ai-training-warning">The worker process exists but its source-watch heartbeat is stale. Live forecasts may stop advancing; inspect the worker log and restart it.</div>}

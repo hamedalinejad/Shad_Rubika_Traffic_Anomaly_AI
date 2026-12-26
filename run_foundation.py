@@ -16,8 +16,8 @@ import time
 import traceback
 from pathlib import Path
 
-from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, read_graph_revision_token
-from collector_v4.grid import STEP_MS as STEP, DAY_MS, canonical_rows_by_time, due_slot, is_current
+from collector_v4.baseline_source import ROOT, load_v4_registry, read_live_rows, read_graph_revision_token
+from collector_v4.grid import STEP_MS as STEP, DAY_MS, live_rows, is_current, timing
 from ai_engine.generation_lock import generation_lock
 from ai_engine.contracts import FOUNDATION_POLICY, FOUNDATION_PREFIX, SERIES
 from ai_engine.foundation import torch, Family, REPOS, H, CONTEXT
@@ -25,10 +25,9 @@ from offline import WEIGHTS
 from ai_engine.durable import publish_head as publish, replace as durable_replace, head_event
 
 
-def prepare(rows, now, *, context=None):
-    points = canonical_rows_by_time(rows, model_time=True)
-    points = [p for p in points if p['timestamp_ms'] <= min(now,due_slot(now)+STEP)]
-    if not points or not is_current(points[-1]['timestamp_ms'], now):
+def prepare(rows, now, *, context=None, clock=None):
+    points = rows if context is not None and clock is not None else live_rows(rows, now)
+    if not points or not is_current(points[-1]['timestamp_ms'], now, *(clock or ())):
         raise ValueError('Waiting for current data')
     t = torch.tensor([p['timestamp_ms'] for p in points])
     y = torch.tensor([float(p['value']) for p in points], dtype=torch.float32)
@@ -169,7 +168,8 @@ class TrainingQueue:
             self.jobs[path] = self.pool.submit(fit_private, name, path, prepared, now)
 
 
-def archive(path, origin, now, preds, version, observations, *, context=None, shadow=None, residual=None):
+def archive(path, origin, now, preds, version, observations, *, context=None, shadow=None, residual=None,
+            interruption=None):
     if len(preds) != H or any(len(row) != 5 or not all(math.isfinite(v) for v in row)
                                or row != sorted(row) for row in preds):
         raise ValueError('Invalid forecast shape or quantiles')
@@ -193,13 +193,20 @@ def archive(path, origin, now, preds, version, observations, *, context=None, sh
         first=db.execute('INSERT OR IGNORE INTO forecasts VALUES(?,?,?,?,?,?)', (origin+STEP,*preds[0])).rowcount
         db.execute('DELETE FROM forecasts WHERE t < ?', (origin-100*DAY_MS,))
         db.execute('DELETE FROM horizons WHERE origin < ?', (origin-100*DAY_MS,))
+    gap = None
     if first:
         if previous is not None and previous < origin:
-            head_event(path, 'forecast_gap', {'first_missing_ms': previous + STEP,
-                       'last_missing_ms': origin, 'slots': (origin - previous) // STEP})
+            previous_observed = any(r["timestamp_ms"] == previous for r in observations)
+            gap = {'first_missing_ms': previous + STEP,
+                       'last_missing_ms': origin, 'slots': (origin - previous) // STEP,
+                       'expected_origin_ms': previous, 'actual_origin_ms': origin,
+                       'published_ms': now, 'last_interruption': interruption,
+                       'reason': 'origin_not_published' if previous_observed else 'origin_missing_in_snapshot'}
+            head_event(path, 'forecast_gap', gap)
         from ai_engine.band_evidence import record
         record(path.parents[3],path.parent.name,path.name,origin,version,preds[0],observations,
                context=context, shadow=shadow, residual_shadow=residual[0][2] if residual else None)
+    return gap
 
 
 def weekly_inputs(context, origin):
@@ -253,7 +260,7 @@ def _forecast(model, x, inputs, guarded):
 
 
 def process(model, path, prepared, now, force=False, queue=None, actual=None, observations=(),
-            *, context=None, inputs=None):
+            *, context=None, inputs=None, interruption=None):
     origin, x, windows = prepared
     info, source = restore(model, path)
     duration = DAY_MS
@@ -273,11 +280,11 @@ def process(model, path, prepared, now, force=False, queue=None, actual=None, ob
         from ai_engine.adaptive import calibrate
         preds = calibrate(path.parents[3],path.parent.name,model.name,origin,version,preds,actual,
                           info.get("trained"),bool(due or (queue and path in queue.jobs)),context=context)
-    archive(path, origin, int(time.time()*1000), preds, version, observations,
-            context=context, shadow=shadow, residual=residual)
+    gap = archive(path, origin, int(time.time()*1000), preds, version, observations,
+                  context=context, shadow=shadow, residual=residual, interruption=interruption)
     if due and queue is not None and not force:
         queue.schedule(model.name, path, prepared, now)
-    return dict(status='ready', origin=origin, info=info, future=preds, updated=now,
+    return dict(status='ready', origin=origin, info=info, future=preds, updated=now, last_gap=gap,
                 checkpoint=source, version=version, residual_shadow=residual, legacy_input_mid=shadow,
                 training=bool(queue and path in queue.jobs),
                 training_failed=bool(queue and path in queue.retry))
@@ -294,6 +301,8 @@ def main():
     torch.set_num_threads(2)
     print("Toto 2.0 + Chronos-3 Mini |", sys.executable, "|", WEIGHTS, flush=True)
     messages = {}
+    interruptions = {}
+    last_gaps = {}
     models, done = {}, {}
     queue = None if args.train or args.once else TrainingQueue()
     with generation_lock(out):
@@ -313,18 +322,21 @@ def main():
                 if sid not in SERIES:
                     continue
                 now = int(time.time()*1000)
+                stage = "source"
                 try:
-                    sig = (read_graph_revision_token(graph, project_root=root), due_slot(now))
+                    clock = timing(graph)
+                    sig = (read_graph_revision_token(graph, project_root=root, live_now_ms=now), clock)
                     if sig[0] and done.get(sid) == sig:
                         continue
-                    rows, _ = read_graph_points(graph, project_root=root, lower_ms=now-51*DAY_MS, now_ms=now)
-                    rows = [r for r in rows if math.isfinite(float(r["value"])) and float(r["value"]) >= 0]
-                    observations = [r for r in canonical_rows_by_time(rows, model_time=True)
-                                    if r['timestamp_ms'] <= min(now,due_slot(now)+STEP)]
+                    observations = [r for r in read_live_rows(graph, root, now)
+                                    if math.isfinite(float(r["value"])) and float(r["value"]) >= 0]
+                    if not observations or not is_current(observations[-1]['timestamp_ms'], now, *clock):
+                        raise ValueError('Waiting for current data')
+                    stage = "preparation"
                     from ai_engine.normal_context import build_context
                     context = build_context((r["timestamp_ms"] for r in observations),
                                             (r["value"] for r in observations))
-                    prepared = prepare(rows, now, context=context)
+                    prepared = prepare(observations, now, context=context, clock=clock)
                     inputs = weekly_inputs(context, prepared[0])
                     actual = {int(r["timestamp_ms"]):float(r["value"]) for r in observations
                               if r["timestamp_ms"]<=prepared[0]}
@@ -332,11 +344,13 @@ def main():
                     if messages.get(sid) != str(exc):
                         print(sid, str(exc)[:240], flush=True)
                         for name in REPOS:
-                            head_event(out/sid/name, 'source_unavailable', str(exc)[:180])
+                            head_event(out/sid/name, stage+'_unavailable', str(exc)[:180])
                         messages[sid] = str(exc)
                     for name in REPOS:
                         path = out/sid/name
-                        publish(path/'status.json', dict(status=str(exc)[:180], updated=now))
+                        interruptions[path] = dict(stage=stage, at_ms=now, error=str(exc)[:180])
+                        publish(path/'status.json', dict(status=stage+'_unavailable', error_stage=stage,
+                                                         error=str(exc)[:180], updated=now))
                     failed = True
                     continue
                 messages.pop(sid, None)
@@ -348,13 +362,21 @@ def main():
                         if name not in models:
                             models[name] = Family(name, WEIGHTS)
                         status = process(models[name], path, prepared, now, args.train, queue, actual, observations,
-                                         context=context, inputs=inputs)
+                                         context=context, inputs=inputs, interruption=interruptions.get(path))
+                        interruptions.pop(path, None)
+                        if status.get("last_gap"):
+                            last_gaps[path] = status["last_gap"]
+                        status["last_gap"] = last_gaps.get(path)
+                        status.update(lag_seconds=clock[0], grace_seconds=clock[1])
                         print(sid, name, status['origin'], status['checkpoint'], flush=True)
                     except Exception as exc:
                         traceback.print_exc()
-                        status = dict(status=f'{type(exc).__name__}: {exc}'[:180], updated=now)
+                        interruptions[path] = dict(stage='model_pipeline', at_ms=now, error=str(exc)[:180])
+                        status = dict(status='model_failed', error_stage='model_pipeline',
+                                      error=f'{type(exc).__name__}: {exc}'[:180], updated=now)
                         failed, success = True, False
                     if not publish(path/'status.json', status):
+                        interruptions[path] = dict(stage='status_publication', at_ms=now)
                         failed, success = True, False
                 if success:
                     done[sid] = sig

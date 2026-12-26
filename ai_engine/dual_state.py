@@ -144,7 +144,6 @@ class DualStateStore:
         if not rows:
             return 0
         with self.connect() as conn:
-            before = conn.total_changes
             forecast_cursor = conn.executemany("""INSERT INTO candidate_forecasts
                 (series_id,model_key,target_timestamp_ms,forecast_origin_ms,expected_log,
                  q10_log,q25_log,q50_log,q75_log,q90_log,lower_50_log,upper_50_log,
@@ -161,6 +160,7 @@ class DualStateStore:
                     river_applied=excluded.river_applied,
                     features_json=excluded.features_json,model_version=excluded.model_version
                 WHERE candidate_forecasts.actual IS NULL
+                  AND candidate_forecasts.forecast_origin_ms < excluded.forecast_origin_ms
                   AND candidate_forecasts.model_version=excluded.model_version""", [(
                 series_id, model_key, int(row["target_timestamp_ms"]), int(row["forecast_origin_ms"]),
                 float(row["expected_log"]), float(row["q10_log"]), float(row["q25_log"]),
@@ -171,6 +171,13 @@ class DualStateStore:
                 json.dumps(row["features"], allow_nan=False),
                 int(row["model_version"]),
             ) for row in rows])
+            first = rows[0]
+            origin = int(first["forecast_origin_ms"])
+            if not conn.execute("""SELECT 1 FROM candidate_forecasts
+                    WHERE series_id=? AND model_key=? AND target_timestamp_ms=? AND forecast_origin_ms=?
+                    AND model_version=? AND actual IS NULL""",
+                    (series_id, model_key, origin+STEP_MS, origin, MODEL_VERSION)).fetchone():
+                raise RuntimeError("One-step forecast unavailable after publication")
             conn.execute("""INSERT INTO candidate_state(series_id,model_key,last_forecast_ms)
                 VALUES(?,?,?) ON CONFLICT(series_id,model_key) DO UPDATE SET
                 last_forecast_ms=MAX(last_forecast_ms,excluded.last_forecast_ms)""",
@@ -557,6 +564,19 @@ class DualStateStore:
         query += " ORDER BY target_timestamp_ms,model_key"
         with self.connect() as conn:
             return [dict(row) for row in conn.execute(query, args).fetchall()]
+
+    def one_step_status(self, series_id, target_ms, keys):
+        """Inspect the stored target, including longer horizons left after a skipped origin."""
+        with self.connect() as conn:
+            rows = conn.execute("""SELECT model_key,forecast_origin_ms,model_version,actual
+                FROM candidate_forecasts WHERE series_id=? AND target_timestamp_ms=?""",
+                (series_id, target_ms)).fetchall()
+        result = dict.fromkeys(keys, "not_published")
+        for key, origin, version, actual in rows:
+            result[key] = ("version_mismatch" if version != MODEL_VERSION else
+                           "wrong_horizon" if origin != target_ms-STEP_MS else
+                           "unsettled" if actual is None else "settled")
+        return result
 
     def river_outcomes(self, series_id: str, target_ms: int) -> dict[str, str]:
         """Return persisted outcomes even on a repeated cycle for the same slot."""

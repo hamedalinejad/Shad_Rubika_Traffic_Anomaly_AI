@@ -126,7 +126,9 @@ class GraphStore:
                     except OSError as exc:
                         if time.monotonic() >= deadline:
                             raise RuntimeError(f"Graph store is busy: {lock_path.name} for {self.graph['graph_id']}") from exc
-                        time.sleep(0.02)
+                        # Desynchronise competing readers without extending the lock deadline.
+                        import random
+                        time.sleep(min(random.uniform(.012, .038), max(0., deadline-time.monotonic())))
             else:
                 import fcntl
                 while not locked:
