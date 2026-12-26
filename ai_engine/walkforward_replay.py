@@ -21,7 +21,7 @@ from ai_engine.dual_models import (
     river_feature_dict, split_counts,
 )
 from ai_engine.dual_state import DualStateStore, replay_path
-from ai_engine.model import STEP_MS, FEATURE_VERSION
+from ai_engine.model import STEP_MS, FEATURE_VERSION, FEATURE_INDEX
 from ai_engine.model import MIN_TRAIN_ROWS, build_feature_rows
 from ai_engine.normal_context import build_context, DEFER_SLOTS
 from ai_engine.legacy_context import normal_context as legacy_context
@@ -366,9 +366,9 @@ def _comparison(item, segment, rows_by_model):
                                    legacy_guard=item["legacy_guard"])
     predictions = {
         "persistence": np.array([item["own_value_by_timestamp"][int(t)-STEP_MS] for t in ts]),
-        "last_week": np.expm1(item["X"][idx, 26].astype(float)),
+        "last_week": np.expm1(item["X"][idx, FEATURE_INDEX["lag_exact_slot_1w"]].astype(float)),
         "scaled_week": np.expm1([ctx.weekly(int(t)-STEP_MS).scaled_last for t in ts]),
-        "six_week": np.expm1(item["X"][idx, 43].astype(float)),
+        "six_week": np.expm1(item["X"][idx, FEATURE_INDEX["weekly_scaled_expected"]].astype(float)),
     }
     for key in MODEL_KEYS:
         for variant in ("legacy", "guard"):
@@ -382,7 +382,8 @@ def _comparison(item, segment, rows_by_model):
     # increase in the actual would bias reported errors downward for high forecasts.
     from ai_engine.weekly import slot
     morning = np.array([5*60 <= slot(int(t))[1] < 11*60 for t in ts])
-    expected_rise = (item["X"][idx, 45] > .02) & (item["X"][idx, 50] >= .6)
+    expected_rise = ((item["X"][idx, FEATURE_INDEX["weekly_growth_20m"]] > .02)
+                     & (item["X"][idx, FEATURE_INDEX["weekly_confidence"]] >= .6))
     for period, mask in (("development", ~evaluation), ("evaluation", evaluation),
                          ("morning_rise", evaluation & morning & expected_rise)):
         # Store target sums by day, so resuming a replay preserves paired metrics.

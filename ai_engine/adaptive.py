@@ -63,17 +63,18 @@ def seed(path, X, residual, targets):
     learner = _new_model()
     losses = np.zeros(3)
     count = 0
-    for row,error in zip(X[-1440:],residual[-1440:]):
+    for row,error,stamp in zip(X[-1440:],residual[-1440:],targets[-1440:],strict=True):
         if not math.isfinite(error) or abs(error)>.25:
             continue
         features = river_feature_dict({f'f{i}':v for i,v in enumerate(row)})
         if count>=60:
             losses += abs(error-np.array([0,.5,1])*predict_correction(learner,features))
         learn_residual(learner,features,float(error))
+        last_learned = int(stamp)
         count += 1
     if count<120 or min(losses[1:])>=.99*losses[0]:
         return 0
-    save_model(path,learner,count,int(targets[-1]))
+    save_model(path,learner,count,last_learned)
     return float([0,.5,1][int(losses.argmin())])
 
 
@@ -223,6 +224,8 @@ def benefit(store,sid,key):
 
 
 def retain_compatible(output,previous,online,results):
+    if previous.get("river_seed_source") != "calibration":
+        return
     from ai_engine.generation_state import active_state
     from ai_engine.dual_state import DualStateStore
     from ai_engine.river_online import load_model_state,save_model

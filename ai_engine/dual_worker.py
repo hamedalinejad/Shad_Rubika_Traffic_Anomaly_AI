@@ -18,10 +18,10 @@ from collector_v4.baseline_source import (
 )
 from collector_v4.storage import GraphStore, write_json_atomic, StorageError
 from ai_engine.dual_models import (
-    FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, live_feature_dict, model_artifact_path,
+    ENGINE_VERSION, FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, live_feature_dict, model_artifact_path,
     predict_live_payload, river_feature_dict,
 )
-from ai_engine.model import FEATURE_GROUPS, FEATURE_NAMES, STEP_MS
+from ai_engine.model import FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, STEP_MS
 from ai_engine.diagnostic_log import DiagnosticLog
 from ai_engine.band_evidence import FAMILIES
 from ai_engine.compact_metrics import _interval_scores
@@ -47,26 +47,26 @@ def _feature_diagnostic(river_features: dict[str, float]) -> tuple[dict[str, Any
         missing_count = sum(1 for index in range(start, stop) if missing.get(index, True))
         groups[name] = {"columns": count, "missing": missing_count,
                         "available_pct": round((count - missing_count) / count * 100, 2) if count else None}
-    weekly_missing = sum(1 for index in range(*FEATURE_GROUPS["exact_weekly_lags"]) if missing.get(index, True))
+    weekly = groups["exact_weekly_lags"]
     health = {
         "feature_count": len(FEATURE_NAMES),
         "missing_count": sum(missing.values()),
         "available_pct": round((len(FEATURE_NAMES) - sum(missing.values())) / len(FEATURE_NAMES) * 100, 2),
         "groups": groups,
-        "weekly_slot_available": 6 - weekly_missing,
-        "weekly_slot_expected": 6,
+        "weekly_slot_available": weekly["columns"] - weekly["missing"],
+        "weekly_slot_expected": weekly["columns"],
     }
     probe_indices = {
-        "lag_1_log1p": 4, "lag_5_log1p": 7, "lag_15_log1p": 9,
-        "lag_30_log1p": 10, "lag_60_log1p": 11,
-        "mean_5_log1p": 12, "std_5_log1p": 13,
-        "mean_15_log1p": 14, "std_15_log1p": 15,
-        "mean_30_log1p": 16, "std_30_log1p": 17,
-        "mean_60_log1p": 18, "std_60_log1p": 19,
-        "guarded_anchor":58, "weekly_step_median":38, "innovation":41,
-        **{FEATURE_NAMES[i]: i for i in range(43,58)},
-        "last_week_log1p": 26, "weekly_weighted_mean_log1p": 32, "weekly_weighted_abs_dev_log1p": 33,
-        "weekly_median_log1p": 34, "weekly_mad_log1p": 35, "weekly_valid_count": 36,
+        **{name+"_log1p": FEATURE_INDEX[name] for name in (
+            "lag_1", "lag_5", "lag_15", "lag_30", "lag_60",
+            "mean_5", "std_5", "mean_15", "std_15", "mean_30", "std_30", "mean_60", "std_60",
+            "weekly_weighted_mean", "weekly_weighted_abs_dev", "weekly_median", "weekly_mad")},
+        "innovation": FEATURE_INDEX["latest_innovation"],
+        "last_week_log1p": FEATURE_INDEX["lag_exact_slot_1w"],
+        "weekly_step_median": FEATURE_INDEX["weekly_step_median"],
+        "weekly_valid_count": FEATURE_INDEX["weekly_valid_count"],
+        **{FEATURE_NAMES[i]: i for group in ("weekly_pattern", "live_trend", "guard_and_anchor")
+           for i in range(*FEATURE_GROUPS[group])},
     }
     probe = {name: (None if missing.get(index, True) else
                     round(float(river_features.get(f"f{index}", 0.0)), 6))
@@ -156,7 +156,7 @@ class DualAIWorker:
             return True
         try:
             report = json.loads(self.report_path.read_text(encoding="utf-8"))
-            if (report.get("engine_version") != 6
+            if (report.get("engine_version") != ENGINE_VERSION
                     or int(report.get("model_version", -1)) != MODEL_VERSION
                     or int(report.get("feature_version", -1)) != FEATURE_VERSION
                     or report.get("status") != "ready_for_shadow"):
@@ -179,7 +179,7 @@ class DualAIWorker:
             return "missing_model_report"
         try:
             report = json.loads(self.report_path.read_text(encoding="utf-8"))
-            if (report.get("engine_version") != 6
+            if (report.get("engine_version") != ENGINE_VERSION
                     or int(report.get("model_version", -1)) != MODEL_VERSION
                     or int(report.get("feature_version", -1)) != FEATURE_VERSION
                     or report.get("status") != "ready_for_shadow"):
@@ -590,7 +590,7 @@ class DualAIWorker:
         if not self.report_path.is_file():
             waiting = {
                 "timestamp_ms": int(time.time() * 1000),
-                "engine_version": 6,
+                "engine_version": ENGINE_VERSION,
                 "status": "waiting_for_batch_models",
                 "phase": "training_retry_cooldown" if auto_training.get("status") == "failed" else "model_report_missing",
                 "auto_training": auto_training,
@@ -606,7 +606,7 @@ class DualAIWorker:
             raise RuntimeError("Incompatible model generation; complete retraining required")
         comparison_before = self.dual_state.comparison(7, model_version=MODEL_VERSION)
         summary: dict[str, Any] = {
-            "timestamp_ms": int(time.time() * 1000), "engine_version": 6,
+            "timestamp_ms": int(time.time() * 1000), "engine_version": ENGINE_VERSION,
             "mode": "shadow_dual_candidate_river_online", "series": {},
             "auto_training": auto_training,
             "batch_training": {

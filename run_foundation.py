@@ -19,6 +19,7 @@ from pathlib import Path
 from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, read_graph_revision_token
 from collector_v4.grid import STEP_MS as STEP, DAY_MS, canonical_rows_by_time, due_slot, is_current
 from ai_engine.generation_lock import generation_lock
+from ai_engine.contracts import FOUNDATION_POLICY, FOUNDATION_PREFIX, SERIES
 from ai_engine.foundation import torch, Family, REPOS, H, CONTEXT
 from offline import WEIGHTS
 from ai_engine.durable import publish_head as publish, replace as durable_replace, head_event
@@ -119,7 +120,7 @@ def fit(model, path, prepared, now):
     info = model.train_head(samples, fresh, protected)
     info.update(fit_seconds=round(time.monotonic()-started, 3), fresh_windows=fresh)
     retained = info["selected"] == "previous" and prior.get("version")
-    info.update(trained=now, training_end=origin, policy=6,
+    info.update(trained=now, training_end=origin, policy=FOUNDATION_POLICY,
                 version=prior["version"] if retained else uuid.uuid4().hex)
     json.dumps(info, allow_nan=False)
     tmp = path / 'head.tmp'
@@ -259,15 +260,15 @@ def process(model, path, prepared, now, force=False, queue=None, actual=None, ob
     if actual is not None:
         from ai_engine.adaptive import interval
         duration = interval(path.parents[3],path.parent.name,model.name,
-                            "adaptive6:" + str(info.get("version") or info.get("trained", "base")))
-    due = (windows is not None and (force or info.get("policy") != 6 or now-info.get("trained", 0) >= duration)
+                            FOUNDATION_PREFIX + str(info.get("version") or info.get("trained", "base")))
+    due = (windows is not None and (force or info.get("policy") != FOUNDATION_POLICY or now-info.get("trained", 0) >= duration)
            and int((windows[1][-windows[2]:] > int(info.get("training_end",0))).sum()) >= 8)
     if due and (queue is None or force):
         info = fit(model, path, prepared, now)
         source = 'head.pt'
     with torch.no_grad():
         preds, shadow, residual = _forecast(model, x, inputs, context is not None and origin in context.blocked)
-    version = "adaptive6:" + str(info.get('version') or info.get('trained', 'base'))
+    version = FOUNDATION_PREFIX + str(info.get('version') or info.get('trained', 'base'))
     if actual is not None:
         from ai_engine.adaptive import calibrate
         preds = calibrate(path.parents[3],path.parent.name,model.name,origin,version,preds,actual,
@@ -309,6 +310,8 @@ def main():
                 time.sleep(15)
                 continue
             for sid, graph in registry.items():
+                if sid not in SERIES:
+                    continue
                 now = int(time.time()*1000)
                 try:
                     sig = (read_graph_revision_token(graph, project_root=root), due_slot(now))

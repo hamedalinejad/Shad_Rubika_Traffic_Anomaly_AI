@@ -46,6 +46,8 @@ export type AIItem = {
 };
 type ModelMetric = AIModelMetric & { series_id: string; model_key: string };
 type Model = {
+  skipped_gap_targets?: number; feature_coverage_pct?: number; decision?: string;
+  promotion_comparison?: {fresh_targets?:number; reason?:string};
   source_rows?: number; feature_rows?: number; selection_mean_pinball_loss?: number;
   training_cutoff_timestamp_ms?: number; holdout_start_timestamp_ms?: number; holdout_end_timestamp_ms?: number;
   model_file?: string;

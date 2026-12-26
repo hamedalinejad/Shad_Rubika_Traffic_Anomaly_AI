@@ -12,12 +12,11 @@ from collector_v4.grid import STEP_MS as STEP, DAY_MS as DAY
 from ai_engine.weekly import slot
 from ai_engine.normal_context import REFERENCE_TTL
 
-FAMILIES = ('lightgbm', 'catboost', 'toto', 'chronos')
+from ai_engine.contracts import ALL_MODELS as FAMILIES, REFERENCE_POLICY
 TARGET = .99
 TRAIL = 28 * DAY
 WARM_SAMPLES = 360
 INITIAL_FACTOR = 2.01  # Gaussian q.995 / q.90, a starting estimate only.
-REFERENCE_POLICY = 2
 
 
 def path_for(root, sid, name):

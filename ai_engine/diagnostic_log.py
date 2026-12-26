@@ -24,7 +24,7 @@ INTERVAL_MS = 60 * 60_000
 MAX_BYTES = 32 * 1024 * 1024
 FILE_NAME = "ai_diagnostics.jsonl"
 LOG_SCHEMA_VERSION = 8
-MODELS = ("lightgbm", "catboost", "toto", "chronos")
+from ai_engine.contracts import ALL_MODELS as MODELS, FOUNDATION_MODELS
 
 
 def _pick(data, *fields):
@@ -567,7 +567,7 @@ class DiagnosticLog:
                     signal["input_guard"] = bool(guard)
                 if row.get("latest_timestamp_ms"):
                     signal["source_fresh"]=is_current(row["latest_timestamp_ms"],now)
-                for model in ("toto","chronos"):
+                for model in FOUNDATION_MODELS:
                     head=read_head(self.path.parent.parent/"foundation"/sid/model)
                     info = head.get("info") or {}
                     training_id = (info.get("trained"),info.get("version"))
@@ -609,7 +609,7 @@ class DiagnosticLog:
                     self._append(dict(v=LOG_SCHEMA_VERSION,kind="incident_health",timestamp_ms=now,
                         signal=sid, error=health[0], unavailable=problems, gap=health[2]))
                 self._last_incidents[sid] = health
-            for name in ("lightgbm","catboost","toto","chronos"):
+            for name in MODELS:
                 band = bands.get(name, {})
                 side = band.get("side")
                 previous = self._last_incidents.get((sid,name))
@@ -674,7 +674,7 @@ class DiagnosticLog:
                 except Exception as exc:
                     entry["metric_error"] = str(exc)[:120]
             entry["horizons"] = {}
-            for key in ("lightgbm","catboost","toto","chronos"):
+            for key in MODELS:
                 try:
                     file=self.path.parent.parent/"quality"/sid/key/"quality.json"
                     q=json.loads(file.read_text("utf8"))

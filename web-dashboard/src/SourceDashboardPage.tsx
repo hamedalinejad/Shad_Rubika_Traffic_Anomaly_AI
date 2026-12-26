@@ -1176,6 +1176,11 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         <div className="ai-progress-label"><span>{trainingState} · {progress.message || (isTraining ? "Preparing training…" : "No training job running")}</span><b>{isTraining ? `${pct}%` : progress.status === "completed" ? "100%" : "—"}</b></div>
         <div className="ai-progress-track"><div className="ai-progress-value" style={{ width: `${isTraining || progress.status === "completed" ? pct : 0}%` }} /></div>
         <small>{progress.current_series || "Both signals"}{progress.current_model ? ` · ${progress.current_model}` : ""} {progress.days ? `· ${progress.days}-day history` : ""} · Elapsed {durationLabel(elapsedSeconds)} · Last update {durationLabel(progressAge)} ago</small>
+        {training.status === "interrupted" && <div role="alert" dir="rtl" className="ai-training-warning">
+          فرایند آموزش پیش از ثبت پایان کار متوقف شده است. {isCurrentModelGeneration ?
+            `نسل سازگار در دسترس: ${String(report.model_generation_id ?? "—").slice(0,12)}` :
+            "نسل سازگار آماده نیست."} برای بررسی آخرین مرحله، گزارش آموزش را ببینید.
+        </div>}
         {training.status === "stalled" && <small className="ai-training-warning">No progress file update for at least 90 seconds. Check the live process log below before stopping the job.</small>}
         {Number.isFinite(Number(progress.current_iteration)) && Number(progress.total_iterations) > 1 && <small>Model iterations: {Number(progress.current_iteration).toLocaleString("en-US")} / {Number(progress.total_iterations).toLocaleString("en-US")}</small>}
       </div>
@@ -1329,6 +1334,9 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
               <div className="ai-data-card-metrics">
                 <div><span>Train / validation / calibration / holdout</span><b>{[meta.training_rows, meta.validation_rows, meta.calibration_rows, meta.holdout_rows].map((v) => Number(v || 0).toLocaleString("en-US")).join(" / ")}</b></div>
                 <div><span>Source / feature rows</span><b>{`${Number(meta.source_rows || 0).toLocaleString("en-US")} / ${Number(meta.feature_rows || 0).toLocaleString("en-US")}`}</b></div>
+                {meta.skipped_gap_targets != null && <div><span>Eligible observed targets after warm-up / skipped for gaps</span><b>{percentOrDash(meta.feature_coverage_pct)} / {meta.skipped_gap_targets.toLocaleString("en-US")}</b></div>}
+                {meta.decision && <div><span>Batch decision / fresh validation targets</span><b>{meta.decision} · {meta.promotion_comparison?.fresh_targets ?? "—"}
+                  {meta.promotion_comparison?.reason==="insufficient_fresh_targets" && " / 60 · awaiting more data"}</b></div>}
                 <div><span>Offline holdout pinball</span><b>{offlineMetric(sid, model)}</b></div>
                 <div><span>Validation selection pinball</span><b>{Number.isFinite(Number(meta.selection_mean_pinball_loss)) ? Number(meta.selection_mean_pinball_loss).toFixed(5) : "—"}</b></div>
                 <div><span>Live 7-day pinball / WAPE</span><b>{`${liveMetric(sid, model)} / ${livePercent(sid, model, "wape_pct")}`}</b></div>

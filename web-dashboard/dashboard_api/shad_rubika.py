@@ -9,7 +9,7 @@ from typing import Any
 
 from collector_v4.baseline_source import ROOT, load_v4_registry, latest_eligible_timestamp_ms, read_graph_points
 
-SERIES = ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS")
+from ai_engine.contracts import SERIES
 DAY_MS = 86_400_000
 GRID_MS = 120_000
 

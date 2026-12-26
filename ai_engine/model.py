@@ -12,8 +12,7 @@ from typing import Any
 import numpy as np
 
 STEP_MS = 120_000
-FEATURE_VERSION = 10
-MODEL_VERSION = 6
+from ai_engine.contracts import FEATURE_VERSION, LEGACY_MODEL_VERSION as MODEL_VERSION
 QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 MIN_TRAIN_ROWS = 2_500
 WEEK_SLOTS = 7 * 24 * 30
@@ -22,18 +21,6 @@ from ai_engine.normal_context import build_context
 
 # Stable feature layout used by training, live inference and diagnostic logging.
 # Keep this metadata synchronized with _feature_vector; it does not alter values.
-FEATURE_GROUPS = {
-    "time_of_week_cyclic": (0, 4),
-    "recent_lags": (4, 12),
-    "rolling_mean_std": (12, 20),
-    "short_term_trend": (20, 26),
-    "exact_weekly_lags": (26,32),
-    "weekly_robust_summaries": (32,38),
-    "weekly_motion": (38,43),
-    "weekly_pattern": (43,51),
-    "live_trend": (51,55),
-    "guard_and_anchor": (55,59),
-}
 FEATURE_NAMES = (
     "target_minute_sin", "target_minute_cos", "target_weekday_sin", "target_weekday_cos",
     "lag_1", "lag_2", "lag_3", "lag_5", "lag_10", "lag_15", "lag_30", "lag_60",
@@ -49,6 +36,24 @@ FEATURE_NAMES = (
     "live_slope_10m", "live_slope_30m", "live_acceleration", "level_scale_ratio",
     "guard_age", "recovery_state", "raw_guard_deviation", "guarded_anchor",
 )
+FEATURE_INDEX = {name: index for index, name in enumerate(FEATURE_NAMES)}
+_GROUP_STARTS = {
+    "time_of_week_cyclic": "target_minute_sin",
+    "recent_lags": "lag_1",
+    "rolling_mean_std": "mean_5",
+    "short_term_trend": "delta_median_7",
+    "exact_weekly_lags": "lag_exact_slot_1w",
+    "weekly_robust_summaries": "weekly_weighted_mean",
+    "weekly_motion": "weekly_step_median",
+    "weekly_pattern": "weekly_scaled_expected",
+    "live_trend": "live_slope_10m",
+    "guard_and_anchor": "guard_age",
+}
+_BOUNDARIES = [FEATURE_INDEX[name] for name in _GROUP_STARTS.values()] + [len(FEATURE_NAMES)]
+if (len(FEATURE_INDEX) != len(FEATURE_NAMES) or _BOUNDARIES[0] != 0
+        or any(a >= b for a, b in zip(_BOUNDARIES, _BOUNDARIES[1:]))):
+    raise ValueError("Invalid feature names or group order")
+FEATURE_GROUPS = dict(zip(_GROUP_STARTS, zip(_BOUNDARIES, _BOUNDARIES[1:]), strict=True))
 
 
 def feature_formula_config() -> dict[str, object]:
@@ -68,7 +73,7 @@ def feature_formula_config() -> dict[str, object]:
         "weekly_slots": WEEK_SLOTS, "weekly_lookback": WEEKLY_LOOKBACK,
         "weekly_recency_weights": list(WEEK_WEIGHTS), "slot_revision": REVISION,
         "weekly_matching": "exact Tehran lags; scale from 10 past slots, shape alignment up to 10 minutes",
-        "weekly_summaries": list(FEATURE_NAMES[32:38]),
+        "weekly_summaries": list(FEATURE_NAMES[slice(*FEATURE_GROUPS["weekly_robust_summaries"])]),
         "dual_target": "log1p(value) minus guarded_anchor",
         "series_policy": "own_signal_only",
         "feature_groups": {name: {"start": bounds[0], "stop": bounds[1]}
@@ -150,11 +155,12 @@ def _feature_vector(
     scale = max(.002,1.4826*float(np.median(abs(prior_steps-drift))))
     innovation = float(delta[-1]-drift)
     anchor = float(history[-1])
-    returning = abs(history[-1]-history[-3]-2*drift) < .35*abs(innovation)
-    if not returning and abs(innovation) > max(.075,5*scale):
-        anchor -= .85*innovation
     features.extend((step,spread,median(slopes) if slopes else math.nan, innovation,scale))
-    if not legacy:
+    if legacy:
+        returning = abs(history[-1]-history[-3]-2*drift) < .35*abs(innovation)
+        if not returning and abs(innovation) > max(.075,5*scale):
+            anchor -= .85*innovation
+    else:
         from ai_engine.weekly import pattern
         from ai_engine.normal_context import NORMAL
         origin = target_ms-STEP_MS
@@ -168,7 +174,6 @@ def _feature_vector(
                          short, long, acceleration, p.scale, d.age, float(d.state == "RECOVERY"), deviation))
         # The adaptive guard already isolates spikes. Do not remove a second
         # innovation from an accepted rise or the first return observation.
-        anchor = float(history[-1])
         if p.source == "scaled_shape" and p.confidence >= .4 and not d.protected:
             shift = max(-.035, min(.035, p.expected-anchor))
             anchor += .5*p.confidence*shift

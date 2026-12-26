@@ -9,7 +9,7 @@ from collector_v4.baseline_source import ROOT, load_v4_registry, latest_eligible
 from ai_engine.model import train_series
 from ai_engine.state import AIStateStore
 
-SERIES = ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS")
+from ai_engine.contracts import SERIES
 
 
 def canonical_rows(graph: dict, days: int, root: Path, *, bounded_read: bool = False) -> list[dict]:

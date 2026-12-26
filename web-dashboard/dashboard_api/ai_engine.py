@@ -26,7 +26,8 @@ from ai_engine.model import STEP_MS, _feature_vector
 from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, latest_eligible_timestamp_ms
 from src.session_spike import compute_short_term_impulse_signal
 
-SERIES = {"SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"}
+from ai_engine.contracts import SERIES as SERIES_ORDER, model_contract
+SERIES = frozenset(SERIES_ORDER)
 GRID_MS = 120_000
 GRID_PHASE_MS = 60_000
 
@@ -669,8 +670,7 @@ def _build_live_preview_bundle(
     Preview points are never persisted and never train River. The normal worker remains
     the only writer/learner; this path only keeps the chart current while it catches up.
     """
-    series_order = ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS")
-    series_order = tuple(sid for sid in series_order if sid in registry)
+    series_order = tuple(sid for sid in SERIES_ORDER if sid in registry)
 
     source_slots = tuple(
         _canonical_slot(int(latest_by_series[sid])) if latest_by_series.get(sid) else 0
@@ -1313,7 +1313,8 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
             worker_control = _worker_control()
             artifacts = _model_artifact_status(report)
             handler.send_json(200, {
-                "ok": True, "live_health": _live_health_summary(worker_control, comparison, report, artifacts),
+                "ok": True, "expected_contract": model_contract(),
+                "live_health": _live_health_summary(worker_control, comparison, report, artifacts),
                 "state": store.status(), "training_report": report, "worker": worker,
                 "dual_training_report": report, "dual_worker": worker,
                 "dual_comparison": comparison,

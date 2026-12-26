@@ -433,6 +433,7 @@ def _train_all(days, root, progress_file):
         "river_policy": "separate online residual learner for each series/model; update only after the actual arrives; impulse samples excluded; residual target clipped to +/-0.15 log units; schema v3 persists the last applied target timestamp for crash-safe recovery",
         "forecast_policy": "10-step recursive rolling horizon per candidate; every cycle refreshes all still-future targets from the newest actual origin; settled targets are immutable",
         "series_policy": "own_signal_only", "unavailable": unavailable,
+        "river_seed_source": "calibration",
         "chart_policy": "LightGBM and CatBoost holdout/live curves are persisted and returned independently; River is a residual correction layer, not a third absolute-value predictor",
         "feature_policy": "59 own-signal features: six raw weekly lags, scaled shape and growth, causal live trend, guard state and anchor",
         "calibration_policy": "rolling 7-day conformal padding per candidate using settled non-impulse forecasts; minimum 60 samples; otherwise use offline calibration pads",

@@ -15,14 +15,14 @@ import numpy as np
 
 from ai_engine.model import (
     FEATURE_VERSION, MIN_TRAIN_ROWS, QUANTILES, STEP_MS,
-    FEATURE_GROUPS, FEATURE_NAMES, _feature_vector, _finite_sample_quantile,
+    FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, _feature_vector, _finite_sample_quantile,
     _local_calendar, _mean_pinball_loss, build_feature_rows, feature_formula_config,
 )
 
-ENGINE_VERSION = 6
-MODEL_VERSION = 13
-FROZEN_SHADOW_SCHEMA = (11, 9)
-MODEL_KEYS = ("lightgbm", "catboost")
+from ai_engine.contracts import (
+    DUAL_ENGINE_VERSION as ENGINE_VERSION, DUAL_MODEL_VERSION as MODEL_VERSION,
+    FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,
+)
 try:
     _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "4"))
 except (TypeError, ValueError):
@@ -160,6 +160,14 @@ def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
     return model
 
 
+def _anchors(X: np.ndarray) -> np.ndarray:
+    if X.shape[1] == len(FEATURE_NAMES):
+        return X[:, FEATURE_INDEX["guarded_anchor"]]
+    if X.shape[1] == 44:  # Frozen v11 schema.
+        return X[:, -1]
+    raise ValueError(f"Unknown tree feature width: {X.shape[1]}")
+
+
 def predict_quantiles(model_key: str, models: Any, X: np.ndarray,
                       diagnostics: dict[str, Any] | None = None) -> dict[float, np.ndarray]:
     if model_key == "lightgbm":
@@ -187,7 +195,14 @@ def predict_quantiles(model_key: str, models: Any, X: np.ndarray,
         })
     # Both tree families fit deviations around a causal, robust local anchor.
     # Restore log levels here for every caller, including replay and River.
-    matrix = np.maximum(0.,matrix + X[:, -1:].astype(np.float64))
+    matrix = matrix + _anchors(X)[:, None].astype(np.float64)
+    if diagnostics is not None:
+        diagnostics["clipped_values"] = int(np.sum(matrix < 0))
+    np.maximum(matrix, 0., out=matrix)
+    if diagnostics is not None:
+        restored = np.diff(matrix, axis=1) < 0
+        diagnostics["rows_with_crossing_before_sort"] = int(np.any(restored, axis=1).sum())
+        diagnostics["pair_crossings_before_sort"] = int(restored.sum())
     matrix.sort(axis=1)
     return {q: matrix[:, i] for i, q in enumerate(QUANTILES)}
 
@@ -510,8 +525,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     feature_elapsed_seconds = time.perf_counter() - feature_started
     if progress_callback:
         progress_callback("preparing", "completed", len(y), len(timestamps_ms))
-    if len(y) < MIN_TRAIN_ROWS:
-        raise ValueError(f"{series_id}: need {MIN_TRAIN_ROWS} contiguous feature rows; got {len(y)}")
+    possible_targets = max(0, len(timestamps_ms) - 61)
+    skipped = possible_targets - len(y)
 
     # Strict chronological split shared by both algorithms: train -> validation ->
     # conformal calibration -> untouched final holdout.
@@ -519,8 +534,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     test_start = len(y) - holdout_n
     if calibration_start < MIN_TRAIN_ROWS:
         raise ValueError(
-            f"{series_id}: insufficient training partition after chronological split "
-            f"(train={calibration_start}, minimum={MIN_TRAIN_ROWS})"
+            f"{series_id}: need {MIN_TRAIN_ROWS + 300 + 500} eligible targets including validation, "
+            f"calibration and holdout; got {len(y)} of {possible_targets} observed targets "
+            f"({skipped} lack 61 consecutive inputs)"
         )
 
     train_X, train_y = X[:calibration_start], y[:calibration_start]
@@ -546,7 +562,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         def iteration_progress(current: int, total: int, key: str = model_key) -> None:
             if progress_callback:
                 progress_callback(key, "progress", current, total)
-        models_by_key[model_key] = fit_model(train_X[-size:], train_y[-size:]-train_X[-size:,-1], iteration_progress,
+        models_by_key[model_key] = fit_model(train_X[-size:], train_y[-size:]-_anchors(train_X[-size:]), iteration_progress,
                                               weights=weights)
         model_fit_seconds[model_key] = round(time.perf_counter() - fit_started, 3)
         if progress_callback:
@@ -579,11 +595,12 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         if (prior and prior.get("feature_version")==FEATURE_VERSION and prior.get("model_version")==MODEL_VERSION
                 and prior.get("series_id")==series_id and prior.get("model_key")==key):
             # Only compare on targets after the incumbent's selection window.
-            cutoff = prior.get("selection_end_ms",prior.get("validation_end_timestamp_ms",0))
+            cutoff = prior.get("comparison_end_ms", prior.get("selection_end_ms",prior.get("validation_end_timestamp_ms",0)))
             mask = target_ts[calibration_start:calibration_start+validation_n] > max(cutoff,prior["training_cutoff_timestamp_ms"])
             if prior["training_cutoff_timestamp_ms"] >= target_ts[calibration_start]:
                 raise ValueError("History does not advance the previous training cutoff")
-            old_q = predict_quantiles(key,prior["models"],validation_X)
+            prior_crossing = {}
+            old_q = predict_quantiles(key,prior["models"],validation_X,prior_crossing)
             def score(q):
                 return _mean_pinball_loss(validation_y[mask],{k:v[mask] for k,v in q.items()})
             def center_error(q):
@@ -595,6 +612,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             if (comparison["fresh_targets"] < 60 or comparison["candidate_pinball"] >= .995*comparison["previous_pinball"]
                     or comparison["candidate_mae"] > 1.01*comparison["previous_mae"]):
                 model, validation_q, decision = prior["models"],old_q,"retained"
+                validation_crossing = prior_crossing
+                comparison["reason"] = ("insufficient_fresh_targets" if comparison["fresh_targets"] < 60
+                                        else "pinball_or_mae_threshold")
             else:
                 decision = "promoted"
         selection_losses[key] = _mean_pinball_loss(validation_y, validation_q)
@@ -634,11 +654,11 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             naive_prediction_log=persistence,
             baseline_predictions_log={
                 "persistence_last_observation": persistence,
-                "guarded_last_input": test_X[:, 4].astype(np.float64),
-                "weekly_scaled_expected": test_X[:, 43].astype(np.float64),
-                "same_time_last_week": test_X[:, 26].astype(np.float64),
-                "weekly_weighted_mean": test_X[:, 32].astype(np.float64),
-                "weekly_median": test_X[:, 34].astype(np.float64),
+                "guarded_last_input": test_X[:, FEATURE_INDEX["lag_1"]].astype(np.float64),
+                "weekly_scaled_expected": test_X[:, FEATURE_INDEX["weekly_scaled_expected"]].astype(np.float64),
+                "same_time_last_week": test_X[:, FEATURE_INDEX["lag_exact_slot_1w"]].astype(np.float64),
+                "weekly_weighted_mean": test_X[:, FEATURE_INDEX["weekly_weighted_mean"]].astype(np.float64),
+                "weekly_median": test_X[:, FEATURE_INDEX["weekly_median"]].astype(np.float64),
             },
         )
         sigma = np.maximum((test_q[0.90] - test_q[0.10]) / 2.563, 0.015)
@@ -699,12 +719,15 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         else:
             payload.update(training_rows=size, training_start_timestamp_ms=int(target_ts[calibration_start-size]))
         payload.update(decision=decision,selection_end_ms=int(target_ts[calibration_start+validation_n-1]))
+        payload["comparison_end_ms"] = (comparison["previous_cutoff_ms"]
+            if comparison.get("reason") == "insufficient_fresh_targets" else payload["selection_end_ms"])
         from ai_engine.adaptive import seed
         seed_path = output/"online"/f"river_{series_id.lower()}_{key}_v5.joblib"
-        residual = test_y-test_q[.50]
-        residual[np.array([int(t) in context.blocked and context.label(int(t), int(target_ts[-1])) != "EXPECTED_TREND"
-                           for t in target_ts[test_start:]],dtype=bool)] = np.nan
-        payload["river_gain"] = seed(seed_path,test_X,residual,target_ts[test_start:])
+        seed_ts = target_ts[calibration_start+validation_n:test_start]
+        residual = calibration_y-cal_q[.50]
+        residual[np.array([int(t) in context.blocked and context.label(int(t), int(seed_ts[-1])) != "EXPECTED_TREND"
+                           for t in seed_ts],dtype=bool)] = np.nan
+        payload["river_gain"] = seed(seed_path,calibration_X,residual,seed_ts)
         model_path = output / f"{series_id.lower()}_{key}_v4.joblib"
         fd, tmp_name = tempfile.mkstemp(prefix=f".{model_path.name}.", suffix=".tmp", dir=output)
         os.close(fd)
@@ -718,13 +741,15 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 pass
         results[key] = {
             "model_file": model_path.name, "metrics": metrics, "decision":decision, "river_gain":payload["river_gain"],
+            "skipped_gap_targets": skipped,
+            "feature_coverage_pct": round(100 * len(y) / possible_targets, 2),
             "validation_metrics": validation_metrics,
             "promotion_comparison": comparison,
             "fit_seconds": model_fit_seconds.get(key),
             "quantile_crossing": {
                 "validation": validation_crossing, "calibration": calibration_crossing,
                 "holdout": quantile_crossing,
-                "policy": "sort ascending before interval construction",
+                "policy": "count residual crossings, restore anchor, clip at zero, recount before ascending sort",
             },
             "feature_importance": _feature_importance_summary(key, model),
             "model_parameters": ({**LIGHTGBM_PARAMS, "n_jobs": TRAIN_THREADS, "quantile_models": len(QUANTILES)}
@@ -857,7 +882,7 @@ def fit_walkforward_snapshot(
             if progress_callback:
                 progress_callback(key, "progress", current, total)
 
-        models = fit_model(train_X, train_y-train_X[:,-1], iteration_progress, weights=weights)
+        models = fit_model(train_X, train_y-_anchors(train_X), iteration_progress, weights=weights)
         calibration_q = predict_quantiles(model_key, models, calibration_X)
         score50 = np.maximum.reduce((
             calibration_q[0.25] - calibration_y,

@@ -1972,6 +1972,7 @@ export function FormulaV3AnalysisChart({
           onClick={()=>{layers.setModel(name.toLowerCase());layout("solo",name.toLowerCase())}}>{name}</button>)}
         {!eventFocus && <label><input type="checkbox" checked={future} onChange={()=>setFuture(v=>!v)}/> ادامه پیش‌بینی مدل‌ها</label>}
         <small>{eventFocus?"مرکز و مرزهای ثبت‌شده پیش از دریافت داده · انتخاب مدل از نوار بالا":"خط آبی مقدار واقعی و خط‌چین آینده پیش‌بینی موقت است. باند رخداد همواره از آرشیو صدور خوانده می‌شود."}</small>
+        {!eventFocus && <small dir="rtl">حدود ۵۰٪ و ۸۰٪ هر مدل به پیش‌بینی همان مدل مربوط‌اند. باند رخداد از آرشیو پایش خوانده می‌شود و باند Formula V3 جداست.</small>}
         {!eventFocus && treeSource==="replay" && <strong>
           {aiWalkforwardSummary?.event_time?"شبیه‌سازی تاریخچه":"زمان دریافت واقعی"} · LightGBM {aiLightgbmPoints.length} / CatBoost {aiCatboostPoints.length}
           {!aiLightgbmPoints.length && !aiCatboostPoints.length && (aiWalkforwardSummary?.point_count ?
