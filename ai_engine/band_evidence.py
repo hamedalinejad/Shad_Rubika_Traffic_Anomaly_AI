@@ -147,11 +147,11 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
         d = context.decision(origin)
         normal = mid
         reference_source = "model"
-        if d.state == "REFERENCE_UNCERTAIN":
+        if not profile["event_reference_available"]:
             reference_source = "provisional"
         elif d.reference is not None:
             expected = profile["weekly_expected"]
-            if expected is not None and profile["weekly_confidence"] >= .4:
+            if expected is not None and profile["weekly_confidence"] >= .4 and profile["weekly_match_count"] >= 2:
                 ref = math.log1p(expected)
                 reference_source = profile["weekly_source"]
             elif d.age + 1 < REFERENCE_TTL:
@@ -167,6 +167,7 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
         # Full guard diagnostics are logged once per signal. Keep the four
         # parallel evidence streams compact for large dashboard queries.
         fields = ("guard_state", "guard_age_slots", "guard_reason", "guard_release_reason",
+                  "historical_support", "guard_deviation_pct", "weekly_spread_log",
                   "weekly_source", "weekly_expected", "weekly_match_count",
                   "weekly_confidence", "weekly_direction_agreement", "live_slope", "historical_slope")
         metadata = {k:profile[k] for k in fields}

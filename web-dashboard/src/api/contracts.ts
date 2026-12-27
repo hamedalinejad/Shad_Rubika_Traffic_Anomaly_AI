@@ -69,10 +69,17 @@ type Signal = {
   river_updates_by_model_this_cycle?: Stats; latest_timestamp_ms?: number;
   impulse_diagnostics?: {river_eligibility?: Record<string,string>; deferred_slots?:number;
     one_step?: Record<string,string>; missing_forecast_reason?: Record<string,string>};
-  live_behavior?: {clock?: {state:string; checked_ms:number; due_ms:number}; guard?: {guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string}};
+  live_behavior?: {clock?: {state:string; checked_ms:number; due_ms:number}; guard?: {
+    guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string;
+    protected_current?:boolean; event_reference_available?:boolean; reference_expired?:boolean;
+    historical_support?:number; confirmation_required?:number; guard_deviation_pct?:number|null;
+    raw_guard_difference_pct?:number|null; guard_release_reason?:string|null;
+  }};
   model_errors?: Record<string,string>;
 };
-type DayScores = Record<string,{n:number; wape?:number|null; coverage?:number|null}>;
+type DayScores = Record<string,{n:number; wape?:number|null; coverage?:number|null;
+  forecast_n?:number; forecast_wape?:number|null;
+  persistence_comparison?:{n:number; model_wape:number; naive_wape:number; improvement_pct:number|null}}>;
 type Worker = { status?: string; series?: Record<string, Signal>; auto_training?: Fields; batch_training?: Fields;
   worker_session_id?:string; pid?:number; started_ms?:number; stop_reason?:string;
   episodes?: Record<string,{latest?:Sample;day?:{models:DayScores;paired:DayScores};unavailable?:string[];error?:string;observed_slots?:number}> };

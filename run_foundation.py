@@ -196,12 +196,20 @@ def archive(path, origin, now, preds, version, observations, *, context=None, sh
     gap = None
     if first:
         if previous is not None and previous < origin:
-            previous_observed = any(r["timestamp_ms"] == previous for r in observations)
+            from ai_engine.band_evidence import _receipt
+            pair = {r["timestamp_ms"]: _receipt(r) for r in observations
+                    if r["timestamp_ms"] in (previous, previous+STEP)}
+            started, ended = pair.get(previous), pair.get(previous+STEP)
+            window = ended-started if started is not None and ended is not None else None
+            reason = ("origin_missing_in_snapshot" if previous not in pair else
+                      "receipt_unknown" if window is None else
+                      "no_receipt_window" if window <= 0 else "origin_not_published")
             gap = {'first_missing_ms': previous + STEP,
                        'last_missing_ms': origin, 'slots': (origin - previous) // STEP,
                        'expected_origin_ms': previous, 'actual_origin_ms': origin,
                        'published_ms': now, 'last_interruption': interruption,
-                       'reason': 'origin_not_published' if previous_observed else 'origin_missing_in_snapshot'}
+                       'origin_received_ms': started, 'target_received_ms': ended,
+                       'receipt_window_ms': window, 'reason': reason}
             head_event(path, 'forecast_gap', gap)
         from ai_engine.band_evidence import record
         record(path.parents[3],path.parent.name,path.name,origin,version,preds[0],observations,
@@ -279,7 +287,8 @@ def process(model, path, prepared, now, force=False, queue=None, actual=None, ob
     if actual is not None:
         from ai_engine.adaptive import calibrate
         preds = calibrate(path.parents[3],path.parent.name,model.name,origin,version,preds,actual,
-                          info.get("trained"),bool(due or (queue and path in queue.jobs)),context=context)
+                          info.get("trained"),bool(due or (queue and path in queue.jobs)),context=context,
+                          observations=observations)
     gap = archive(path, origin, int(time.time()*1000), preds, version, observations,
                   context=context, shadow=shadow, residual=residual, interruption=interruption)
     if due and queue is not None and not force:
@@ -341,6 +350,9 @@ def main():
                     actual = {int(r["timestamp_ms"]):float(r["value"]) for r in observations
                               if r["timestamp_ms"]<=prepared[0]}
                 except Exception as exc:
+                    # A failed probe overwrites both status files. Retry even
+                    # when the next successful snapshot has the old revision.
+                    done.pop(sid, None)
                     if messages.get(sid) != str(exc):
                         print(sid, str(exc)[:240], flush=True)
                         for name in REPOS:

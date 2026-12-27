@@ -1,7 +1,4 @@
 """Small, paired one-step diagnostics. No observations or tensors in JSONL."""
-from contextlib import closing
-import json
-import math
 import sqlite3
 
 STEP = 120000
@@ -36,17 +33,20 @@ def score(rows, actual):
                 below=lower,above=upper,inside50=hit50,peak_ms=peak[1])
 
 
-def query(path, statement, args):
-    if not path.exists():
-        return []
-    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=.5)) as db:
-        return db.execute(statement,args).fetchall()
-
-
 def _interval_scores(points, actual, keys):
     # Same score and same issued rows as the dashboard, across generation changes.
-    windows = {key: {t:b[key] for t,b in points.items()
-                     if t in actual and key in b and "side" in b[key]} for key in keys}
+    issued = {key: {t:b[key] for t,b in points.items()
+                    if t in actual and key in b and b[key].get("published")} for key in keys}
+    windows = {key: {t:b for t,b in rows.items() if "side" in b} for key,rows in issued.items()}
+    shared_forecasts = set.intersection(*(set(rows) for rows in issued.values()))
+    # The persistence benchmark belongs to the forecast origin. Do not infer it
+    # from a later revision of the observed series or require event bounds.
+    baselines = {key: {t:b["origin_context"]["persistence"] for t,b in rows.items()
+                       if (b.get("origin_context") or {}).get("persistence") is not None}
+                 for key,rows in issued.items()}
+    shared_baselines = {t for t in shared_forecasts
+                        if all(t in rows for rows in baselines.values())
+                        and len({rows[t] for rows in baselines.values()}) == 1}
     paired = set.intersection(*(set(rows) for rows in windows.values()))
     def summarize(rows, times):
         n = len(times)
@@ -74,8 +74,27 @@ def _interval_scores(points, actual, keys):
                     live_wape=round(100*sum(abs(rows[t]["mid"]-actual[t]) for t in shared)/total, 4))
         return dict(n=n, above=above, below=below, coverage=round(1-(above+below)/n,5),
                     wape=pct(error), width=pct(width), score=pct(width+200*missed), comparisons=comparisons)
-    return dict(models={k:summarize(w,w.keys()) for k,w in windows.items()}, paired_n=len(paired),
-                paired={k:summarize(w,paired) for k,w in windows.items()} if paired else {})
+    def summary(key, common):
+        forecasts = issued[key]
+        times = shared_forecasts if common else forecasts.keys()
+        bands = windows[key]
+        result = summarize(bands, paired if common else bands.keys())
+        total = sum(actual[t] for t in times)
+        error = sum(abs(forecasts[t]["mid"]-actual[t]) for t in times)
+        result.update(forecast_n=len(times), forecast_wape=round(100*error/total, 4) if total else None)
+        baseline = baselines[key]
+        matched = shared_baselines if common else baseline.keys()
+        amount = sum(actual[t] for t in matched)
+        if amount:
+            naive_error = sum(abs(baseline[t]-actual[t]) for t in matched)
+            model_error = sum(abs(forecasts[t]["mid"]-actual[t]) for t in matched)
+            result["persistence_comparison"] = dict(
+                n=len(matched), model_wape=round(100*model_error/amount, 4),
+                naive_wape=round(100*naive_error/amount, 4),
+                improvement_pct=round(100*(naive_error-model_error)/naive_error, 4) if naive_error else None)
+        return result
+    return dict(models={k:summary(k,False) for k in windows}, paired_n=len(paired),
+                paired={k:summary(k,True) for k in windows} if shared_forecasts else {})
 
 
 def recent(output,sid,end):
@@ -89,13 +108,6 @@ def recent(output,sid,end):
     actual={r['timestamp_ms']:float(r['value']) for r in observed
             if start<=r['timestamp_ms']<=end}
     forecasts={key:{} for key in ('lightgbm','catboost','toto','chronos')}
-    from ai_engine.generation_state import active_state
-    for key,t,*q in query(active_state(output)/'dual_comparison_v5.sqlite',
-        '''SELECT model_key,target_timestamp_ms,lower_80_log,lower_50_log,expected_log,
-        upper_50_log,upper_80_log FROM candidate_forecasts WHERE series_id=?
-        AND target_timestamp_ms>? AND target_timestamp_ms<=?
-        AND target_timestamp_ms-forecast_origin_ms=120000''',(sid,start,end)):
-        forecasts[key][t]=[max(0,math.expm1(v)) for v in q]
     heads={}
     from ai_engine.contracts import FOUNDATION_MODELS
     for key in FOUNDATION_MODELS:
@@ -111,12 +123,16 @@ def recent(output,sid,end):
             info=status.get('info',{})
             heads[key]=[str(status.get('status','unavailable'))[:90],status.get('origin'),info.get('trained'),info.get('selected'),
                         info.get('candidate_loss'),info.get('previous_loss')]
-            forecasts[key]={t:q for t,*q in query(folder/'history.db',
-                          'SELECT * FROM forecasts WHERE t>? AND t<=?',(start,end))}
         except (OSError,ValueError,TypeError,AttributeError,sqlite3.Error,KeyError) as exc:
             heads[key]=type(exc).__name__
     from ai_engine.band_evidence import load
     points, failures, _ = load(root, sid, observed, start+STEP, end)
+    # Live accuracy requires a published forecast before receipt. A provisional
+    # event reference does not invalidate the actual forecast quantiles.
+    for t, models in points.items():
+        for key, item in models.items():
+            if item.get("published"):
+                forecasts[key][t] = [item[k] for k in ("lo","l","mid","u","hi")]
     event_scores = _interval_scores(points, actual, forecasts)
     if failures:
         event_scores['unavailable'] = failures

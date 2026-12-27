@@ -3,6 +3,7 @@ import { useReviewLayers, useEpisodeReview, useEpisodeData, type Sample } from "
 import { modelKeys, modelColors, modelNames, selectModels } from "./ModelEvidence";
 import { fetchJson } from "./api/client";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { changeLabel, MomentCard, useChartInspector, type DetailRow } from "./ChartInspector";
 import {
   createChart,
   CrosshairMode,
@@ -224,7 +225,7 @@ function canonicalSlotTimestamp(timestampMs: number): number {
   const signedOffset = remainder <= gridMs / 2 ? remainder : remainder - gridMs;
   return Math.trunc(timestampMs) - signedOffset;
 }
-function actualChartTimestamp(point: Pick<ActualPoint,"timestamp_ms"|"baseline_slot_timestamp_ms">): number {
+export function actualChartTimestamp(point: Pick<ActualPoint,"timestamp_ms"|"baseline_slot_timestamp_ms">): number {
   const slot = Number(point.baseline_slot_timestamp_ms);
   return Number.isSafeInteger(slot) && slot > 0 && slot === canonicalSlotTimestamp(slot)
     ? slot
@@ -901,7 +902,8 @@ export function FormulaV3AnalysisChart({
   const fitModeRef = useRef(true);
   const chartDataLengthRef = useRef(0);
   const chartLastTimestampRef = useRef<number | null>(null);
-  const [selectedPoint, setSelectedPoint] = useState<ModelPoint | null>(null);
+  const {time:cursor, pinned, position, select, inspect, click, bind, keys, hint} = useChartInspector();
+  const rowsByTime = useMemo(()=>new Map(chartRows.map(row=>[row.point.timestamp_ms,row])),[chartRows]);
   const layers=useReviewLayers();
   const [focusRequested, setFocusRequested] = useState(false);
   const eventFocus = focusRequested && isShadRubikaSeries && !frozenMode;
@@ -935,7 +937,6 @@ export function FormulaV3AnalysisChart({
   if (previousKey !== windowKey) {
     setPreviousKey(windowKey);
     setRangePreset(requestedWindowHours ? String(requestedWindowHours * 3600000) : "fit");
-    setSelectedPoint(null);
     setHasPreviousRange(false);
   }
   useEffect(() => {
@@ -945,8 +946,9 @@ export function FormulaV3AnalysisChart({
     if (chartRangeKey) {
       fitModeRef.current = true;
       previousRangeRef.current = null;
+      select(null);
     }
-  }, [requestedWindowHours, chartRangeKey]);
+  }, [requestedWindowHours, chartRangeKey, select, series.series_id]);
 
   useEffect(() => {
     dataByTimeRef.current = new Map(chartRows.map(({ point }) => [Number(toChartTime(point.timestamp_ms)), point]));
@@ -1226,21 +1228,22 @@ export function FormulaV3AnalysisChart({
     main.timeScale().subscribeVisibleLogicalRangeChange(syncMainRange);
     zChart.timeScale().subscribeVisibleLogicalRangeChange(syncZRange);
 
+    const unbind = bind(main);
+    zChart.subscribeClick(click);
     let crosshairSync = false;
     const mainCrosshair = (param: MouseEventParams<Time>) => {
       if (crosshairSync) return;
-      if (typeof param.time !== "number") {
-        setSelectedPoint(null);
+      if (typeof param.time !== "number" || !param.point) {
+        inspect(null);
         zChart.clearCrosshairPosition();
         return;
       }
       const point = dataByTimeRef.current.get(Number(param.time));
+      inspect(point?.timestamp_ms ?? param.time*1000);
       if (!point) {
-        setSelectedPoint(null);
         zChart.clearCrosshairPosition();
         return;
       }
-      setSelectedPoint(point);
       if (finite(point.z)) {
         crosshairSync = true;
         zChart.setCrosshairPosition(Math.max(-8, Math.min(8, point.z)), param.time as UTCTimestamp, z);
@@ -1259,15 +1262,14 @@ export function FormulaV3AnalysisChart({
     };
     const zCrosshair = (param: MouseEventParams<Time>) => {
       if (crosshairSync) return;
-      if (typeof param.time !== "number") {
-        setSelectedPoint(null);
+      if (typeof param.time !== "number" || !param.point) {
+        inspect(null);
         main.clearCrosshairPosition();
         return;
       }
       const point = dataByTimeRef.current.get(Number(param.time));
-      if (!point) return;
-      setSelectedPoint(point);
-      if (finite(point.expected)) {
+      inspect(point?.timestamp_ms ?? param.time*1000);
+      if (finite(point?.expected)) {
         crosshairSync = true;
         main.setCrosshairPosition(point.expected, param.time as UTCTimestamp, expected);
         crosshairSync = false;
@@ -1279,6 +1281,8 @@ export function FormulaV3AnalysisChart({
     zChart.subscribeCrosshairMove(zCrosshair);
 
     return () => {
+      unbind();
+      zChart.unsubscribeClick(click);
       main.unsubscribeCrosshairMove(mainCrosshair);
       zChart.unsubscribeCrosshairMove(zCrosshair);
       main.timeScale().unsubscribeVisibleLogicalRangeChange(syncMainRange);
@@ -1317,7 +1321,7 @@ export function FormulaV3AnalysisChart({
       zM80LowerRef.current = null;
       bandPrimitiveRef.current = null;
     };
-  }, [series.unit]);
+  }, [series.unit, bind, click, inspect]);
 
   useEffect(() => {
     const main = mainChartRef.current;
@@ -1467,7 +1471,7 @@ export function FormulaV3AnalysisChart({
     showAiCatboostLower50, showAiCatboostUpper50, showAiCatboostLower80, showAiCatboostUpper80,
     show50, show80]);
 
-  const selectedRow = chartRows.find(r=>r.point.timestamp_ms===(selectedPoint??latest)?.timestamp_ms);
+  const selectedRow = rowsByTime.get(cursor ?? latest?.timestamp_ms ?? NaN);
   const selected = selectedRow?.point??null;
   const selectedActual = selectedRow?.actual??null;
   // Validation and coverage diagnostics are independent of the selected crosshair
@@ -1828,7 +1832,7 @@ export function FormulaV3AnalysisChart({
   const [visibleModels, setVisibleModels] = useState<Record<string,boolean>>({toto:true,chronos:true});
   const [intervals, setIntervals] = useState<Record<string,boolean>>({});
   const review = useEpisodeReview(layers,mainChartRef,sid,series.unit,episodeData,eventFocus || showObserved,eventFocus,
-    selectedPoint?.timestamp_ms,formatMetric,(from,to)=>{
+    cursor ?? undefined,formatMetric,(from,to)=>{
       const chart=mainChartRef.current;
       if (!chart || from>=to) return;
       const previous=chart.timeScale().getVisibleRange();
@@ -1927,7 +1931,8 @@ export function FormulaV3AnalysisChart({
     }
   }, [future, activeData, visibleModels, intervals, sid, series.unit, historical,eventFocus]);
 
-  const cursor = selectedPoint?.timestamp_ms;
+  const foundationIndex = useMemo(()=>new Map(families.map(({id})=>
+    [id,new Map((activeData[id]?.points ?? []).map(row=>[row[0], row] as const))] as const)),[activeData]);
   const hovered = cursor == null ? undefined : selectedRow;
   const sample = cursor == null ? undefined : episodeData.index.get(cursor);
   const pendingBands = !historical && !episodeData.report?.stale && cursor===episodeData.end+120000
@@ -1943,7 +1948,7 @@ export function FormulaV3AnalysisChart({
     ...families.map(({id,color,label})=>({
       label,color,visible:!eventFocus && visibleModels[id],
       value:cursor == null || (!future && cursor > (activeData[id]?.origin || Infinity))
-        ? null : activeData[id]?.points.find(r=>r[0]===cursor)?.[3]
+        ? null : foundationIndex.get(id)?.get(cursor)?.[3]
     })),
     {label:`مرجع عادی ${modelName}`,color:"#64748b",visible:eventFocus,value:focusedBand?.normal},
     {label:"هفتهٔ قبل",color:"#0f9677",visible:layers.weekly,value:sample?.lastWeek,dash:"dashed"},
@@ -1953,6 +1958,29 @@ export function FormulaV3AnalysisChart({
       dash:field==="normal"?"dashed":"dotted",value:cursorBands?.[k]?.[field]
     })))
   ].filter(entry=>entry.visible);
+
+  const actual = hovered?.actual ?? sample?.value;
+  const details: DetailRow[] = [];
+  if (cursor != null) {
+    const prior = rowsByTime.get(cursor - 120000)?.actual;
+    details.push({label:"واقعی",color:"#2563eb",value:formatMetric(actual,series.unit),
+      note:finite(actual) && finite(prior) && prior !== 0 ? changeLabel(actual,prior)+" / 2m" : undefined});
+    for (const entry of legend) {
+      if (entry.label === "واقعی" || ("dash" in entry && entry.dash === "dotted") || !finite(entry.value)) continue;
+      details.push({label:entry.label,color:entry.color,value:formatMetric(entry.value,series.unit),
+        note:finite(actual) && actual !== 0 ? changeLabel(entry.value,actual) : undefined});
+    }
+    if (showZ && finite(selected?.z)) details.push({label:"Z · Formula V3",value:formatNumber(selected.z)+"σ"});
+    if (eventFocus && finite(focusedBand?.lower) && finite(focusedBand?.upper)) {
+      details.push({label:"باند رخداد",value:`${formatMetric(focusedBand.lower,series.unit)} – ${formatMetric(focusedBand.upper,series.unit)}`});
+    } else if (show80 && finite(selected?.lower_80) && finite(selected.upper_80)) {
+      details.push({label:"باند بیرونی",value:`${formatMetric(selected.lower_80,series.unit)} – ${formatMetric(selected.upper_80,series.unit)}`});
+    }
+  }
+  const detailStatus = !finite(actual) ? (details.length>1 ? "پیش‌بینی · مشاهده در دسترس نیست" : "داده‌ای برای این زمان ثبت نشده")
+    : eventFocus && focusedBand?.classification==="REFERENCE_UNCERTAIN" ? "مرجع رخداد نامطمئن است"
+    : selected?.spike_detected ? (selected.spike_direction==="UP" ? "جهش ناگهانی" : "افت ناگهانی")
+    : "درصد کنار هر پیش‌بینی: اختلاف با مقدار واقعی";
 
   return (
     <div className="formula-v3-analysis">
@@ -1983,7 +2011,7 @@ export function FormulaV3AnalysisChart({
         {families.map(({id,label,color})=>{
           const item = activeData?.[id];
           const info = item?.info;
-          const selectedRow = selected ? item?.points.find(r=>r[0]===selected.timestamp_ms) : item?.points.find(r=>r[0]===(item.origin??0)+120000);
+          const selectedRow = foundationIndex.get(id)?.get(cursor ?? selected?.timestamp_ms ?? (item?.origin??0)+120000);
           return <div key={id} style={{borderLeft:"3px solid "+color,padding:"6px 12px",fontSize:12, flex:"1 1 320px"}}>
             <label><input type="checkbox" disabled={eventFocus} checked={!eventFocus && !!visibleModels[id]} onChange={()=>setVisibleModels(v=>({...v,[id]:!v[id]}))}/> <b>{label}</b></label>
             {["50","80"].map(b=><label key={b} style={{marginLeft:10}}><input type="checkbox" disabled={eventFocus || !visibleModels[id]} checked={!!intervals[id+b]} onChange={()=>setIntervals(v=>({...v,[id+b]:!v[id+b]}))}/> {b}%</label>)}
@@ -1998,7 +2026,10 @@ export function FormulaV3AnalysisChart({
                 mainChartRef.current?.timeScale().setVisibleRange({from:toChartTime(origin-3600000),to:toChartTime(origin+1200000)});
               }}>View forecast · +20m</button>}
             {info?.trained && <small>Validation loss · candidate {info.candidate_loss?.toPrecision(4)} / prior {info.previous_loss?.toPrecision(4)}</small>}
-            {!eventFocus && visibleModels[id] && selectedRow && <div>{new Date(selectedRow[0]).toLocaleTimeString("en-GB",{timeZone:"Asia/Tehran"})} · {formatMetric(selectedRow[3],series.unit)} · 80% {formatMetric(selectedRow[1],series.unit)} – {formatMetric(selectedRow[5],series.unit)}</div>}
+            {!eventFocus && visibleModels[id] && <div className="moment-foundation">
+              {selectedRow ? <>{formatTime(selectedRow[0])} · {formatMetric(selectedRow[3],series.unit)} · 80% {formatMetric(selectedRow[1],series.unit)} – {formatMetric(selectedRow[5],series.unit)}</> :
+                <span dir="rtl">برای این زمان پیش‌بینی ثبت نشده است.</span>}
+            </div>}
           </div>;
         })}
       </div>}
@@ -2114,8 +2145,15 @@ export function FormulaV3AnalysisChart({
       </div>}
 
       {review}
-      <div className="formula-v3-main-wrapper">
+      {hint}
+      <div className="formula-v3-main-wrapper moment-plot" tabIndex={0} role="group" aria-label="بررسی زمان روی نمودار با کلیدهای جهت"
+        onPointerDownCapture={e=>e.currentTarget.focus({preventScroll:true})}
+        onKeyDown={event=>keys(event,mainChartRef.current)}>
         <div className="formula-v3-chart-main" ref={mainContainerRef} role="img" aria-label="Main time-series chart with observed values, expected values and calibrated prediction bands" />
+        {!selectRangeMode && cursor!=null && position && <>
+          {pinned && <div className="moment-pin" style={{left:position.x}}/>}
+          <MomentCard time={cursor} pinned={pinned} right={position.right} rows={details} status={detailStatus}/>
+        </>}
         {selectRangeMode && (
           <div
             className="formula-v3-range-select-layer"
@@ -2164,11 +2202,23 @@ export function FormulaV3AnalysisChart({
           </div>
         </>
       )}
-      <div className="formula-v3-chart-z" ref={zContainerRef} style={{ display: showZ ? "block" : "none" }} role="img" aria-label="Z-Score time-series chart with calibrated m50 and m80 limits and plus or minus three sigma guardrails" />
+      <div className="moment-plot" style={{display:showZ?"block":"none"}} tabIndex={0} role="group" aria-label="بررسی امتیاز Z"
+        onPointerDownCapture={e=>e.currentTarget.focus({preventScroll:true})}
+        onKeyDown={event=>keys(event,zChartRef.current)}>
+        <div className="formula-v3-chart-z" ref={zContainerRef} role="img" aria-label="Z-Score time-series chart with calibrated m50 and m80 limits and plus or minus three sigma guardrails" />
+        {showZ && cursor!=null && position && <MomentCard time={cursor} pinned={pinned} right={position.right} rows={[
+          {label:"Z · Formula V3",color:"#7c3aed",value:formatNumber(selected?.z)},
+          {label:"Z · LightGBM",color:"#0891b2",value:formatNumber(hovered?.aiLightgbm?.z)},
+          {label:"Z · CatBoost",color:"#d97706",value:formatNumber(hovered?.aiCatboost?.z)},
+          ...(sid ? [{label:"تغییر کوتاه‌مدت",color:"#f97316",value:formatNumber(selected?.spike_score)}] : []),
+        ]}/>}
+      </div>
 
-      <section className="formula-v3-crosshair-tooltip" aria-live="polite">
+      <details className="moment-more">
+      <summary dir="rtl">جزئیات فنی، باندها و کالیبراسیون · <bdi>{cursor!=null ? formatTime(cursor) : "آخرین نمونه"}</bdi></summary>
+      <section className="formula-v3-crosshair-tooltip">
         <div className="formula-v3-crosshair-time">
-          <strong>{selected ? formatTime(selected.timestamp_ms) + " IRAN" : "Move the crosshair over either chart"}</strong>
+          <strong>{cursor!=null || selected ? formatTime(cursor ?? selected!.timestamp_ms) + " IRAN" : "No observation"}</strong>
           <span>{selected?.status || "UNKNOWN"} · {latestDirection}</span>
         </div>
         <div><span>OBSERVED</span><strong>{formatMetric(selectedActual, series.unit)}</strong></div>
@@ -2186,7 +2236,7 @@ export function FormulaV3AnalysisChart({
         <div><span>CATBOOST · Z / RIVER Δ</span><strong>{formatNumber(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms)?.z : null)}σ / {riverDeltaLabel(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms) : undefined)}</strong></div>
         {isShadRubikaSeries && <>
           <div><span>SHORT-TERM IMPULSE</span><strong>{formatNumber(selected?.spike_score)} local σ</strong></div>
-          <div><span>SHORT-TERM EVENT</span><strong>{selected?.spike_detected
+          <div><span>SHORT-TERM EVENT</span><strong>{!finite(selectedActual) || selected?.spike_detected == null ? "—" : selected.spike_detected
             ? (selected.spike_direction === "UP" ? "UPWARD SPIKE" : "SUDDEN DROP")
             : "NO SPIKE DETECTED"}</strong></div>
           <div><span>2-MINUTE CHANGE</span><strong>{finite(selected?.spike_step_log1p) ? formatPercent(Math.expm1(selected?.spike_step_log1p as number) * 100) : "—"}</strong></div>
@@ -2203,6 +2253,7 @@ export function FormulaV3AnalysisChart({
         <div><span>CALIBRATION N</span><strong>{selected?.calibration_sample_count ?? "—"}</strong></div>
         <div><span>LAST-WEEK ACTUAL</span><strong>{formatMetric(selected?.benchmark_last_week, series.unit)}</strong></div>
       </section>
+      </details>
 
       <>
           <section className="formula-v3-validation" aria-label={"Walk-forward accuracy evidence for " + series.label}>

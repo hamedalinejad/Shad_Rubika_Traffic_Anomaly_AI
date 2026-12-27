@@ -100,6 +100,10 @@ class DualStateStore:
                     "ALTER TABLE candidate_walkforward_segments ADD COLUMN training_window_days INTEGER NOT NULL DEFAULT 100"
                 )
             forecast_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(candidate_forecasts)")}
+            if "issued_ms" not in forecast_columns:
+                conn.execute("ALTER TABLE candidate_forecasts ADD COLUMN issued_ms INTEGER")
+            if "receipt_status" not in forecast_columns:
+                conn.execute("ALTER TABLE candidate_forecasts ADD COLUMN receipt_status TEXT")
             if "river_applied" not in forecast_columns:
                 conn.execute("ALTER TABLE candidate_forecasts ADD COLUMN river_applied INTEGER NOT NULL DEFAULT 0")
             candidate_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(candidate_state)")}
@@ -121,8 +125,8 @@ class DualStateStore:
             cur = conn.execute("""INSERT OR IGNORE INTO candidate_forecasts
                 (series_id,model_key,target_timestamp_ms,forecast_origin_ms,expected_log,
                  q10_log,q25_log,q50_log,q75_log,q90_log,lower_50_log,upper_50_log,
-                 lower_80_log,upper_80_log,river_correction_log,river_applied,features_json,model_version)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                 lower_80_log,upper_80_log,river_correction_log,river_applied,features_json,model_version,issued_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 series_id, model_key, int(row["target_timestamp_ms"]), int(row["forecast_origin_ms"]),
                 float(row["expected_log"]), float(row["q10_log"]), float(row["q25_log"]),
                 float(row["q50_log"]), float(row["q75_log"]), float(row["q90_log"]),
@@ -130,7 +134,7 @@ class DualStateStore:
                 float(row["lower_80_log"]), float(row["upper_80_log"]),
                 float(row["river_correction_log"]), int(bool(row.get("river_applied", False))),
                 json.dumps(row["features"], allow_nan=False),
-                int(row["model_version"]),
+                int(row["model_version"]), int(time.time()*1000),
             ))
             conn.execute("""INSERT INTO candidate_state(series_id,model_key,last_forecast_ms)
                 VALUES(?,?,?) ON CONFLICT(series_id,model_key) DO UPDATE SET
@@ -144,12 +148,14 @@ class DualStateStore:
         if not rows:
             return 0
         with self.connect() as conn:
+            issued = int(time.time()*1000)
             forecast_cursor = conn.executemany("""INSERT INTO candidate_forecasts
                 (series_id,model_key,target_timestamp_ms,forecast_origin_ms,expected_log,
                  q10_log,q25_log,q50_log,q75_log,q90_log,lower_50_log,upper_50_log,
-                 lower_80_log,upper_80_log,river_correction_log,river_applied,features_json,model_version)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 lower_80_log,upper_80_log,river_correction_log,river_applied,features_json,model_version,issued_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(series_id,model_key,target_timestamp_ms) DO UPDATE SET
+                    issued_ms=excluded.issued_ms,
                     forecast_origin_ms=excluded.forecast_origin_ms,
                     expected_log=excluded.expected_log,
                     q10_log=excluded.q10_log,q25_log=excluded.q25_log,q50_log=excluded.q50_log,
@@ -160,6 +166,7 @@ class DualStateStore:
                     river_applied=excluded.river_applied,
                     features_json=excluded.features_json,model_version=excluded.model_version
                 WHERE candidate_forecasts.actual IS NULL
+                  AND candidate_forecasts.receipt_status IS NULL
                   AND candidate_forecasts.forecast_origin_ms < excluded.forecast_origin_ms
                   AND candidate_forecasts.model_version=excluded.model_version""", [(
                 series_id, model_key, int(row["target_timestamp_ms"]), int(row["forecast_origin_ms"]),
@@ -169,13 +176,13 @@ class DualStateStore:
                 float(row["lower_80_log"]), float(row["upper_80_log"]),
                 float(row["river_correction_log"]), int(bool(row.get("river_applied", False))),
                 json.dumps(row["features"], allow_nan=False),
-                int(row["model_version"]),
+                int(row["model_version"]), issued,
             ) for row in rows])
             first = rows[0]
             origin = int(first["forecast_origin_ms"])
             if not conn.execute("""SELECT 1 FROM candidate_forecasts
                     WHERE series_id=? AND model_key=? AND target_timestamp_ms=? AND forecast_origin_ms=?
-                    AND model_version=? AND actual IS NULL""",
+                    AND model_version=? AND actual IS NULL AND receipt_status IS NULL""",
                     (series_id, model_key, origin+STEP_MS, origin, MODEL_VERSION)).fetchone():
                 raise RuntimeError("One-step forecast unavailable after publication")
             conn.execute("""INSERT INTO candidate_state(series_id,model_key,last_forecast_ms)
@@ -269,6 +276,7 @@ class DualStateStore:
             if include_future:
                 future_rows = conn.execute("""SELECT * FROM candidate_forecasts
                     WHERE series_id=? AND model_key=? AND model_version=? AND actual IS NULL
+                      AND receipt_status IS NULL
                       AND target_timestamp_ms>? AND forecast_origin_ms>=?
                     ORDER BY target_timestamp_ms LIMIT ?""",
                     (series_id, model_key, int(model_version), int(latest_timestamp_ms),
@@ -530,10 +538,11 @@ class DualStateStore:
     def settle(self, series_id: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not rows:
             return []
-        by_slot = {int(r["timestamp_ms"]): float(r["value"]) for r in rows}
+        from ai_engine.band_evidence import _receipt
+        by_slot = {int(r["timestamp_ms"]): r for r in rows}
         with self.connect() as conn:
             found = conn.execute("""SELECT * FROM candidate_forecasts WHERE series_id=?
-                AND actual IS NULL AND target_timestamp_ms BETWEEN ? AND ?
+                AND actual IS NULL AND receipt_status IS NULL AND target_timestamp_ms BETWEEN ? AND ?
                 ORDER BY target_timestamp_ms,model_key""",
                 (series_id, min(by_slot), max(by_slot))).fetchall()
             now = int(time.time() * 1000)
@@ -542,7 +551,17 @@ class DualStateStore:
                 item = dict(row)
                 if int(item["target_timestamp_ms"]) not in by_slot:
                     continue
-                actual = by_slot[int(item["target_timestamp_ms"])]
+                observed = by_slot[int(item["target_timestamp_ms"])]
+                received = _receipt(observed)
+                issued = item["issued_ms"]
+                if issued is None or received is None or issued >= received:
+                    reason = ("unknown_issue_time" if issued is None else
+                              "missing_receipt" if received is None else "late_forecast")
+                    conn.execute("""UPDATE candidate_forecasts SET receipt_status=?
+                        WHERE series_id=? AND model_key=? AND target_timestamp_ms=? AND actual IS NULL""",
+                        (reason, series_id, item["model_key"], item["target_timestamp_ms"]))
+                    continue
+                actual = float(observed["value"])
                 conn.execute("UPDATE candidate_forecasts SET actual=?,settled_at_ms=? WHERE series_id=? AND model_key=? AND target_timestamp_ms=? AND actual IS NULL",
                              (actual, now, series_id, item["model_key"], item["target_timestamp_ms"]))
                 item["actual"] = actual
@@ -568,14 +587,14 @@ class DualStateStore:
     def one_step_status(self, series_id, target_ms, keys):
         """Inspect the stored target, including longer horizons left after a skipped origin."""
         with self.connect() as conn:
-            rows = conn.execute("""SELECT model_key,forecast_origin_ms,model_version,actual
+            rows = conn.execute("""SELECT model_key,forecast_origin_ms,model_version,actual,receipt_status
                 FROM candidate_forecasts WHERE series_id=? AND target_timestamp_ms=?""",
                 (series_id, target_ms)).fetchall()
         result = dict.fromkeys(keys, "not_published")
-        for key, origin, version, actual in rows:
+        for key, origin, version, actual, receipt_status in rows:
             result[key] = ("version_mismatch" if version != MODEL_VERSION else
                            "wrong_horizon" if origin != target_ms-STEP_MS else
-                           "unsettled" if actual is None else "settled")
+                           receipt_status or ("unsettled" if actual is None else "settled"))
         return result
 
     def river_outcomes(self, series_id: str, target_ms: int) -> dict[str, str]:
@@ -653,21 +672,28 @@ class DualStateStore:
                 VALUES(?,?,?) ON CONFLICT(series_id,model_key) DO UPDATE SET trained_at_ms=excluded.trained_at_ms""",
                 (series_id, model_key, int(trained_at_ms)))
 
+    def series_states(self, series_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM candidate_state WHERE series_id=?", (series_id,))]
+
     def comparison(self, window_days: int = 7, model_version: int | None = None) -> dict[str, Any]:
         cutoff = int(time.time() * 1000) - window_days * 86_400_000
         with self.connect() as conn:
             states = [dict(r) for r in conn.execute("SELECT * FROM candidate_state ORDER BY series_id,model_key")]
-            if model_version is None:
-                rows = [dict(r) for r in conn.execute("""SELECT * FROM candidate_forecasts
-                    WHERE actual IS NOT NULL AND settled_at_ms>=? AND target_timestamp_ms>=? ORDER BY series_id,model_key,target_timestamp_ms""", (cutoff, cutoff))]
-            else:
-                rows = [dict(r) for r in conn.execute("""SELECT * FROM candidate_forecasts
-                    WHERE actual IS NOT NULL AND settled_at_ms>=? AND target_timestamp_ms>=? AND model_version=?
-                    ORDER BY series_id,model_key,target_timestamp_ms""", (cutoff, cutoff, int(model_version)))]
+            # Keep large feature payloads out of every rolling comparison.
+            sql = """SELECT series_id,model_key,target_timestamp_ms,settled_at_ms,actual,expected_log,
+                q10_log,q25_log,q50_log,q75_log,q90_log,lower_50_log,upper_50_log,lower_80_log,upper_80_log,
+                river_updated,impulse_excluded FROM candidate_forecasts
+                WHERE actual IS NOT NULL AND settled_at_ms>=? AND target_timestamp_ms>=?
+                AND target_timestamp_ms-forecast_origin_ms=?"""
+            params = [cutoff, cutoff, STEP_MS]
+            if model_version is not None:
+                sql += " AND model_version=?"
+                params.append(int(model_version))
+            rows = conn.execute(sql + " ORDER BY series_id,model_key,target_timestamp_ms", params).fetchall()
         groups: dict[str, dict[str, Any]] = {}
         for row in rows:
-            if row["target_timestamp_ms"]-row["forecast_origin_ms"] != STEP_MS:
-                continue
             key = f"{row['series_id']}:{row['model_key']}"
             g = groups.setdefault(key, {"series_id": row["series_id"], "model_key": row["model_key"], "n": 0,
                 "abs_error": 0.0, "sq_error": 0.0, "pinball_sum": 0.0,
@@ -693,7 +719,7 @@ class DualStateStore:
             relative_error = raw_abs_error / abs(actual_raw) if abs(actual_raw) > 1e-12 else (0.0 if raw_abs_error <= 1e-12 else math.inf)
             g["within5"] += int(relative_error <= 0.05)
             g["within10"] += int(relative_error <= 0.10)
-            g["last_settled_at_ms"] = max(g["last_settled_at_ms"], int(row.get("settled_at_ms") or 0))
+            g["last_settled_at_ms"] = max(g["last_settled_at_ms"], int(row["settled_at_ms"] or 0))
             g["last_target_timestamp_ms"] = max(g["last_target_timestamp_ms"], int(row["target_timestamp_ms"]))
             for q, col in ((0.10,"q10_log"),(0.25,"q25_log"),(0.50,"q50_log"),(0.75,"q75_log"),(0.90,"q90_log")):
                 e = actual - float(row[col])

@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 from decimal import Decimal, InvalidOperation
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -498,16 +498,16 @@ class GraphStore:
         self, points, query_hash: str, *, historical_backfill: bool = False,
         max_source_lag_seconds: float = 1800.0, future_tolerance_seconds: float = 120.0,
     ) -> dict:
-        with self.data_snapshot_lock(wait_seconds=30):
-            return self._insert_points_unlocked(
-                points, query_hash, historical_backfill=historical_backfill,
-                max_source_lag_seconds=max_source_lag_seconds,
-                future_tolerance_seconds=future_tolerance_seconds,
-            )
+        return self._insert_points_unlocked(
+            points, query_hash, historical_backfill=historical_backfill,
+            max_source_lag_seconds=max_source_lag_seconds,
+            future_tolerance_seconds=future_tolerance_seconds, acquire_lock=True,
+        )
 
     def _insert_points_unlocked(
         self, points, query_hash: str, *, historical_backfill: bool = False,
         max_source_lag_seconds: float = 1800.0, future_tolerance_seconds: float = 120.0,
+        acquire_lock: bool = False,
     ) -> dict:
         """Insert a batch with bounded SQL round-trips and explicit duplicate accounting.
 
@@ -546,15 +546,18 @@ class GraphStore:
         timestamps = list(grouped)
         existing: dict[int, tuple[float, str, str]] = {}
         stored_conflicts: set[int] = set()
-        now = utc_now()
-        received_ms = datetime.now(timezone.utc).timestamp() * 1000
         to_insert = []
         conflict_rows = []
         already_present = 0
         duplicates_in_batch = 0
         conflict_count = 0
 
-        with self._connect(self.hot_path) as hot, self._connect(self.cold_path) as cold:
+        # Open and close WAL handles outside the cross-store critical section.
+        # Repair callers already hold the same lock for their read/modify/write.
+        lock = self.data_snapshot_lock(wait_seconds=30) if acquire_lock else nullcontext()
+        with self._connect(self.hot_path) as hot, self._connect(self.cold_path) as cold, lock:
+            now = utc_now()
+            received_ms = datetime.now(timezone.utc).timestamp() * 1000
             hot.execute("BEGIN IMMEDIATE")
 
             # SQLite builds commonly retain the conservative 999 bind-variable
@@ -655,6 +658,8 @@ class GraphStore:
                     conflict_rows,
                 )
             hot.commit()
+            # Quality repairs may also have updated an existing Cold point.
+            cold.commit()
 
         return {
             "received": received,

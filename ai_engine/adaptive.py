@@ -11,11 +11,8 @@ DAY = 86400000
 STEP = 120000
 
 
-def update(folder, origin, version, bands, actual, trained, training, context=None):
+def update(folder, origin, version, bands, actual, trained, training, context=None, observations=()):
     folder.mkdir(parents=True, exist_ok=True)
-    now = int(time.time()*1000)
-    scores = []
-    adjusted = []
     with closing(sqlite3.connect(folder/'quality.sqlite', timeout=2)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         columns = list(db.execute('PRAGMA table_info(history)'))
@@ -33,10 +30,21 @@ def update(folder, origin, version, bands, actual, trained, training, context=No
             db.execute('DROP TABLE history_v1')
         db.execute('CREATE INDEX IF NOT EXISTS pending ON history(target) WHERE actual IS NULL')
         db.execute('DELETE FROM history WHERE origin<?',(origin-14*DAY,))
-        pending = db.execute('SELECT DISTINCT target FROM history WHERE actual IS NULL AND target<=?',(origin,)).fetchall()
-        db.executemany('UPDATE history SET actual=? WHERE target=? AND actual IS NULL',
-                       [(actual[t],t) for t, in pending if t in actual and math.isfinite(actual[t]) and actual[t]>=0])
+        from ai_engine.band_evidence import _receipt
+        pending = {t for t, in db.execute('SELECT DISTINCT target FROM history WHERE actual IS NULL AND target<=?',(origin,))}
+        for row in reversed(observations):
+            if not pending:
+                break
+            t = row["timestamp_ms"]
+            if t not in pending:
+                continue
+            pending.remove(t)
+            received = _receipt(row)
+            if received and t in actual and math.isfinite(actual[t]) and actual[t] >= 0:
+                db.execute('UPDATE history SET actual=? WHERE target=? AND actual IS NULL AND issued<?',
+                           (actual[t], t, received))
         adjusted,scores = compute(db,origin,version,bands,actual,context)
+        now = int(time.time()*1000)
         for h,(raw,final) in enumerate(zip(bands,adjusted),1):
             db.execute("INSERT OR IGNORE INTO history VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)",
                        (origin,h,origin+h*STEP,str(version),now,*final,*raw))
@@ -49,9 +57,9 @@ def update(folder, origin, version, bands, actual, trained, training, context=No
     return adjusted
 
 
-def calibrate(root,sid,key,origin,version,bands,actual,trained,training,context=None):
+def calibrate(root,sid,key,origin,version,bands,actual,trained,training,context=None,observations=()):
     try:
-        return update(root/'data'/'quality'/sid/key,origin,version,bands,actual,trained,training,context)
+        return update(root/'data'/'quality'/sid/key,origin,version,bands,actual,trained,training,context,observations)
     except Exception as exc:
         print('Quality unavailable',sid,key,str(exc)[:160],flush=True)
         return bands
@@ -176,7 +184,7 @@ def benefit(store,sid,key):
     with store.connect() as db:
         rows=db.execute("""SELECT expected_log, river_correction_log, actual FROM candidate_forecasts
           WHERE series_id=? AND model_key=? AND actual IS NOT NULL AND impulse_excluded=0
-          AND river_applied=1 AND target_timestamp_ms-forecast_origin_ms=120000
+          AND river_applied=1 AND river_updated=1 AND target_timestamp_ms-forecast_origin_ms=120000
           ORDER BY target_timestamp_ms DESC LIMIT 360""",(sid,key)).fetchall()
     if len(rows)<60:
         return None
@@ -225,10 +233,9 @@ def compute(db,origin,version,bands,actual=None,context=None):
         context = build_context(stamps,(actual[t] for t in stamps))
     excluded = context.blocked
     for h,target,*row in recent:
-        if row[5] is None:
-            row[5] = (actual or {}).get(target)
-            if row[5] is None or not math.isfinite(row[5]) or row[5]<0:
-                continue
+        # A value in the live snapshot is not proof of timely issuance.
+        if row[5] is None or not math.isfinite(row[5]) or row[5]<0:
+            continue
         if h<=len(groups) and len(groups[h-1])<720:
             # Keep every actual for evaluation, omit guarded targets from the fit.
             if target in excluded and context.label(target, origin) != "EXPECTED_TREND":

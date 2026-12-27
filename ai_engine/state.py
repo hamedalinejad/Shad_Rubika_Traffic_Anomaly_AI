@@ -54,6 +54,8 @@ class AIStateStore:
             );
             """)
             forecast_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(forecasts)")}
+            if "issued_ms" not in forecast_columns:
+                conn.execute("ALTER TABLE forecasts ADD COLUMN issued_ms INTEGER")
             if "calibration_eligible" not in forecast_columns:
                 conn.execute("ALTER TABLE forecasts ADD COLUMN calibration_eligible INTEGER NOT NULL DEFAULT 1")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_calibration ON forecasts(series_id,calibration_eligible,target_timestamp_ms)")
@@ -73,8 +75,8 @@ class AIStateStore:
             before = conn.total_changes
             conn.executemany("""INSERT OR IGNORE INTO forecasts
                 (series_id,target_timestamp_ms,forecast_origin_ms,expected_log,lower_50_log,upper_50_log,
-                 lower_80_log,upper_80_log,model_z,actual,settled_at_ms,model_version)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", [(
+                 lower_80_log,upper_80_log,model_z,actual,settled_at_ms,model_version,issued_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", [(
                     series_id, int(r["target_timestamp_ms"]), int(r.get("forecast_origin_ms") or int(r["target_timestamp_ms"])-STEP_MS),
                     float(r["expected_log"]), float(r["lower_50_log"]), float(r["upper_50_log"]),
                     float(r["lower_80_log"]), float(r["upper_80_log"]),
@@ -82,6 +84,7 @@ class AIStateStore:
                     float(r["actual"]) if r.get("actual") is not None else None,
                     int(time.time()*1000) if r.get("actual") is not None else None,
                     int(r.get("model_version") or MODEL_VERSION),
+                    int(time.time()*1000) if r.get("actual") is None else None,
                 ) for r in rows])
             return conn.total_changes - before
 
@@ -150,10 +153,11 @@ class AIStateStore:
     def settle_many(self, series_id: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not rows:
             return []
-        by_slot = {int(r["timestamp_ms"]): float(r["value"]) for r in rows}
+        from ai_engine.band_evidence import _receipt
+        by_slot = {int(r["timestamp_ms"]): r for r in rows}
         with self.connect() as conn:
             forecasts = conn.execute(
-                "SELECT * FROM forecasts WHERE series_id=? AND actual IS NULL AND target_timestamp_ms BETWEEN ? AND ?",
+                "SELECT * FROM forecasts WHERE series_id=? AND actual IS NULL AND calibration_eligible=1 AND target_timestamp_ms BETWEEN ? AND ?",
                 (series_id, min(by_slot), max(by_slot)),
             ).fetchall()
             now_ms = int(time.time()*1000)
@@ -162,7 +166,14 @@ class AIStateStore:
                 item = dict(forecast)
                 if int(item["target_timestamp_ms"]) not in by_slot:
                     continue
-                actual = by_slot[int(item["target_timestamp_ms"])]
+                observed = by_slot[int(item["target_timestamp_ms"])]
+                received = _receipt(observed)
+                if (not received or not item["issued_ms"] or item["issued_ms"] >= received
+                        or item["target_timestamp_ms"] - item["forecast_origin_ms"] != STEP_MS):
+                    conn.execute("UPDATE forecasts SET calibration_eligible=0 WHERE series_id=? AND target_timestamp_ms=?",
+                                 (series_id, item["target_timestamp_ms"]))
+                    continue
+                actual = float(observed["value"])
                 conn.execute("UPDATE forecasts SET actual=?,settled_at_ms=? WHERE series_id=? AND target_timestamp_ms=? AND actual IS NULL",
                              (actual, now_ms, series_id, int(item["target_timestamp_ms"])))
                 item["actual"] = actual

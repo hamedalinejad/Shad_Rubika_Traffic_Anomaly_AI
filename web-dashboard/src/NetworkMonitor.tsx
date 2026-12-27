@@ -5,6 +5,7 @@ import { ModelEvidence, modelKeys, modelColors, selectModels,
   type ModelBand, type SeriesSelection } from "./ModelEvidence";
 import "@fontsource-variable/vazirmatn";
 import "./NetworkMonitor.css";
+import { changeLabel, MomentCard } from "./ChartInspector";
 
 type Point = {
   review?: {change:{side:number;pct:number|null}|null;lastWeek:number|null;weekPct:number|null;models:Record<string,number>;
@@ -131,11 +132,11 @@ function Plot({ s, feed, focus, onHover, onPin, locked, showBand, selection, lay
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  const height = width > 600 ? 178 : 168;
+  const height = width > 600 ? 232 : 212;
   const g = useMemo(() => {
     const left = width > 550 ? 75 : 60, right = width - 14, top = 12, bottom = height - 25;
     const stop = Math.max(s.end, ...s.items.map(f => f.points.at(-1)?.t ?? 0));
-    const step = (right - left) * s.step / (stop - s.start);
+    const step = (right - left) * s.step / Math.max(s.step, stop - s.start);
     const x = (t: number) => left + (t - s.start) / s.step * step;
     const enabled = modelKeys.filter(k=>selection[k]);
     const vals = feed.points.flatMap(p => {
@@ -175,12 +176,15 @@ function Plot({ s, feed, focus, onHover, onPin, locked, showBand, selection, lay
     return { left, right, top, bottom, step, x, y, yTicks, times, stop, origin, latest, returns, markers, overlays, path: paths(points, x, y) };
   }, [s, feed, width, height, selection, showBand, layers.predictions]);
   const { left, right, top, bottom, step, x, y, yTicks, times, stop, origin, latest, returns, markers, path } = g;
-  const hovered = feed.points.find(p => p.t === focus);
+  const byTime = useMemo(()=>new Map(feed.points.map(p=>[p.t,p] as const)),[feed.points]);
+  const hovered = focus == null ? undefined : byTime.get(focus);
+  const metric = (v:number|null)=>number(v,traffic(feed));
   const target = (clientX: number) => {
-    const local = clientX - (container.current?.getBoundingClientRect().left ?? 0);
+    const rect = container.current?.getBoundingClientRect();
+    const local = rect?.width ? (clientX-rect.left)*width/rect.width : 0;
     return s.start + Math.round((Math.max(left, Math.min(right, local)) - left) / step) * s.step;
   };
-  return <div ref={container} className="nm-plot" dir="ltr">
+  return <div ref={container} className="nm-plot moment-plot" dir="ltr">
     <svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`} tabIndex={0} role="group"
       aria-label={title(feed) + "، با کلیدهای جهت‌دار زمان را تغییر دهید"}
       onPointerMove={e => { if (!locked && e.pointerType !== "touch") onHover(target(e.clientX)); }}
@@ -235,6 +239,17 @@ function Plot({ s, feed, focus, onHover, onPin, locked, showBand, selection, lay
         </g>
       </g>}
     </svg>
+    {focus!=null && focus>=s.start && focus<=stop && <MomentCard time={focus} right={x(focus)<width/2}
+      pinned={locked} status={hovered ? states[hovered.state] : "بدون داده"}
+      rows={hovered && hovered.state!=="missing" ? [
+        {label:"واقعی",value:metric(hovered.value),color:"#3b82f6"},
+        {label:"تغییر دو دقیقه‌ای",value:changeLabel(hovered.value,byTime.get(focus-s.step)?.value)},
+        {label:"انتظار پایش",value:metric(hovered.mid),color:"#2dd4bf"},
+        ...(showBand && hovered.lo!=null && hovered.hi!=null ?
+          [{label:"باند پایش",value:`${metric(hovered.lo)} – ${metric(hovered.hi)}`}] : []),
+        ...(hovered.review?.lastWeek!=null ?
+          [{label:"هفتهٔ قبل",value:metric(hovered.review.lastWeek),note:pct(hovered.review.weekPct)}] : []),
+      ] : []}/>}
   </div>;
 }
 
@@ -242,16 +257,19 @@ function BandCard({ s, feed, inspect, showBand }: { s: Snapshot; feed: Feed; ins
   const [selection,setSelection]=useState<SeriesSelection>({});
   const [layers,setLayers]=useState<Layers>({predictions:true, centers:true, exits:true});
   const scores=useMemo(()=>Object.fromEntries(modelKeys.map(k=>{
-    let n=0, inside=0, amount=0, error=0;
+    let n=0, inside=0, amount=0, error=0, forecast_n=0;
     for (const point of feed.points) {
       const b=point.review?.bands?.[k];
-      if (b?.side==null || point.value==null) continue;
-      n++;
-      if (!b.side) inside++;
+      if (!b?.published || b.pending || point.value==null) continue;
+      forecast_n++;
+      if (b.side!=null) {
+        n++;
+        if (!b.side) inside++;
+      }
       amount+=point.value;
       error+=Math.abs(b.mid-point.value);
     }
-    return [k,{n,coverage:n?inside/n:null,wape:amount?100*error/amount:null}];
+    return [k,{n,coverage:n?inside/n:null,forecast_n,forecast_wape:amount?100*error/amount:null}];
   })),[feed.points]);
   const current = feed.points.find(p => p.t === feed.latest);
   const p = inspect.focus === null ? current : feed.points.find(p => p.t === inspect.focus);
@@ -370,6 +388,10 @@ export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "das
   const [showBand, setShowBand] = useState(true);
   const { data: s, error, busy } = useMonitor(hours, end, refresh);
   const reset = () => { setPin(null); setHover(null); };
+  useEffect(()=>{
+    if (!s || pin==null) return;
+    if (pin<s.start || !s.items.some(item=>item.points.some(point=>point.t===pin))) setPin(null);
+  },[s,pin]);
   const inspect: Inspect = { focus: pin ?? hover, locked: pin !== null, onHover: setHover, onPin: (t) => {setHover(null); setPin(t);} };
   const move = (direction: number) => {
     if (!s) return;

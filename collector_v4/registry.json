@@ -14,6 +14,7 @@
   "graphs": [
     {
       "graph_id": "shad_rubika_traffic",
+      "early_probe_lag_seconds": 110,
       "display_name": "Shad/Rubika Traffic",
       "series_id": "SHAD_RUBIKA_TRAFFIC",
       "query_file": "config/queries/shad_traffic_query.json",

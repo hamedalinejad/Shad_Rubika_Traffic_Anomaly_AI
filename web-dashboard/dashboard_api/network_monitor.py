@@ -28,7 +28,7 @@ _CACHE_LOCK = Lock()
 
 def _review_band(band):
     item = {key:band[key] for key in ("mid","normal","lower","upper","side","classification","n","pending",
-                                      "anomaly_reason","returned") if key in band}
+                                      "anomaly_reason","returned","published") if key in band}
     info = band.get("origin_context")
     if info:
         item["origin_context"] = {key:info.get(key) for key in

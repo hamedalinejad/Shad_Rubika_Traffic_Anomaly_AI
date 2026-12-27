@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createChart, LineSeries, LineStyle, PriceScaleMode, type MouseEventParams, type IChartApi, type ISeriesApi, type Time } from "lightweight-charts";
+import { createChart, LineSeries, LineStyle, PriceScaleMode, type MouseEventParams, type IChartApi, type Time } from "lightweight-charts";
+import { changeLabel, MomentCard, useChartInspector, type DetailRow } from "./ChartInspector";
 
 const numberFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 const fmt = (value?: number, unit?: string) => {
@@ -20,7 +21,7 @@ const fmt = (value?: number, unit?: string) => {
   }
   return numberFormat.format(value);
 };
-const timeText = (s:number) => new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Tehran",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(s*1000));
+const sourceClock = new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Tehran",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
 const visibleTimeFormatter = (time: Time): string => {
   if (typeof time !== "number") return String(time);
   return new Intl.DateTimeFormat("en-GB", {
@@ -31,7 +32,7 @@ const visibleTimeFormatter = (time: Time): string => {
 export type TelemetryLineItem = {
   key: string; label: string; color: string;
   unit?: string; semantic?: string;
-  points: Array<{timestamp_ms:number;value:number}>;
+  points: Array<{timestamp_ms:number;value:number;sourceTime?:number}>;
   baseline: Array<{timestamp_ms:number;value:number;low?:number|null;high?:number|null;innerLow?:number|null;innerHigh?:number|null}>;
 };
 type TelemetryProps = {
@@ -49,7 +50,12 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
   const visibleRangeRef=useRef<{from:Time;to:Time}|null>(null);
   const followLatestRef=useRef(true);
   const lastDataTimestampRef=useRef<number|null>(null);
-  const [hover,setHover]=useState<{time:number;rows:Array<{label:string;value?:number;color:string;unit?:string}>}|null>(null);
+  const {time, position, pinned, bind, inspect, keys, hint} = useChartInspector();
+  const index = useMemo(()=>series.map(item=>({
+    item,
+    actual:new Map(item.points.map(p=>[Math.floor(p.timestamp_ms/1000)*1000,p] as const)),
+    baseline:new Map(item.baseline.map(p=>[Math.floor(p.timestamp_ms/1000)*1000,p] as const)),
+  })),[series]);
   const [logScale,setLogScale]=useState(false);
   const logScaleRef=useRef(false);
   const baselineVisible = bands.outer || bands.inner || bands.median || thresholds.abovePercent !== null || thresholds.belowPercent !== null;
@@ -59,11 +65,17 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
     ...(typeof windowToMs === "number" && Number.isFinite(windowToMs) ? [windowToMs] : []),
   ].filter(Number.isFinite))).sort((a,b)=>a-b),[series,baselineVisible,windowFromMs,windowToMs]);
   const span=allTimes.length>1?allTimes[allTimes.length-1]-allTimes[0]:0;
-  const plottedValues = series.flatMap(item => [
-    ...item.points.map(point => point.value),
-    ...item.baseline.flatMap(point => [point.value, point.low, point.high, point.innerLow, point.innerHigh]),
-  ]);
-  const canUseLogScale = plottedValues.length > 0 && plottedValues.every(value => typeof value === "number" && Number.isFinite(value) && value > 0) && (thresholds.belowPercent === null || thresholds.belowPercent < 100);
+  const canUseLogScale = useMemo(()=> {
+    const values = series.flatMap(item=>[
+      ...item.points.map(p=>p.value),
+      ...item.baseline.flatMap(p=>[
+        ...(baselineVisible ? [p.value] : []),
+        ...(bands.outer ? [p.low,p.high] : []),
+        ...(bands.inner ? [p.innerLow,p.innerHigh] : []),
+      ]),
+    ]).filter(v=>v!=null && Number.isFinite(v));
+    return values.length>0 && values.every(v=>v!=null && v>0) && (thresholds.belowPercent===null || thresholds.belowPercent<100);
+  },[series,baselineVisible,bands.outer,bands.inner,thresholds.belowPercent]);
   useEffect(() => {
     if (canUseLogScale || !logScaleRef.current) return;
     logScaleRef.current = false;
@@ -74,7 +86,6 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
     if(!host.current||!series.length||!allTimes.length)return;
     const chart=createChart(host.current,{autoSize:true,height:310,layout:{background:{color:"#fff"},textColor:"#52657a",fontFamily:"Inter, Segoe UI, sans-serif",fontSize:11},grid:{vertLines:{color:"#edf2f7"},horzLines:{color:"#e8eef5"}},crosshair:{mode:0,vertLine:{color:"#64748b",width:1,style:LineStyle.Dashed,labelBackgroundColor:"#334155"},horzLine:{color:"#94a3b8",width:1,style:LineStyle.Dotted,labelBackgroundColor:"#334155"}},rightPriceScale:{borderColor:"#dce5ee",autoScale:true,mode:logScaleRef.current?PriceScaleMode.Logarithmic:PriceScaleMode.Normal,scaleMargins:{top:.12,bottom:.12}},timeScale:{borderColor:"#dce5ee",timeVisible:true,secondsVisible:false,rightOffset:2,minBarSpacing:.5,tickMarkFormatter:visibleTimeFormatter},localization:{locale:"en-GB",timeFormatter:visibleTimeFormatter},handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:false},handleScale:{axisPressedMouseMove:{price:true,time:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}});
     chartRef.current=chart;
-    const refs:Array<{api:ISeriesApi<"Line">;label:string;color:string;unit?:string}>=[];
     const gapData=(rows:Array<{timestamp_ms:number;value:number}>)=>{
       const sorted=rows.slice().sort((a,b)=>a.timestamp_ms-b.timestamp_ms);
       const ordered=sorted.reduce<Array<{timestamp_ms:number;value:number}>>((acc,p)=>{const second=Math.floor(p.timestamp_ms/1000);if(acc.length&&Math.floor(acc[acc.length-1].timestamp_ms/1000)===second)acc[acc.length-1]=p;else acc.push(p);return acc;},[]);
@@ -97,7 +108,7 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
       const clean=rows.filter(p=>Number.isFinite(p.timestamp_ms)&&Number.isFinite(p.value));
       if(!clean.length)return;
       const line=chart.addSeries(LineSeries,{title,color,lineWidth:width,lineStyle:style,priceLineVisible:false,lastValueVisible:showLastValue,crosshairMarkerVisible:showLastValue,priceFormat:{type:"custom",minMove:0.000001,formatter:(price:number)=>fmt(price,unit)}});
-      line.setData(gapData(clean));refs.push({api:line,label:title,color,unit});
+      line.setData(gapData(clean));
     };
     for(const item of series){
       if(bands.outer){
@@ -145,9 +156,9 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
       );
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(updateFollowState);
-    const cross=(p:MouseEventParams<Time>)=>{if(!p?.time||!p.seriesData){setHover(null);return;}const rows=refs.map(ref=>{const d=p.seriesData.get(ref.api);return {label:ref.label,value:d && "value" in d && typeof d.value==="number"?d.value:undefined,color:ref.color,unit:ref.unit};});setHover({time:typeof p.time==="number"?p.time:0,rows});};
+    const unbind = bind(chart);
+    const cross=(p:MouseEventParams<Time>)=>inspect(p.point && typeof p.time==="number" ? p.time*1000 : null);
     chart.subscribeCrosshairMove(cross);
-    const ro=new ResizeObserver(()=>{if(host.current)chart.resize(host.current.clientWidth,310);});ro.observe(host.current);
     return()=>{
       const range=chart.timeScale().getVisibleRange();
       if(range)visibleRangeRef.current=range;
@@ -157,9 +168,9 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
       );
       lastDataTimestampRef.current=allTimes[allTimes.length-1] ?? lastDataTimestampRef.current;
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(updateFollowState);
-      ro.disconnect();chart.unsubscribeCrosshairMove(cross);chart.remove();chartRef.current=null;
+      unbind();chart.unsubscribeCrosshairMove(cross);chart.remove();chartRef.current=null;
     };
-  },[series,bands,thresholds,allTimes,windowFromMs,windowToMs]);
+  },[series,bands,thresholds,allTimes,windowFromMs,windowToMs,bind,inspect]);
   const toggleLogScale = () => {
     if (!canUseLogScale) return;
     const next = !logScaleRef.current;
@@ -171,10 +182,33 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
     });
   };
   const zoom=(factor:number)=>{const c=chartRef.current,r=c?.timeScale().getVisibleRange();if(!c||!r||typeof r.from!=="number"||typeof r.to!=="number")return;const mid=(r.from+r.to)/2,half=(r.to-r.from)*factor/2;c.timeScale().setVisibleRange({from:Math.max(allTimes[0]/1000,mid-half) as Time,to:Math.min(allTimes[allTimes.length-1]/1000,mid+half) as Time});};
+  const rows: DetailRow[] = [];
+  if(time!=null) for(const {item,actual,baseline} of index){
+    const point = actual.get(time), ref = baseline.get(time);
+    const metric = (v?:number|null)=>fmt(v??undefined,item.unit);
+    rows.push({label:item.label,color:item.color,value:metric(point?.value)});
+    if(point?.sourceTime!=null && point.sourceTime!==time) rows.push({label:"زمان منبع",value:sourceClock.format(point.sourceTime)});
+    if(item.key.startsWith("SHAD_RUBIKA_") && point) rows.push({label:"تغییر دو دقیقه‌ای",value:changeLabel(point.value,actual.get(time-120000)?.value)});
+    if(!ref || !baselineVisible) continue;
+    rows.push({label:"مبنا",value:metric(ref.value),color:"#c026d3"});
+    if(point) rows.push({label:"اختلاف واقعی با مبنا",value:changeLabel(point.value,ref.value)});
+    if(bands.inner) rows.push({label:"باند داخلی",color:"#4db6ac",value:`${metric(ref.innerLow)} – ${metric(ref.innerHigh)}`});
+    if(bands.outer) rows.push({label:"باند بیرونی",color:"#9ac4ee",value:`${metric(ref.low)} – ${metric(ref.high)}`});
+    if(thresholds.abovePercent!=null) rows.push({label:"آستانهٔ بالا",color:"#d97706",value:metric(ref.value+Math.abs(ref.value)*thresholds.abovePercent/100)});
+    if(thresholds.belowPercent!=null) rows.push({label:"آستانهٔ پایین",color:"#dc6b6b",value:metric(ref.value-Math.abs(ref.value)*thresholds.belowPercent/100)});
+  }
   return <section className="formula-v3-pro-chart" aria-label={"Interactive line chart for "+label}>
     <div className="formula-v3-pro-toolbar"><span className="formula-v3-z-heading">TELEMETRY · LINE SERIES · VISIBLE-RANGE AUTOSCALE</span><div className="formula-v3-chart-actions">{onNavigateWindow&&<><button type="button" onClick={()=>onNavigateWindow(-1)} title="Load the previous full source window">Earlier data</button><button type="button" disabled={!canNavigateLater} onClick={()=>onNavigateWindow(1)} title="Load the next full source window">Later data</button></>}<button type="button" onClick={()=>zoom(.65)}>Time +</button><button type="button" onClick={()=>zoom(1.55)}>Time −</button><button type="button" onClick={()=>chartRef.current?.priceScale("right").applyOptions({autoScale:true})}>Fit Y</button><button type="button" className={logScale?"is-active":""} aria-pressed={logScale} disabled={!canUseLogScale} title={canUseLogScale?"Logarithmic Y scale · equal percentage changes use equal vertical distance":"Log scale requires positive plotted values and a lower threshold below 100%"} onClick={toggleLogScale}>Log Y</button><button type="button" onClick={()=>{followLatestRef.current=true;chartRef.current?.timeScale().fitContent();}}>Reset</button></div></div>
-    <div ref={host} className="formula-v3-pro-canvas"/>
-    {hover&&<div className="formula-v3-crosshair-readout"><strong>{timeText(hover.time)} Iran</strong>{hover.rows.map(row=><span key={row.label}><i style={{display:"inline-block",width:7,height:7,borderRadius:8,background:row.color,marginRight:5}}/>{row.label} <b>{fmt(row.value,row.unit)}</b></span>)}</div>}
+    {hint}
+    <div className="moment-plot" tabIndex={0} role="group" aria-label={label}
+      onPointerDownCapture={e=>e.currentTarget.focus({preventScroll:true})}
+      onKeyDown={e=>keys(e,chartRef.current)}>
+      <div ref={host} className="formula-v3-pro-canvas"/>
+      {time!=null && position && <>
+        {pinned && <div className="moment-pin" style={{left:position.x}}/>}
+        <MomentCard time={time} pinned={pinned} right={position.right} rows={rows}/>
+      </>}
+    </div>
     <small className="formula-v3-pro-foot">{allTimes.length.toLocaleString("en-US")} timestamps · {span>0?(span/3600000).toFixed(2)+" hours loaded":"single timestamp"} · no candle aggregation · line gaps preserved · wheel/pinch zoom · drag pan</small>
   </section>;
 }

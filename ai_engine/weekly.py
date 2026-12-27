@@ -89,7 +89,7 @@ def historical_pattern(raw, origin, target, cutoff):
     center = median(v for v, _ in estimates)
     spread = median(abs(v-center) for v, _ in estimates)
     matches = sum(abs(v-center) <= .12 for v, _ in estimates)
-    confidence = min(.55, (.5+.5*matches/n)*exp(-spread/.24)) if matches >= 3 else .25
+    confidence = min(.55, (.5+.5*matches/n)*exp(-spread/.24)) if matches >= 3 and spread <= .12 else .25
     return Pattern(expected=center, growth=tuple(_robust_mean(g) for g in growth),
                    confidence=confidence, matches=matches, spread=spread,
                    valid_weeks=n, source="historical_median")
@@ -105,7 +105,8 @@ def recurring_level(raw, end, cutoff):
     if any(t not in raw for t in times):
         return False
     recent = [raw[t] for t in times]
-    movement = recent[-1]-recent[0]
+    # A single noisy endpoint must not veto an otherwise recurring ramp.
+    movement = median(recent[-3:])-median(recent[:3])
     if min(recent) <= 0 or abs(movement) < .015:
         return False
     votes = 0
@@ -116,10 +117,12 @@ def recurring_level(raw, end, cutoff):
         past = [raw.get(t-shift) for t in times]
         if any(v is None for v in past):
             continue
-        old_move = past[-1]-past[0]
+        old_move = median(past[-3:])-median(past[:3])
         if movement*old_move <= 0 or abs(movement-old_move) > .04:
             continue
-        if sum(abs(x-y) <= .065 for x,y in zip(recent,past)) >= 14 and abs(recent[-1]-past[-1]) <= .05:
+        errors = [abs(x-y) for x,y in zip(recent,past)]
+        if (sum(e <= .065 for e in errors) >= 13 and median(errors) <= .04
+                and errors[-1] <= .05 and max(errors[-3:]) <= .08):
             votes += 1
             if votes >= 2:
                 return True

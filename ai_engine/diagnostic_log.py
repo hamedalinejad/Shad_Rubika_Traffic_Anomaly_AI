@@ -23,7 +23,7 @@ from typing import Any
 INTERVAL_MS = 60 * 60_000
 MAX_BYTES = 32 * 1024 * 1024
 FILE_NAME = "ai_diagnostics.jsonl"
-LOG_SCHEMA_VERSION = 8
+LOG_SCHEMA_VERSION = 9
 from ai_engine.contracts import ALL_MODELS as MODELS, FOUNDATION_MODELS
 
 

@@ -2,7 +2,7 @@ import type { FormulaMeta, Audit, AIStatus, AIItem, FormulaItem, WalkMetrics } f
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, RefreshCw, Search, Waves, ChevronLeft, ChevronRight, Clock3, BrainCircuit, Play, Square, LoaderCircle, CheckCircle2, XCircle } from "lucide-react";
 import { fetchJson, errorMessage, fetchAiForecastCurves, fetchAiStatus, fetchFormulaV3ShadowCurves, fetchSourceDashboard, fetchSourceDashboardOverview, startAiTraining, stopAiTraining, startAiWorker, stopAiWorker, startAiWalkForwardReplay, stopAiWalkForwardReplay } from "./api/client";
-import { FormulaV3AnalysisChart } from "./FormulaV3AnalysisChart";
+import { actualChartTimestamp, FormulaV3AnalysisChart } from "./FormulaV3AnalysisChart";
 import { ModelEvidence, guards } from "./ModelEvidence";
 import { TelemetryLineChart } from "./TelemetryLineChart";
 import { HistoryNavigator, type HistoryOverview } from "./HistoryNavigator";
@@ -276,11 +276,16 @@ function Chart({
     semantic: item.semantic,
     points: item.points
       .filter((point) => Number.isFinite(point.timestamp_ms) && Number.isFinite(point.value))
-      .map((point) => ({ timestamp_ms: point.timestamp_ms, value: point.value })),
+      .map((point) => ({
+        timestamp_ms: item.series_id?.startsWith("SHAD_RUBIKA_") ? actualChartTimestamp(point) : point.timestamp_ms,
+        sourceTime: point.timestamp_ms, value: point.value,
+      })),
     baseline: (item.baseline_points || [])
       .filter((point) => Number.isFinite(point.timestamp_ms) && Number.isFinite(point.value))
       .map((point) => ({
-        timestamp_ms: point.timestamp_ms,
+        timestamp_ms: item.series_id?.startsWith("SHAD_RUBIKA_")
+          ? actualChartTimestamp({timestamp_ms:point.timestamp_ms,baseline_slot_timestamp_ms:point.slot_timestamp_ms})
+          : point.timestamp_ms,
         value: point.value,
         low: point.low_value,
         high: point.high_value,
@@ -466,7 +471,7 @@ function PanelCard({
 }) {
   const visible = panel.series.filter((item) => {
     const q = search.trim().toLowerCase();
-    return !q || [item.label, item.series_id, item.itemid].some((value) => String(value || "").toLowerCase().includes(q));
+    return !q || [panel.title, item.label, item.series_id, item.itemid].some((value) => String(value || "").toLowerCase().includes(q));
   });
   if (!visible.length) return null;
   const ready = visible.filter((item) => item.status === "ready").length;
@@ -634,7 +639,7 @@ function QueryAnalytics({
     : null;
 
   return (
-    <section className="query-analytics" aria-label="Individual live query analytics">
+    <section className="query-analytics" id="signal-analysis" aria-label="Individual live query analytics">
       <div className="query-analytics-heading">
         <div>
           <span className="query-analytics-kicker">SIGNAL-LEVEL OBSERVABILITY</span>
@@ -688,7 +693,7 @@ function QueryAnalytics({
               .filter((point) => point.status === "READY" && Number.isFinite(point.timestamp_ms) && Number.isFinite(point.expected))
               .map((point): BaselinePoint => ({
                 timestamp_ms: point.timestamp_ms,
-                slot_timestamp_ms: point.timestamp_ms,
+                slot_timestamp_ms: point.baseline_slot_timestamp_ms ?? point.timestamp_ms,
                 slot_offset_ms: 0,
                 value: Number(point.expected),
                 low_value: point.lower_80,
@@ -712,9 +717,7 @@ function QueryAnalytics({
                 band_type: "robust_3sigma",
               }));
             const formulaV3FrozenAvailable = formulaV3FrozenPoints.length > 0;
-            const defaultBaselineSource = formulaCandidateAvailable
-              ? "formula_v3_candidate"
-              : formulaV3FrozenAvailable ? "formula_v3_frozen_reference" : "core_active";
+            const defaultBaselineSource = series.formula_v3_points?.length ? "formula_v3_candidate" : "core_active";
             const baselineSource = baselineSourceBySeries[key] || defaultBaselineSource;
             const displaySeries: DcnSeries = baselineSource === "formula_v3_candidate"
               ? { ...series, baseline_points: formulaCandidatePoints, baseline_display_source: "formula_v3_candidate", baseline_id: series.formula_v3_run_id || "Formula v3 candidate" }
@@ -740,7 +743,7 @@ function QueryAnalytics({
               }));
             };
             return (
-              <article className="query-chart-card" key={key}>
+              <article className="query-chart-card" key={key} id={series.series_id ? `analysis-${series.series_id}` : undefined}>
                 <div className="query-chart-card-head">
                   <div className="query-chart-title-wrap">
                     <span className="query-chart-index">QUERY {String(queryIndex).padStart(2, "0")} · PANEL {panel.panel_id}</span>
@@ -942,7 +945,21 @@ function QueryAnalytics({
 
 
 type FoundationHealthItem = {status:string;origin?:number;training?:boolean;training_failed?:boolean;error?:string;error_stage?:string;info?:{trained?:number};
-  last_gap?:{first_missing_ms:number;slots:number;reason:string}};
+  last_gap?:{first_missing_ms:number;slots:number;reason:string;receipt_window_ms?:number|null}};
+const gapReasons: Record<string,string> = {
+  origin_not_published: "مبدأ در بررسی بعدی موجود بود؛ پیش‌بینی ثبت نشد",
+  origin_missing_in_snapshot: "مبدأ در دادهٔ خوانده‌شده نبود",
+  receipt_unknown: "زمان دریافت کامل نیست",
+  no_receipt_window: "هدف هم‌زمان با مبدأ یا پیش از آن دریافت شد",
+};
+const missingReasons: Record<string,string> = {
+  late_forecast: "صدور پس از دریافت یا هم‌زمان با آن",
+  unknown_issue_time: "زمان صدور ثبت نشده",
+  missing_receipt: "زمان دریافت نامشخص",
+  wrong_horizon: "فقط پیش‌بینی چندگامی موجود است",
+  not_published: "منتشر نشده",
+  source_gap: "وقفه در دادهٔ مبدأ",
+};
 function FoundationHealth() {
   const [signals,setSignals] = useState<Record<string,Record<string,FoundationHealthItem>>>({});
   const [unavailable,setUnavailable] = useState(false);
@@ -969,7 +986,9 @@ function FoundationHealth() {
         <strong>{signal.replace(/^SHAD_RUBIKA_/,"")} · {model.toUpperCase()}</strong>
         <div>{info?.status ?? (signals[signal]?"API unavailable":"Checking…")}</div>
         {info?.error && <div className="ai-operations-issues" dir="auto">{info.error_stage} · {info.error}</div>}
-        {info?.last_gap && <small dir="rtl">آخرین وقفه در این اجرا: {info.last_gap.slots} گام · {new Date(info.last_gap.first_missing_ms).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})} · {info.last_gap.reason === "origin_not_published" ? "ورودی موجود، پیش‌بینی ثبت نشده" : "ورودی در دادهٔ خوانده‌شده نبود"}</small>}
+        {info?.last_gap && <small dir="rtl">آخرین وقفه در این اجرا: {info.last_gap.slots} گام · {new Date(info.last_gap.first_missing_ms).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})}
+          {" · "}{gapReasons[info.last_gap.reason] ?? info.last_gap.reason}
+          {info.last_gap.receipt_window_ms != null && <> · فاصلهٔ دریافت مبدأ و اولین هدف: <bdi>{(info.last_gap.receipt_window_ms/1000).toFixed(1)}</bdi> ثانیه</>}</small>}
         {info && <div dir="rtl">آموزش مستقل · {info.training ? "در حال اجرا" : info.training_failed ? "ناموفق؛ در انتظار تلاش مجدد" : "در حال اجرا نیست"}
           {info.info?.trained ? ` · آخرین آموزش: ${new Date(info.info.trained).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})}` : ""}</div>}
         {!!info?.origin && <small>Last input · {new Date(info.origin).toLocaleString("en-GB",{timeZone:"Asia/Tehran"})} Tehran</small>}
@@ -1083,7 +1102,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
     : seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
   const trainingState = isTraining ? (training.status === "stalled" ? "NO RECENT PROGRESS" : "TRAINING") : training.status === "completed" ? "TRAINING COMPLETE" : training.status === "failed" ? "TRAINING FAILED" : training.status === "stopped" || training.status === "interrupted" ? "TRAINING STOPPED" : "READY";
   return (
-    <section className="ai-model-center" aria-label="AI model training and management">
+    <section className="ai-model-center" id="model-center" aria-label="AI model training and management">
       <div className="ai-center-heading">
         <div className="ai-center-title"><BrainCircuit size={19} /><div><strong>AI MODEL CENTER</strong><small>LightGBM · CatBoost · Toto · Chronos · River</small></div></div>
         <span className={`ai-state-pill ${liveHealth.overall==="healthy" ? "is-running" : ""}`}>
@@ -1103,12 +1122,21 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
               format={v=>traffic?`${(v/1e9).toFixed(2)} Gb/s`:Math.round(v).toLocaleString("en-US")}
               eligibility={state?.impulse_diagnostics?.river_eligibility} unavailable={item?.unavailable}
               errors={state?.model_errors} stale={!isWorker || !liveHealth.heartbeat_ok || liveSignals[sid]?.source_state!=="fresh"}/>
-            {guard && <small>محافظ فعلی: {guards[guard.guard_state]??guard.guard_state} · {guard.guard_age_slots*2} دقیقه
-              {" · "}اعتبار هفتگی {percentOrDash(100*guard.weekly_confidence)} · صف تأیید {state?.impulse_diagnostics?.deferred_slots??0}</small>}
+            {guard && <small>محافظ در آخرین چرخه: {guards[guard.guard_state]??guard.guard_state} · {guard.guard_age_slots*2} دقیقه
+              {" · "}اطمینان هفتگی گام بعد {percentOrDash(100*guard.weekly_confidence)} · صف تأیید {state?.impulse_diagnostics?.deferred_slots??0}</small>}
+            {guard?.protected_current && <div role="status" className="ai-operations-issues">
+              <strong>{guard.reference_expired ? "حفاظت طولانی؛ مرجع پیش از تغییر منقضی شده" : "یادگیری این نمونه تحت حفاظت است"}</strong>
+              <div>{guard.event_reference_available === false
+                ? "مرجع رخداد برای گام بعد نامطمئن است؛ حدود هشدار صادر نمی‌شود. وضعیت پیش‌بینی هر مدل جداگانه نمایش داده می‌شود."
+                : "مرجع رخداد برای گام بعد در دسترس است."}</div>
+              {guard.reference_expired && <small>تأییدهای اخیر سطح تاریخی: {guard.historical_support} · حداقل لازم: {guard.confirmation_required}</small>}
+              {guard.guard_deviation_pct != null && <small>اختلاف مشاهده با مرجع فعلی: <bdi>{guard.guard_deviation_pct.toFixed(1)}%</bdi></small>}
+              {guard.raw_guard_difference_pct != null && <small>اختلاف مشاهده با ورودی مدل: <bdi>{guard.raw_guard_difference_pct.toFixed(1)}%</bdi></small>}
+            </div>}
             {item?.error && <span role="alert">خواندن وضعیت باندها ناموفق بود: {item.error}</span>}
           </div>;
         })}
-        <small>خطای نقطه، اختلاف پیش‌بینی با مقدار واقعی به درصد است. امتیازها فقط از باندهای معتبر ثبت‌شده پیش از دریافت مقدار واقعی محاسبه می‌شوند.</small>
+        <small>WAPE از پیش‌بینی‌های یک‌گامی ثبت‌شده پیش از دریافت مشاهده محاسبه می‌شود، حتی اگر مرجع رخداد نامطمئن باشد. پوشش فقط روی باندهای معتبر سنجیده می‌شود. مبنای مقایسه، آخرین مقدار واقعی در زمان صدور است. برای دیدن تعداد نمونه و خطای هر دو روش، نتیجهٔ مقایسه را باز کنید. در حالت مشترک، زمان‌های مشترک برای هر شاخص جدا انتخاب می‌شوند.</small>
       </div>
       <section className="ai-operations-card ai-continuity" dir="rtl" aria-label="پیوستگی پیش‌بینی و یادگیری">
         <div className="ai-operations-heading">
@@ -1134,7 +1162,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
                   const outcome=diag?.one_step?.[key];
                   return <tr key={key}>
                     <th dir="ltr">{key}</th>
-                    <td className={reason?"ai-step-warning":""}>{outcome==="settled"?"تسویه شد":<bdi>{(reason??outcome??"—").replace(/_/g," ")}</bdi>}</td>
+                    <td className={reason?"ai-step-warning":""}>{outcome==="settled"?"تسویه شد":<bdi>{missingReasons[reason??outcome??""] ?? (reason??outcome??"—").replace(/_/g," ")}</bdi>}</td>
                     <td dir="ltr">{diag?.river_eligibility?.[key]?.replace(/_/g," ")??"—"}</td>
                   </tr>;
                 })}</tbody>
@@ -1492,13 +1520,6 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
   const chartRangeKey = dashboardType === "shad-rubika"
     ? `${rangeHours}:${rangeEndMs ?? "latest"}`
     : "live";
-  const rangeWindowLabel = (() => {
-    const hours = Number(rangeHours);
-    if (!Number.isFinite(hours) || hours <= 0) return "SELECTED";
-    if (hours < 1) return `${Math.round(hours * 60)}-MINUTE`;
-    if (hours >= 24) return `${hours / 24}-DAY`;
-    return `${hours}-HOUR`;
-  })();
 
   useEffect(() => {
     dataRef.current = data;
@@ -1862,7 +1883,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
     const traffic = allSeries.find((item) => item.series_id === "SHAD_RUBIKA_TRAFFIC");
     if (!sessions || !traffic) return null;
     const slots = (item: DcnSeries) => new Set((item.points || [])
-      .map((point) => point.baseline_slot_timestamp_ms ?? point.timestamp_ms)
+      .map(actualChartTimestamp)
       .filter((timestamp) => Number.isSafeInteger(timestamp) && timestamp > 0));
     const sessionSlots = slots(sessions);
     const trafficSlots = slots(traffic);
@@ -1910,9 +1931,9 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
       <div className="phase-d-panel">
         <div className="dcn-panel-heading">
           <div>
-            <div className="eyebrow">{dashboardType === "mci-wan" ? "MCI WAN · SOURCE DASHBOARD REPLICA" : dashboardType === "dcn" ? "MCI DATA CENTER · SOURCE DASHBOARD REPLICA" : dashboardType === "keyhan-users" ? "KEYHAN USERS · SOURCE DASHBOARD REPLICA" : "SHAD + RUBIKA · SOURCE DASHBOARD REPLICA"}</div>
+            <div className="eyebrow">{dashboardType === "mci-wan" ? "MCI WAN · SOURCE DASHBOARD REPLICA" : dashboardType === "dcn" ? "MCI DATA CENTER · SOURCE DASHBOARD REPLICA" : dashboardType === "keyhan-users" ? "KEYHAN USERS · SOURCE DASHBOARD REPLICA" : "SHAD + RUBIKA · NETWORK ANALYTICS"}</div>
             <h2 style={{ margin: "5px 0 4px" }}>{data?.dashboard_title || (dashboardType === "mci-wan" ? "MCI-WAN Dashboard" : dashboardType === "dcn" ? "DCN Dashboard" : dashboardType === "keyhan-users" ? "Keyhan Users Dashboard" : "Shad + Rubika Dashboard")}</h2>
-            <p className="dcn-source-note">Panel layout and signal definitions are read from {dashboardType === "mci-wan" ? "Other-Data/grafana-mci-wan.json" : dashboardType === "dcn" ? "Other-Data/grafana-mci-dcn.json" : dashboardType === "keyhan-users" ? "Other-Data/grafana-keyhan-users.json" : "Other-Data/grafana-rubika.json"}. {dashboardType === "shad-rubika" ? "Shad/Rubika Traffic and Sessions are read from authoritative Collector V4 Hot + Cold SQLite; other registered signals retain their configured source." : "Telemetry is read from the configured collector source."}</p>
+            {dashboardType !== "shad-rubika" && <p className="dcn-source-note">Panel layout and signal definitions are read from {dashboardType === "mci-wan" ? "Other-Data/grafana-mci-wan.json" : dashboardType === "dcn" ? "Other-Data/grafana-mci-dcn.json" : "Other-Data/grafana-keyhan-users.json"}. Telemetry is read from the configured collector source.</p>}
           </div>
           <Waves size={25} color="var(--blue)" />
         </div>
@@ -1920,6 +1941,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
           <div style={{ display: "flex", gap: 8, alignItems: "center", flex: 1, minWidth: 180 }}>
             <Search size={16} color="var(--muted)" />
             <input aria-label="Filter dashboard panels and signals" placeholder="Filter by panel, signal, or series ID…" value={search} onChange={(event) => setSearch(event.target.value)} />
+            {search && <button type="button" onClick={()=>setSearch("")} aria-label="پاک کردن جست‌وجو">×</button>}
           </div>
           {dashboardType === "shad-rubika" ? (
             <div className="shad-history-toolbar" role="group" aria-label="Historical chart navigation">
@@ -1948,17 +1970,37 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
           )}
           <button type="button" onClick={() => void refresh({ includeShadow: true })} disabled={loading}><RefreshCw size={14} /> {loading ? "Refreshing…" : "Refresh"}</button>
         </div>
-        {dashboardType === "shad-rubika" && (
-          <p className="dcn-source-note">Historical source: Collector V4 Hot + Cold SQLite · {rangeEndMs === null ? "Following latest stored data" : "Historical"} {rangeWindowLabel.toLowerCase()} window · {timeLabel(effectiveRangeEndMs - Number(rangeHours) * 3600000)} — {timeLabel(effectiveRangeEndMs)} Iran · earlier navigation skips empty data gaps and opens the previous available history window.</p>
-        )}
-        {dashboardType === "shad-rubika" && shadSlotAlignment && (
-          <p className="dcn-source-note">SERIES SLOT ALIGNMENT · Sessions {shadSlotAlignment.sessions.toLocaleString("en-US")} slots · Traffic {shadSlotAlignment.traffic.toLocaleString("en-US")} slots · shared {shadSlotAlignment.common.toLocaleString("en-US")} · Sessions-only {shadSlotAlignment.sessionsOnly.toLocaleString("en-US")} · Traffic-only {shadSlotAlignment.trafficOnly.toLocaleString("en-US")}. Formula V3 matches observations by canonical 2-minute slot.</p>
-        )}
-        {dashboardType === "shad-rubika" && shadWindowCoverage && (
-          <p className="dcn-source-note">
-            {rangeWindowLabel} SOURCE WINDOW · Sessions {shadWindowCoverage.sessions?.observedSlots ?? "—"}/{shadWindowCoverage.sessions?.expectedSlots ?? "—"} source slots · {shadWindowCoverage.sessions?.readyPoints ?? "—"}/{shadWindowCoverage.sessions?.requestedPoints ?? "—"} Formula READY · Traffic {shadWindowCoverage.traffic?.observedSlots ?? "—"}/{shadWindowCoverage.traffic?.expectedSlots ?? "—"} source slots · {shadWindowCoverage.traffic?.readyPoints ?? "—"}/{shadWindowCoverage.traffic?.requestedPoints ?? "—"} Formula READY. The raw observed line remains visible even when an individual model point is not READY.
-          </p>
-        )}
+        {dashboardType === "shad-rubika" && <section className="shad-overview" dir="rtl" aria-label="خلاصهٔ بازه">
+          <div className="shad-period"><strong>{error ? "آخرین دریافت موفق" : loading ? "در حال دریافت…" : rangeEndMs===null ? "آخرین بازه" : "تاریخچه"}</strong>
+            <bdi dir="ltr">{data ? `${timeLabel(positiveTimestamp(data.time_window?.from_ms) ?? effectiveRangeEndMs - Number(rangeHours)*3600000)} — ${timeLabel(positiveTimestamp(data.time_window?.to_ms) ?? effectiveRangeEndMs)}` : "—"}</bdi>
+            <span>ساعت تهران · Collector V4</span>
+          </div>
+          {(["traffic","sessions"] as const).map(key=>{
+            const info=shadWindowCoverage[key];
+            return <div key={key} className="shad-coverage">
+              <strong>{key==="traffic"?"پهنای باند":"تعداد سشن"}</strong>
+              <span>مشاهده <bdi dir="ltr">{info?.observedSlots??"—"} / {info?.expectedSlots??"—"}</bdi></span>
+              <span>آمادهٔ Formula V3 <bdi dir="ltr">{info?.readyPoints??"—"} / {info?.requestedPoints??"—"}</bdi></span>
+              {!!info?.missingSlots && <em>{info.missingSlots} نمونهٔ غایب</em>}
+            </div>;
+          })}
+          <div className="shad-coverage">
+            <strong>هم‌زمانی دو نمودار</strong>
+            <span>بازه‌های دو دقیقه‌ای مشترک <bdi>{shadSlotAlignment?.common??"—"}</bdi></span>
+            <span>فقط ترافیک {shadSlotAlignment?.trafficOnly??"—"} · فقط سشن {shadSlotAlignment?.sessionsOnly??"—"}</span>
+          </div>
+          <nav className="shad-jumps" aria-label="دسترسی سریع">
+            {[
+              ["source-plots","نمودارهای منبع"], ["signal-analysis","تحلیل و اعتبارسنجی"],
+              ["analysis-SHAD_RUBIKA_TRAFFIC","ترافیک"], ["analysis-SHAD_RUBIKA_SESSIONS","سشن‌ها"],
+              ["model-center","مرکز مدل‌ها"],
+            ].map(([id,title])=><button type="button" key={id}
+              disabled={id==="source-plots" ? !filteredPanels.length : id.startsWith("analysis-") &&
+                !filteredPanels.some(panel=>panel.series.some(item=>`analysis-${item.series_id}`===id &&
+                  [panel.title,item.label,item.series_id,item.itemid].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))))}
+              onClick={()=>document.getElementById(id)?.scrollIntoView({block:"start"})}>{title}</button>)}
+          </nav>
+        </section>}
         {error && <p role="alert" aria-live="polite" style={{ color: "var(--red)", fontSize: 12 }}>
           <AlertCircle size={14} /> {data ? "Refresh failed. Showing the last successful snapshot. " : ""}{error}
         </p>}
@@ -1987,7 +2029,11 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
               const item = metricFor(sid, model);
               return item ? Number(item.mean_pinball_loss).toFixed(5) : "—";
             };
-            return <div className="dcn-summary-card"><span>AI ENGINE · LIGHTGBM + CATBOOST + RIVER</span><strong>{modelReady ? (drift ? "DRIFT REVIEW" : "DUAL MODELS READY") : "WARMING UP"}</strong><small>Active · Traffic: {trafficState} · Sessions: {sessionsState} · Paired samples: T {trafficN} / S {sessionsN}{aiStatusError ? ` · Status: ${aiStatusError}` : ""}</small><small>7D Pinball · Traffic LGBM {score("SHAD_RUBIKA_TRAFFIC", "lightgbm")} / CatBoost {score("SHAD_RUBIKA_TRAFFIC", "catboost")} · Sessions LGBM {score("SHAD_RUBIKA_SESSIONS", "lightgbm")} / CatBoost {score("SHAD_RUBIKA_SESSIONS", "catboost")}</small></div>;
+            const health = aiStatusError ? "STATUS UNAVAILABLE" : aiStatus?.live_health?.overall?.toUpperCase() ?? "CHECKING";
+            return <div className="dcn-summary-card"><span>AI ENGINE · LIGHTGBM + CATBOOST + RIVER</span>
+              <strong>{health}{drift ? " · DRIFT REVIEW" : ""}</strong>
+              <small>Traffic: {trafficState} · Sessions: {sessionsState} · LightGBM samples: T {trafficN} / S {sessionsN}{aiStatusError ? ` · Status: ${aiStatusError}` : ""}</small>
+              <small>7D Pinball · Traffic LGBM {score("SHAD_RUBIKA_TRAFFIC", "lightgbm")} / CatBoost {score("SHAD_RUBIKA_TRAFFIC", "catboost")} · Sessions LGBM {score("SHAD_RUBIKA_SESSIONS", "lightgbm")} / CatBoost {score("SHAD_RUBIKA_SESSIONS", "catboost")}</small></div>;
           })()}
         </div>
         {dashboardType === "shad-rubika" && (
@@ -2009,7 +2055,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
         )}
       </div>
       {data && data.panels.length > 0 ? (
-        <div className="dcn-panel-grid">
+        <div className="dcn-panel-grid" id="source-plots">
           {filteredPanels.map((panel) => (
             <PanelCard
               key={panel.panel_id + ":" + chartRangeKey}

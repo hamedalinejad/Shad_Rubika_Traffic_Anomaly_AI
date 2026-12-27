@@ -27,6 +27,7 @@ class Decision:
     reference: float | None = None
     reason: str = "within_noise"
     release: str | None = None
+    support: int = 0
 
     @property
     def protected(self):
@@ -96,6 +97,12 @@ class Context:
                    for stamp in range(max(d.start or t, t-DEFER_SLOTS*STEP), t, STEP)
                    if stamp in self.labels and self.labels[stamp][0] == t]
         return dict(guard_state=state, guard_start_ms=d.start, guard_age_slots=d.age,
+                    historical_support=d.support, confirmation_required=CONFIRM_SLOTS,
+                    protected_current=d.protected,
+                    event_reference_available=(state not in ("REFERENCE_UNCERTAIN", "DATA_GAP")
+                        and (not d.protected or d.age+1 < REFERENCE_TTL
+                             or (p.matches >= 3 and p.confidence >= .4 and isfinite(p.expected)))),
+                    guard_deviation_pct=100*expm1(self.raw[t]-d.reference) if d.reference is not None else None,
                     guard_reason="weekly_match" if state == "EXPECTED_TREND" else d.reason,
                     guard_reference=expm1(d.reference) if d.reference is not None else None,
                     reference_expired=d.age >= REFERENCE_TTL, weekly_source=p.source,
@@ -120,7 +127,7 @@ class Shock:
     noise: float
     severe: bool
     compatible: int = 0
-    supported: int = 0
+    support_mask: int = 0
     quiet: int = 0
 
 
@@ -152,8 +159,9 @@ def _advance(ctx, shock, t, x):
     if reliable:
         reference = p.expected
     short = age <= 5 and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
-    if age and (short or (age < REFERENCE_TTL and abs(delta) <= tol) or
-                (age > 5 and x > 0 and reliable and abs(x-reference) <= tol and p.confidence >= .6)):
+    if age and x > 0 and (short or (age < REFERENCE_TTL and abs(delta) <= tol) or
+                (5 < age < REFERENCE_TTL and not shock.severe and reliable
+                 and abs(x-reference) <= tol and p.confidence >= .6)):
         reason = "SHORT_SPIKE" if short else "return_to_reference"
         if short:
             for stamp in range(shock.start, t, STEP):
@@ -172,25 +180,28 @@ def _advance(ctx, shock, t, x):
         absolute = (p if p.source == "historical_median" else
                     historical_pattern(ctx.raw, t-STEP, t, shock.start-STEP))
         supported = (quiet and x > 0 and absolute.matches >= 3 and absolute.confidence >= .4
+                     and absolute.spread <= .12
                      and abs(x-absolute.expected) <= min(.10, max(.04, 2*absolute.spread)))
-        shock.supported = shock.supported+1 if supported else 0
-        if shock.supported >= CONFIRM_SLOTS:
+        # Five independent-level confirmations in seven observations tolerate
+        # isolated noise. The two newest samples must both agree. A fresh shock
+        # invalidates all accumulated votes, even if its direction has reversed.
+        if abs(change) >= .10 or x <= 0:
+            shock.support_mask = 0
+        shock.support_mask = ((shock.support_mask << 1) | int(supported)) & ((1 << (CONFIRM_SLOTS+2))-1)
+        votes = shock.support_mask.bit_count()
+        if votes >= CONFIRM_SLOTS and (shock.support_mask & 3) == 3:
             return Decision("RECOVERY", shock.start, age, reason="historical_level",
-                            release="independent_weekly_confirmation"), x, None
+                            release="independent_weekly_confirmation", support=votes), x, None
     if age >= REFERENCE_TTL:
-        if shock.quiet >= CONFIRM_SLOTS and recurring_level(ctx.raw, t, shock.start-STEP):
+        if shock.quiet >= 2 and recurring_level(ctx.raw, t, shock.start-STEP):
             return Decision("RECOVERY", shock.start, age, reason="recurring_level",
                             release="independent_weekly_confirmation"), x, None
-        if reliable:
+        if reliable and absolute.matches >= 3 and absolute.spread <= .12:
             return Decision("POSSIBLE_INCIDENT", shock.start, age, reference,
-                            "historical_deviation"), x, shock
-        # Without a credible counterfactual, keep serious losses under review.
-        # A smaller settled shift can resume after repeated quiet observations.
-        if not shock.severe and x > 0 and -.10 < delta < .18 and shock.quiet >= 10:
-            return Decision("SUSTAINED_CHANGE", shock.start, age, reason="settled_shift",
-                            release="stable_level"), x, None
+                            "confirming_recovery" if supported else "historical_deviation",
+                            support=votes), x, shock
         return Decision("REFERENCE_UNCERTAIN", shock.start, age,
-                        reason="expired_without_consensus"), x, shock
+                        reason="expired_without_consensus", support=votes), x, shock
     close = max(.025, min(.085, 2*p.spread+tol))
     matches = sum(move*delta > 0 and abs(move-delta) <= close for move in p.moves)
     compatible = (not shock.severe and p.confidence >= .4 and matches >= 2
@@ -208,9 +219,6 @@ def _advance(ctx, shock, t, x):
         state, reason = "POSSIBLE_INCIDENT", "extreme_change"
     elif age >= max(5, wait):
         state, reason = "SUSTAINED_CHANGE", "persistent_shift"
-        recent = [ctx.raw[t-i*STEP] for i in range(5)]
-        if age >= 15 and max(recent)-min(recent) <= max(.035, 4*shock.noise):
-            return Decision(state, shock.start, age, reason=reason, release="stable_level"), x, None
     else:
         state, reason = "SUSPECTED_SHOCK", "awaiting_confirmation"
     # Live forecasts can follow a sustained change, even while monitoring
@@ -218,7 +226,8 @@ def _advance(ctx, shock, t, x):
     delay = 1 if compatible else max(2, min(3, wait))
     blend = min(1., max(0., (age-delay+1)/3))
     live = max(0., reference + blend*(x-reference))
-    return Decision(state, shock.start, age, reference, reason), live, shock
+    return Decision(state, shock.start, age, reference, reason,
+                    support=shock.support_mask.bit_count()), live, shock
 
 
 def build_context(times, values):
@@ -251,7 +260,7 @@ def build_context(times, values):
                 # Restore a contiguous, accepted noise history, without feeding
                 # the spike or the transition into the next shock detector.
                 history.clear()
-                if d.release in ("stable_level", "independent_weekly_confirmation"):
+                if d.release == "independent_weekly_confirmation":
                     history.extend(ctx.raw[t-i*STEP] for i in range(4, 0, -1))
             if live != x:
                 value = expm1(live)

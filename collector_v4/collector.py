@@ -753,10 +753,34 @@ def _prepare_store(store):
     _initialized[store.root]=identity()
 
 
-def collect_graph(cfg, graph, request_semaphore=None):
+def _early_probe(cfg, graph, store, semaphore):
+    """Fetch only the next missing live slot. Never run repair or backfill on an early poll."""
+    from collector_v4.grid import STEP_MS, TOLERANCE_MS
+    latest = store.latest_timestamp()
+    now = int(time.time()*1000)
+    if latest is None:
+        return True
+    target = canonical_slot(latest)[0] + STEP_MS
+    if target > due_slot(now, int(graph["early_probe_lag_seconds"])):
+        return True
+    left, right = target-TOLERANCE_MS+1, min(now, target+TOLERANCE_MS+1)
+    points, _, _, errors = _fetch_chunk(_client(cfg), graph, left, right, 2000, 0,
+                                        request_semaphore=semaphore)
+    if errors:
+        return False
+    valid = [p for p in points if left <= int(p[0]) < right]
+    if valid:
+        query_hash = hashlib.sha256((ROOT / graph["query_file"]).read_bytes()).hexdigest()
+        store.insert_points(valid, query_hash, max_source_lag_seconds=float(cfg.get("max_source_lag_seconds",1800)))
+    return True
+
+
+def collect_graph(cfg, graph, request_semaphore=None, early=False):
     store = GraphStore(graph, hot_days=int(cfg.get("hot_days", 100)), initialize=False)
     try:
         with store.single_instance_lock():
+            if early:
+                return _early_probe(cfg, graph, store, request_semaphore)
             _prepare_store(store)
             return _collect_graph_with_store(cfg, graph, store, request_semaphore=request_semaphore)
     except RuntimeError as exc:
@@ -764,7 +788,7 @@ def collect_graph(cfg, graph, request_semaphore=None):
         return False
 
 
-def run_once(graph_ids=None):
+def run_once(graph_ids=None, *, early_ids=()):
     cfg = load_registry()
     wanted = set(graph_ids or [])
     graphs = [graph for graph in cfg["graphs"] if not wanted or graph["graph_id"] in wanted]
@@ -782,7 +806,8 @@ def run_once(graph_ids=None):
         f"{global_request_limit} global Grafana request slot(s)"
     )
     with ThreadPoolExecutor(max_workers=graph_workers, thread_name_prefix="v4-graph") as pool:
-        futures = {pool.submit(collect_graph, cfg, graph, request_semaphore): graph for graph in graphs}
+        futures = {pool.submit(collect_graph, cfg, graph, request_semaphore,
+                               graph["graph_id"] in early_ids): graph for graph in graphs}
         for future in as_completed(futures):
             graph = futures[future]
             try:
@@ -846,10 +871,11 @@ def main():
         cycle_started = time.monotonic()
         try:
             selected = args.graph
+            early_ids = set()
             if offsets and retry:
                 # Recheck only lagging feeds. If a read fails, keep the normal poll.
                 from collector_v4.baseline_source import latest_eligible_timestamp_ms
-                due = due_slot(int(time.time() * 1000), lag)
+                now = int(time.time() * 1000)
                 needed = []
                 for graph in cfg["graphs"]:
                     if selected and graph["graph_id"] not in selected:
@@ -858,11 +884,16 @@ def main():
                         latest = latest_eligible_timestamp_ms(graph)
                     except (OSError, RuntimeError):
                         latest = None
+                    due = due_slot(now, int(graph.get("expected_source_lag_seconds", lag)))
                     if not latest or canonical_slot(latest)[0] < due:
                         needed.append(graph["graph_id"])
+                    elif (retry == len(offsets)-1 and graph.get("early_probe_lag_seconds") is not None
+                          and canonical_slot(latest)[0] < due_slot(now, int(graph["early_probe_lag_seconds"]))):
+                        needed.append(graph["graph_id"])
+                        early_ids.add(graph["graph_id"])
                 selected = needed
             if not retry or selected:
-                run_once(selected)
+                run_once(selected, early_ids=early_ids)
         except Exception as exc:
             # Keep the service loop alive after a transient cycle-level failure.
             print(f"ERROR Formula V4 collector cycle: {type(exc).__name__}: {exc}")

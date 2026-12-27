@@ -1272,8 +1272,15 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
             problems.append(f"{sid}: drift detected")
         state = series.get(sid) or {}
         guard = (state.get("live_behavior") or {}).get("guard") or {}
-        if guard.get("guard_state") == "REFERENCE_UNCERTAIN":
+        if guard.get("event_reference_available") is False or guard.get("guard_state") == "REFERENCE_UNCERTAIN":
             problems.append(f"{sid}: event reference unavailable; River is protected")
+        elif guard.get("protected_current") and guard.get("reference_expired"):
+            problems.append(f"{sid}: extended protection ({guard['guard_age_slots']} slots); River paused")
+        for key, reason in ((state.get("impulse_diagnostics") or {}).get("missing_forecast_reason") or {}).items():
+            problems.append(f"{sid} / {key}: one-step forecast unavailable ({reason})")
+        for key, reason in ((state.get("impulse_diagnostics") or {}).get("river_eligibility") or {}).items():
+            if reason in ("archive_unavailable", "missing_evidence", "uncertain_reference"):
+                problems.append(f"{sid} / {key}: River paused ({reason})")
         for key, message in (state.get("model_errors") or {}).items():
             problems.append(f"{sid} / {key}: {message}")
     # The worker may be healthy while waiting for the first observations or initial retraining.
