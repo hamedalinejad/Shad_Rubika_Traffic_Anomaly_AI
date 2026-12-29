@@ -4,12 +4,11 @@ import json
 import math
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from collector_v4.baseline_source import ROOT, load_v4_registry, latest_eligible_timestamp_ms, read_graph_points
 
-from ai_engine.contracts import SERIES
+from ai_engine.contracts import SHAD_SERIES as SERIES
 DAY_MS = 86_400_000
 GRID_MS = 120_000
 
@@ -74,13 +73,17 @@ def api_source_dashboard(source: str, limit: int = 180, from_ms: int | None = No
                          *, follow_latest: bool = False, window_hours: float = 24.0) -> dict[str, Any]:
     if source not in {"shad-rubika", "shad", "rubika"}:
         return {"status": "unavailable", "error": "Only Shad/Rubika is supported in this release.", "panels": []}
+    return _dashboard(SERIES, "Shad / Rubika", limit, from_ms, to_ms, follow_latest, window_hours)
+
+
+def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_hours):
     try:
         limit = max(1, min(int(limit), 10_000))
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         registry = load_v4_registry(ROOT)
-        if set(SERIES) - set(registry):
-            raise RuntimeError("Collector V4 registry must define both Shad/Rubika Traffic and Sessions")
-        latest_by_series = {sid: latest_eligible_timestamp_ms(registry[sid], project_root=ROOT, now_ms=now_ms) for sid in SERIES}
+        if missing := set(series_ids) - set(registry):
+            raise RuntimeError(f"Collector V4 registry missing: {sorted(missing)}")
+        latest_by_series = {sid: latest_eligible_timestamp_ms(registry[sid], project_root=ROOT, now_ms=now_ms) for sid in series_ids}
         latest_values = [v for v in latest_by_series.values() if isinstance(v, int) and v > 0]
         latest = max(latest_values) if latest_values else None
         if follow_latest:
@@ -94,17 +97,17 @@ def api_source_dashboard(source: str, limit: int = 180, from_ms: int | None = No
             from_ms = int(from_ms if from_ms is not None else now_ms - DAY_MS)
             to_ms = int(to_ms if to_ms is not None else now_ms)
         if from_ms <= 0 or to_ms <= from_ms or to_ms > now_ms + 120_000:
-            raise ValueError("invalid Shad/Rubika time range")
+            raise ValueError("Invalid dashboard time range")
         if to_ms - from_ms > 7 * 86_400_000:
-            raise ValueError("A single Shad/Rubika chart window cannot exceed seven days")
-        previous_by_series = {sid: latest_eligible_timestamp_ms(registry[sid], project_root=ROOT, now_ms=now_ms, before_ms=int(from_ms)) for sid in SERIES}
+            raise ValueError("Chart window cannot exceed seven days")
+        previous_by_series = {sid: latest_eligible_timestamp_ms(registry[sid], project_root=ROOT, now_ms=now_ms, before_ms=int(from_ms)) for sid in series_ids}
         previous_candidates = [v for v in previous_by_series.values() if isinstance(v, int) and v > 0]
         previous_latest = max(previous_candidates) if previous_candidates else None
     except Exception as exc:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "panels": []}
 
     series_results: dict[str, dict[str, Any]] = {}
-    for sid in SERIES:
+    for sid in series_ids:
         graph = registry[sid]
         try:
             rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=from_ms, upper_ms=to_ms, now_ms=now_ms)
@@ -131,8 +134,12 @@ def api_source_dashboard(source: str, limit: int = 180, from_ms: int | None = No
                 "reason": f"{type(exc).__name__}: {exc}", "source": "collector_v4_hot_cold_sqlite",
                 "semantic": graph.get("semantic"), "unit": graph.get("unit"), "points": []}
 
-    by_item = {str(graph.get("itemid")): graph for graph in registry.values()}
-    panels = _panel_map(_dashboard_asset(), by_item)
+    if series_ids == SERIES:
+        by_item = {str(registry[sid]["itemid"]): registry[sid] for sid in series_ids}
+        panels = _panel_map(_dashboard_asset(), by_item)
+    else:
+        panels = [{"panel_id": i, "title": registry[sid]["display_name"], "viz_type": "timeseries",
+                   "series": [{"series_id": sid}]} for i, sid in enumerate(series_ids, 1)]
     output_panels = []
     for panel in panels:
         entries = []
@@ -142,9 +149,9 @@ def api_source_dashboard(source: str, limit: int = 180, from_ms: int | None = No
         output_panels.append({**panel, "series": entries})
     ready = sum(1 for item in series_results.values() if item["status"] == "ready")
     return {
-        "status": "ok", "dashboard_title": "Shad / Rubika", "dashboard_name": "collector-v4-native",
-        "panel_count": len(output_panels), "raw_query_count": len(SERIES),
-        "unique_series_count": len(SERIES), "registry_series_count": len(SERIES),
+        "status": "ok", "dashboard_title": title, "dashboard_name": "collector-v4-native",
+        "panel_count": len(output_panels), "raw_query_count": len(series_ids),
+        "unique_series_count": len(series_ids), "registry_series_count": len(series_ids),
         "ready_series_count": ready, "point_limit_per_series": limit,
         "data_source": "collector_v4_hot_cold_sqlite",
         "time_window": {"from_ms": from_ms, "to_ms": to_ms, "duration_ms": to_ms-from_ms,
@@ -173,6 +180,10 @@ def _downsample(points: list[dict[str, Any]], maximum_points: int = 1800) -> lis
 def api_source_dashboard_overview(source: str, days: int = 90, maximum_points: int = 1800) -> dict[str, Any]:
     if source not in {"shad-rubika", "shad", "rubika"}:
         return {"status": "unavailable", "error": "overview_not_supported_for_source", "series": []}
+    return _overview(SERIES, days, maximum_points)
+
+
+def _overview(series_ids, days, maximum_points):
     try:
         days = max(1, min(int(days), 100))
         maximum_points = max(100, min(int(maximum_points), 5000))
@@ -182,7 +193,7 @@ def api_source_dashboard_overview(source: str, days: int = 90, maximum_points: i
     lower_ms = now_ms - days * DAY_MS
     registry = load_v4_registry(ROOT)
     output = []
-    for sid in SERIES:
+    for sid in series_ids:
         graph = registry.get(sid)
         if not graph:
             output.append({"series_id": sid, "label": sid, "status": "unregistered", "points": []})

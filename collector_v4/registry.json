@@ -34,6 +34,18 @@
       "semantic": "session_count",
       "unit": "count",
       "transform": "none"
+    },
+    {
+      "graph_id": "network_wan",
+      "display_name": "Network WAN",
+      "series_id": "NETWORK_WAN_TRAFFIC",
+      "query_file": "config/queries/network_wan_query.json",
+      "itemid": "832472",
+      "value_alias": "Network-WAN",
+      "semantic": "wan_traffic_rate",
+      "unit": "bps",
+      "transform": "none",
+      "early_probe_lag_seconds": 110
     }
   ],
   "initial_fetch_workers": 4,

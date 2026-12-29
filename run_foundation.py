@@ -10,7 +10,6 @@ import argparse, shutil, uuid, math
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import sqlite3
 import time
 import traceback
@@ -20,7 +19,8 @@ from collector_v4.baseline_source import ROOT, load_v4_registry, read_live_rows,
 from collector_v4.grid import STEP_MS as STEP, DAY_MS, live_rows, is_current, timing
 from ai_engine.generation_lock import generation_lock
 from ai_engine.contracts import FOUNDATION_POLICY, FOUNDATION_PREFIX, SERIES
-from ai_engine.foundation import torch, Family, REPOS, H, CONTEXT
+from ai_engine.graph_config import config as graph_config
+from ai_engine.foundation import torch, Family, H, CONTEXT
 from offline import WEIGHTS
 from ai_engine.durable import publish_head as publish, replace as durable_replace, head_event
 
@@ -328,8 +328,9 @@ def main():
                 time.sleep(15)
                 continue
             for sid, graph in registry.items():
-                if sid not in SERIES:
+                if sid not in SERIES or not graph_config.profile(sid).foundation_models:
                     continue
+                enabled = graph_config.profile(sid).foundation_models
                 now = int(time.time()*1000)
                 stage = "source"
                 try:
@@ -355,10 +356,10 @@ def main():
                     done.pop(sid, None)
                     if messages.get(sid) != str(exc):
                         print(sid, str(exc)[:240], flush=True)
-                        for name in REPOS:
+                        for name in enabled:
                             head_event(out/sid/name, stage+'_unavailable', str(exc)[:180])
                         messages[sid] = str(exc)
-                    for name in REPOS:
+                    for name in enabled:
                         path = out/sid/name
                         interruptions[path] = dict(stage=stage, at_ms=now, error=str(exc)[:180])
                         publish(path/'status.json', dict(status=stage+'_unavailable', error_stage=stage,
@@ -367,7 +368,7 @@ def main():
                     continue
                 messages.pop(sid, None)
                 success = True
-                for name in REPOS:
+                for name in enabled:
                     path = out/sid/name
                     try:
                         path.mkdir(parents=True, exist_ok=True)

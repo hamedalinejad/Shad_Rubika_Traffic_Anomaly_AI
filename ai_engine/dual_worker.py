@@ -18,19 +18,20 @@ from collector_v4.baseline_source import (
 )
 from collector_v4.storage import GraphStore, write_json_atomic, StorageError
 from ai_engine.dual_models import (
-    ENGINE_VERSION, FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, live_feature_dict, model_artifact_path,
+    ENGINE_VERSION, FEATURE_VERSION, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, live_feature_dict, model_artifact_path,
     predict_live_payload, river_feature_dict,
 )
 from ai_engine.model import FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, STEP_MS
 from ai_engine.diagnostic_log import DiagnosticLog
-from ai_engine.band_evidence import FAMILIES
 from ai_engine.compact_metrics import _interval_scores
 from ai_engine.dual_state import DualStateStore
 from ai_engine.river_online import (
     load_model, load_model_state, learn_residual, predict_correction, save_model,
 )
 from ai_engine.state import AIStateStore
-from ai_engine.train_shadow import SERIES
+from ai_engine.contracts import SERIES
+from ai_engine.graph_config import config
+from ai_engine.generation_state import series_generation
 from collector_v4.grid import freshness, is_current, timing, due_slot
 from ai_engine.dual_train import train_all
 from src.session_spike import compute_short_term_impulse_signal
@@ -48,23 +49,25 @@ def _learning_block(band: dict[str, Any] | None) -> str | None:
     return "model_exit"
 
 
-def _feature_diagnostic(river_features: dict[str, float]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _feature_diagnostic(river_features: dict[str, float], names=FEATURE_NAMES) -> tuple[dict[str, Any], dict[str, Any]]:
     """Summarize live feature availability and selected formula inputs without raw rows."""
     missing = {}
-    for index in range(len(FEATURE_NAMES)):
-        flag = river_features.get(f"missing_f{index}", 1.0)
+    positions = {FEATURE_INDEX[n]: i for i, n in enumerate(names)}
+    for index, position in positions.items():
+        flag = river_features.get(f"missing_f{position}", 1.0)
         missing[index] = bool(float(flag if flag is not None else 1.0) >= 0.5)
     groups: dict[str, Any] = {}
     for name, (start, stop) in FEATURE_GROUPS.items():
-        count = stop - start
-        missing_count = sum(1 for index in range(start, stop) if missing.get(index, True))
+        indices = [i for i in positions if start <= i < stop]
+        count = len(indices)
+        missing_count = sum(missing[i] for i in indices)
         groups[name] = {"columns": count, "missing": missing_count,
                         "available_pct": round((count - missing_count) / count * 100, 2) if count else None}
     weekly = groups["exact_weekly_lags"]
     health = {
-        "feature_count": len(FEATURE_NAMES),
+        "feature_count": len(names),
         "missing_count": sum(missing.values()),
-        "available_pct": round((len(FEATURE_NAMES) - sum(missing.values())) / len(FEATURE_NAMES) * 100, 2),
+        "available_pct": round((len(names) - sum(missing.values())) / len(names) * 100, 2),
         "groups": groups,
         "weekly_slot_available": weekly["columns"] - weekly["missing"],
         "weekly_slot_expected": weekly["columns"],
@@ -82,7 +85,7 @@ def _feature_diagnostic(river_features: dict[str, float]) -> tuple[dict[str, Any
            for i in range(*FEATURE_GROUPS[group])},
     }
     probe = {name: (None if missing.get(index, True) else
-                    round(float(river_features.get(f"f{index}", 0.0)), 6))
+                    round(float(river_features.get(f"f{positions[index]}", 0.0)), 6))
              for name, index in probe_indices.items()}
     return health, probe
 
@@ -174,6 +177,7 @@ class DualAIWorker:
 
     def _training_reason(self) -> str | None:
         self._schedule_driver = None
+        self._training_scope = SERIES
         previous_status = self._read_worker_status()
         previous_auto = previous_status.get("auto_training") or {}
         retry_after = int(previous_auto.get("retry_after_ms") or 0)
@@ -188,24 +192,39 @@ class DualAIWorker:
                     or int(report.get("feature_version", -1)) != FEATURE_VERSION
                     or report.get("status") != "ready_for_shadow"):
                 return "model_generation_mismatch"
-            trained = int(report.get("trained_at_ms", 0))
-            age = int(time.time()*1000)-trained
-            if report.get("unavailable") and age>=self.TRAINING_RETRY_COOLDOWN_MS:
-                return "restore_missing_signal"
-            duration = self.retrain_ms
-            if duration == 86400000 and report.get("isolated_state"):
-                from ai_engine.adaptive import interval
-                duration, sid, key = min((interval(self.root,sid,k,report["model_generation_id"]),sid,k)
-                                         for sid in SERIES for k in MODEL_KEYS)
-                if duration != self.retrain_ms:
+            profiles = {r["series_id"]: r for r in report.get("series", [])}
+            from ai_engine.adaptive import interval
+            now = int(time.time()*1000)
+            drift = {r["series_id"] for r in self.selected_state.status().get("models", []) if r.get("drift_detected")}
+            retry = set(report.get("unavailable", {})) | set(report.get("refresh_failures", {}))
+            deadlines, due = [], {}
+            for sid in SERIES:
+                item = profiles.get(sid)
+                if sid in retry:
+                    if now - report["trained_at_ms"] >= self.TRAINING_RETRY_COOLDOWN_MS:
+                        due[sid] = "restore_missing_signal"
+                    continue
+                if not item or not config.profile(sid).matches(item):
+                    due[sid] = "profile_changed"
+                    continue
+                trained = int(item["trained_at_ms"])
+                duration, key = self.retrain_ms, None
+                if duration == 86400000 and report.get("isolated_state"):
+                    version = item.get("model_generation_id") or report.get("model_generation_id")
+                    duration, key = min((interval(self.root, sid, k, version), k)
+                                        for k in config.profile(sid).tree_models)
+                deadlines.append((trained + duration, sid, duration, key))
+                if now >= trained + duration:
+                    due[sid] = "scheduled_refresh"
+                elif sid in drift and now - trained >= min(self.retrain_ms, 3*3600000):
+                    due[sid] = "detected_model_drift"
+            if deadlines:
+                self._next_due, sid, self._effective_interval, key = min(deadlines)
+                if self._effective_interval != self.retrain_ms:
                     self._schedule_driver = dict(signal=sid, model=key)
-            self._effective_interval = duration
-            if age >= duration:
-                return "scheduled_refresh"
-            if age < min(self.retrain_ms, 3*3600000):
-                return None
-            if any(bool(row.get("drift_detected")) and row.get("series_id") not in report.get("unavailable", {}) for row in self.selected_state.status().get("models", [])):
-                return "detected_model_drift"
+            if due:
+                self._training_scope = tuple(due)
+                return next(iter(due.values()))
             return None
         except Exception:
             return "invalid_model_report"
@@ -342,14 +361,14 @@ class DualAIWorker:
         if pending is None:
             self.dual_state.settle(sid, rows)
             pending = self.dual_state.pending_river_updates(sid)
-        updates_by_model = {key: 0 for key in MODEL_KEYS}
-        settled_by_model = {key: 0 for key in MODEL_KEYS}
-        if getattr(self,"_syncing",False) or evidence_by_time is None or impulse_map is None:
+        updates_by_model = {key: 0 for key in config.profile(sid).tree_models}
+        settled_by_model = {key: 0 for key in config.profile(sid).tree_models}
+        if sid in getattr(self, "_recovering", ()) or evidence_by_time is None or impulse_map is None:
             return 0,0,updates_by_model,settled_by_model
         if not pending:
             return 0, 0, updates_by_model, settled_by_model
         updates = excluded = 0
-        for model_key in MODEL_KEYS:
+        for model_key in config.profile(sid).tree_models:
             if model_key in unavailable:
                 # Preserve this model's ordered queue on transient archive errors.
                 continue
@@ -417,8 +436,8 @@ class DualAIWorker:
         series_report = next(r for r in report["series"] if r["series_id"] == sid)
         metrics = {m["model_key"]: m for m in comparison["metrics"] if m["series_id"] == sid}
         # Use paired live evidence after a minimum sample count; otherwise use identical offline holdout.
-        if all(metrics.get(k, {}).get("n", 0) >= 200 for k in MODEL_KEYS):
-            return min(MODEL_KEYS, key=lambda k: metrics[k]["mean_pinball_loss"])
+        if all(metrics.get(k, {}).get("n", 0) >= 200 for k in config.profile(sid).tree_models):
+            return min(config.profile(sid).tree_models, key=lambda k: metrics[k]["mean_pinball_loss"])
         return str(series_report.get("winner_by_selection_pinball") or series_report["winner_by_holdout_pinball"])
 
     def _forecast_candidate_horizon(self, sid: str, model_key: str,
@@ -435,10 +454,11 @@ class DualAIWorker:
         if (not isinstance(payload, dict)
                 or int(payload.get("model_version", -1)) != MODEL_VERSION
                 or int(payload.get("feature_version", -1)) != FEATURE_VERSION
+                or not config.profile(sid).matches(payload)
                 or payload.get("series_id") != sid
                 or payload.get("model_key") != model_key):
             raise RuntimeError(f"Model artifact contract mismatch for {sid}/{model_key}")
-        expected_generation = str(report.get("model_generation_id") or "")
+        expected_generation = str(series_generation(report, sid) or "")
         if expected_generation and payload.get("model_generation_id") != expected_generation:
             raise RuntimeError(
                 f"Model generation mismatch for {sid}/{model_key}: "
@@ -455,7 +475,7 @@ class DualAIWorker:
         # exist; keep the default 60-sample gate for the more stable Traffic.
         pad50, pad80, calibration_n = self.dual_state.calibration_pads(
             sid, model_key, model_version=MODEL_VERSION,
-            minimum_samples=40 if sid == "SHAD_RUBIKA_SESSIONS" else 60,
+            minimum_samples=config.profile(sid).online_calibration_samples,
         )
 
         own_ts = [int(row["timestamp_ms"]) for row in own]
@@ -467,10 +487,12 @@ class DualAIWorker:
         from ai_engine.adaptive import river_gain
         gain = river_gain(payload,river_count,self.dual_state,sid,model_key)
         river_applied = gain > 0
+        # Each step already restores its own local anchor, including the
+        # previous predicted median. A fixed offset would compound recursively.
         for step in range(1, max(1, int(horizon)) + 1):
             origin = int(own_ts[-1])
             model_features = live_feature_dict(own_ts, own_values, [], [], context=context)
-            river_features = river_feature_dict(model_features)
+            river_features = river_feature_dict(model_features, config.profile(sid).feature_names)
             correction = gain * predict_correction(river_model, river_features) if gain else 0.
             prediction = predict_live_payload(
                 payload, model_key, model_features, correction,
@@ -511,7 +533,7 @@ class DualAIWorker:
                 return {}
             clean, _ = normal_context(timestamps, values)
             features = live_feature_dict(timestamps, clean, [], [], legacy=True)
-            for key in MODEL_KEYS:
+            for key in config.profile(sid).tree_models:
                 artifact = model_artifact_path(self.output, sid, key, previous)
                 verify_candidate(artifact, previous, sid, key)
                 payload = self._batch_payload(artifact)
@@ -548,7 +570,8 @@ class DualAIWorker:
         settlement_timings: dict[str, float] = {}
         forecast_timings: dict[str, float] = {}
         training_reason = self._training_reason()
-        if getattr(self,"_syncing",False) and training_reason in ("detected_model_drift","scheduled_refresh","restore_missing_signal"):
+        refresh_reasons = ("detected_model_drift", "scheduled_refresh", "restore_missing_signal", "profile_changed")
+        if getattr(self,"_recovering",()) and training_reason in refresh_reasons:
             training_reason = None
         previous_status = self._read_worker_status()
         previous_auto = previous_status.get("auto_training") or {}
@@ -581,9 +604,11 @@ class DualAIWorker:
                 auto_training.update(interval_hours=self._effective_interval/3_600_000,
                                      driver=self._schedule_driver,
                                      policy="adaptive" if self._schedule_driver else "standard")
-            if self.report_path.exists() and training_reason in ("scheduled_refresh", "detected_model_drift","restore_missing_signal"):
+            if self.report_path.exists() and training_reason in refresh_reasons:
+                auto_training["series_ids"] = self._training_scope
                 self._fit_status = dict(auto_training)
-                self._fit = self._pool.submit(train_all, self.days, self.root, progress_file=progress)
+                self._fit = self._pool.submit(train_all, self.days, self.root, progress_file=progress,
+                                              series_ids=self._training_scope)
             else:
                 # A cold start has no compatible generation to serve.
                 self._write_worker_status(dict(status="retraining", phase="batch_model_retraining",
@@ -628,7 +653,7 @@ class DualAIWorker:
             for sid in unchanged:
                 prior = (previous_status.get("series") or {}).get(sid) or {}
                 if (prior.get("status") == "ready" and report.get("model_generation_id")
-                        and prior.get("model_generation_id") == report["model_generation_id"]
+                         and prior.get("model_generation_id") == series_generation(report, sid)
                         and is_current(prior.get("latest_timestamp_ms"), now, *timing(self.registry[sid]))):
                     reuse[sid] = prior
         self._read_failures = {}
@@ -641,14 +666,23 @@ class DualAIWorker:
             "batch_training": {
                 "status": "ready", "trained_at_ms": int(report.get("trained_at_ms", 0)) or None,
                 "retrain_interval_hours": getattr(self,"_effective_interval",self.retrain_ms) / 3_600_000,
-                "retrain_due_at_ms": int(report.get("trained_at_ms", 0)) + getattr(self,"_effective_interval",self.retrain_ms),
+                "retrain_due_at_ms": getattr(self, "_next_due", int(report.get("trained_at_ms", 0)) + self.retrain_ms),
                 "retrain_trigger": "adaptive schedule or detected drift",
                 "schedule_driver": self._schedule_driver,
                 "training_window_days": self.days,
             },
         }
+        trained_series = {r["series_id"]: r for r in report.get("series", [])}
         for sid in SERIES:
             try:
+                trained = trained_series.get(sid)
+                if sid in getattr(self, "_recovering", ()):
+                    summary["series"][sid] = dict(status="recovering_history", forecast_horizon_points=0)
+                    continue
+                if not trained or not config.profile(sid).matches(trained):
+                    summary["series"][sid] = dict(status="training_required",
+                        reason=report.get("unavailable", {}).get(sid) or "Missing or incompatible model profile")
+                    continue
                 if sid in reuse:
                     summary["series"][sid] = dict(reuse[sid], reused=True, river_updates_this_cycle=0,
                         selected_forecasts_settled=0, candidate_forecasts_settled=0,
@@ -690,7 +724,7 @@ class DualAIWorker:
                     if context.label(t, until) in ("EXPECTED_TREND", "RECOVERY"):
                         impulse_map[t] = False
                 evidence_by_time = {}
-                unavailable = set(MODEL_KEYS)
+                unavailable = set(config.profile(sid).tree_models)
                 self.dual_state.settle(sid, own)
                 pending = self.dual_state.pending_river_updates(sid)
                 try:
@@ -708,13 +742,13 @@ class DualAIWorker:
                             impulse_map[point["t"]] = True
                     recent = [p for p in analysis["points"] if p["t"] > until-86400000]
                     scores = _interval_scores({p["t"]: p["bands"] for p in recent},
-                                              {p["t"]: p["value"] for p in recent}, FAMILIES)
+                                              {p["t"]: p["value"] for p in recent}, config.profile(sid).models)
                     summary.setdefault("episodes",{})[sid] = dict(
                         latest=analysis["points"][-1] if analysis["points"] else {},
                         day=scores, observed_slots=len(recent),
                         recent=analysis["events"][-4:],unavailable=analysis["unavailable"])
                 except Exception as exc:
-                    unavailable = set(MODEL_KEYS)
+                    unavailable = set(config.profile(sid).tree_models)
                     summary.setdefault("episodes",{})[sid] = dict(error=type(exc).__name__)
                 live_behavior = self._live_behavior_diagnostics(own)
                 live_behavior["source_timestamp_ms"] = own[-1].get("source_timestamp_ms")
@@ -724,10 +758,10 @@ class DualAIWorker:
                 river_updates, impulse_excluded, river_updates_by_model, settled_by_model = self._settle_and_learn(
                     sid, own, impulse_map, evidence_by_time=evidence_by_time, unavailable=unavailable, pending=pending)
                 outcomes = self.dual_state.river_outcomes(sid, until)
-                continuity = self.dual_state.one_step_status(sid, until, MODEL_KEYS)
+                continuity = self.dual_state.one_step_status(sid, until, config.profile(sid).tree_models)
                 prior = (previous_status.get("series") or {}).get(sid) or {}
                 reasons = {}
-                for key in MODEL_KEYS:
+                for key in config.profile(sid).tree_models:
                     if key in outcomes:
                         continue
                     reason = continuity[key]
@@ -741,7 +775,7 @@ class DualAIWorker:
                             reason = "prior_model_error"
                         elif prior.get("status") in ("source_stale", "waiting_for_contiguous_source"):
                             reason = prior["status"]
-                        elif prior.get("model_generation_id") and prior["model_generation_id"] != report.get("model_generation_id"):
+                        elif prior.get("model_generation_id") and prior["model_generation_id"] != series_generation(report, sid):
                             reason = "generation_changed"
                     elif prior.get("latest_timestamp_ms") == until:
                         reason = ((prior.get("impulse_diagnostics") or {}).get("missing_forecast_reason") or {}).get(key, reason)
@@ -751,13 +785,12 @@ class DualAIWorker:
                     key: ("archive_unavailable" if key in unavailable else
                           "failed" if key in self._learn_errors else
                           "learned" if outcomes.get(key) == "learned" else
-                          "syncing" if getattr(self, "_syncing", False) else
                           "no_forecast" if key not in outcomes else
                           "deferred" if outcomes[key] == "deferred" else
                           "guard" if until in context.blocked else
                           "impulse" if impulse_map.get(until) else
                           _learning_block(evidence_by_time.get(until, {}).get(key)) or outcomes[key])
-                    for key in MODEL_KEYS
+                    for key in config.profile(sid).tree_models
                 }
                 state_after_learning = self.dual_state.series_states(sid)
                 selected_settled = self.selected_state.settle_many(sid, own)
@@ -803,7 +836,7 @@ class DualAIWorker:
                 model_errors = dict(self._learn_errors)
                 forecasts: dict[str, list[dict[str, Any]]] = {}
                 shadow = self._shadow(sid, report, own_ts, own_values) if fresh else {}
-                for model_key in MODEL_KEYS:
+                for model_key in config.profile(sid).tree_models:
                     try:
                         model_rows = self._forecast_candidate_horizon(
                             sid, model_key, own, [], latest, report, horizon=10, context=context
@@ -812,8 +845,9 @@ class DualAIWorker:
                             from ai_engine.adaptive import calibrate
                             keys = ("lower_80_log","lower_50_log","expected_log","upper_50_log","upper_80_log")
                             bands = [[max(0., math.expm1(r[k])) for k in keys] for r in model_rows]
-                            adjusted = calibrate(self.root,sid,model_key,latest,report.get("model_generation_id"),
-                                bands,dict(zip(own_ts,own_values)),report.get("trained_at_ms"),auto_training["status"]=="running",
+                            adjusted = calibrate(self.root,sid,model_key,latest,series_generation(report, sid),
+                                bands,dict(zip(own_ts,own_values)),trained.get("trained_at_ms"),
+                                auto_training["status"]=="running" and sid in auto_training.get("series_ids", SERIES),
                                 context=context, observations=own)
                             for row,band in zip(model_rows,adjusted):
                                 for k,v in zip(keys,band):
@@ -828,7 +862,7 @@ class DualAIWorker:
                             written=self.dual_state.upsert_future_forecasts(sid, model_key, model_rows)
                             if written:
                                 from ai_engine.band_evidence import record
-                                record(self.root,sid,model_key,latest,report.get("model_generation_id"),adjusted[0],own,
+                                record(self.root,sid,model_key,latest,series_generation(report, sid),adjusted[0],own,
                                        context=context, shadow=shadow.get(model_key))
                     except Exception as exc:
                         forecasts.pop(model_key,None)
@@ -843,7 +877,7 @@ class DualAIWorker:
                 if active not in forecasts:
                     active = next(iter(forecasts))
                 chosen = forecasts[active][0]
-                feature_health, feature_probe = _feature_diagnostic(chosen.get("features") or {})
+                feature_health, feature_probe = _feature_diagnostic(chosen.get("features") or {}, config.profile(sid).feature_names)
                 if fresh:
                     selected_row = {
                         "target_timestamp_ms": chosen["target_timestamp_ms"],
@@ -864,7 +898,7 @@ class DualAIWorker:
                 candidate_state_rows = {
                     row["model_key"]: row for row in state_after_learning
                 }
-                for model_key in MODEL_KEYS:
+                for model_key in config.profile(sid).tree_models:
                     try:
                         river_path = getattr(self, "online", self.output) / f"river_{sid.lower()}_{model_key}_v5.joblib"
                         if river_path.is_file():
@@ -888,13 +922,12 @@ class DualAIWorker:
                     except Exception as exc:
                         river_cards[model_key] = {"status":"unavailable"}
                         model_errors.setdefault(model_key, type(exc).__name__)
-                model_report = next(r for r in report["series"] if r["series_id"] == sid)
                 selected_state_rows = {
                     row["series_id"]: row for row in self.selected_state.status().get("models", [])
                 }
                 adaptation = selected_state_rows.get(sid, {})
                 summary["series"][sid] = {
-                    "status": ("partial" if model_errors or unavailable.intersection(MODEL_KEYS) else "ready") if fresh else "source_stale", "rows": len(own),
+                    "status": ("partial" if model_errors or unavailable.intersection(config.profile(sid).tree_models) else "ready") if fresh else "source_stale", "rows": len(own),
                     "latest_timestamp_ms": latest, "active_model": active,
                     "candidate_models": list(forecasts), "model_errors": model_errors,
                     "river_updates_this_cycle": river_updates,
@@ -915,7 +948,7 @@ class DualAIWorker:
                         "updated_at_ms": int(adaptation.get("updated_at_ms", 0)) or None,
                         "retrain_trigger": "drift" if adaptation.get("drift_detected") else "adaptive schedule",
                     },
-                    "model_generation_id": str(report.get("model_generation_id") or model_report.get("model_generation_id") or "legacy"),
+                    "model_generation_id": str(series_generation(report, sid) or "legacy"),
                     "impulse_samples_excluded": impulse_excluded,
                     "impulse_diagnostics": impulse_diagnostics,
                     "live_behavior": live_behavior,
@@ -934,7 +967,7 @@ class DualAIWorker:
                         "current_basis": "paired_live" if all(
                             next((m.get("n", 0) for m in comparison_before.get("metrics", [])
                                   if m.get("series_id") == sid and m.get("model_key") == candidate), 0) >= 200
-                            for candidate in MODEL_KEYS
+                            for candidate in config.profile(sid).tree_models
                         ) else "offline_validation_pinball",
                     },
                     "candidate_forecasts": {
@@ -1089,19 +1122,8 @@ def main():
         print("AI live worker is already running for this project; duplicate launch ignored")
         return
     from ai_engine.generation_state import recover
-    from ai_engine.adaptive import backfill
     recover(root/'data'/'ai_engine')
     worker = DualAIWorker(root, args.days)
-    if not args.once:
-        import threading
-        worker._syncing=True
-        def sync():
-            try:
-                backfill(worker)
-            finally:
-                worker._syncing=False
-                worker._resync=True
-        threading.Thread(target=sync,daemon=True).start()
     diagnostics = DiagnosticLog(worker.output)
     worker.session_id = diagnostics.run_id
     worker.started_ms = int(time.time()*1000)
@@ -1122,6 +1144,22 @@ def main():
         worker._write_worker_status(final)
 
 
+def _start_recovery(worker, scope, *, retry=False):
+    import threading
+    from ai_engine.adaptive import backfill
+
+    worker._recovering = frozenset(scope)
+
+    def sync():
+        try:
+            backfill(worker, scope, retry=retry)
+        finally:
+            worker._recovering = frozenset()
+
+    worker._recovery_thread = threading.Thread(target=sync, daemon=True, name="history-recovery")
+    worker._recovery_thread.start()
+
+
 def _watch(worker, args, diagnostics):
     root, registry = worker.root, worker.registry
     print("Shad/Rubika AI Engine V6 · LightGBM + CatBoost + River · rolling 10-step forecast · Collector V4 read-only")
@@ -1129,14 +1167,27 @@ def _watch(worker, args, diagnostics):
     failed_signature: tuple[Any, ...] | None = None
     retry_after_monotonic = 0.0
     last_idle_heartbeat_monotonic = 0.0
+    worker._recovering = frozenset()
+    if not args.once:
+        _start_recovery(worker, SERIES)
+    last_recovering = None
+    repair = ()
+    fresh_slots = {}
+    next_repair = time.monotonic() + 120
     while True:
         try:
             signature = _source_watch_signature(registry, root)
-            if getattr(worker,"_resync",False):
-                worker._resync=False
-                last_signature=None
-            if (signature != last_signature or
-                    (worker._fit.done() if worker._fit is not None else not getattr(worker,"_syncing",False) and worker._training_reason() is not None)
+            now_ms = int(time.time()*1000)
+            expired = {sid for sid, slot in fresh_slots.items()
+                       if not is_current(slot, now_ms, *timing(registry[sid]))}
+            if repair and not args.once and not worker._recovery_thread.is_alive() and time.monotonic() >= next_repair:
+                _start_recovery(worker, repair, retry=True)
+                next_repair = time.monotonic() + 120
+                repair = ()
+                last_signature = None
+            recovering = worker._recovering
+            if (signature != last_signature or expired or recovering != last_recovering or
+                    (worker._fit.done() if worker._fit is not None else not recovering and worker._training_reason() is not None)
                     or worker.report_path.exists() and worker.report_path.stat().st_mtime_ns != getattr(worker, "_seen_report", None)):
                 if signature == failed_signature and time.monotonic() < retry_after_monotonic:
                     _publish_watch_heartbeat(worker, signature, state="retry_wait")
@@ -1148,8 +1199,16 @@ def _watch(worker, args, diagnostics):
                         if last_signature and report_time == getattr(worker, "_seen_report", None):
                             unchanged = {entry[0] for entry, old in zip(signature, last_signature)
                                          if entry == old and entry[1] != "unavailable"}
+                        unchanged.difference_update(last_recovering or ())
+                        unchanged.difference_update(expired)
                         worker._seen_report = report_time
                         result = worker.cycle(unchanged)
+                        last_recovering = recovering
+                        fresh_slots = {sid: state["latest_timestamp_ms"] for sid, state in result["series"].items()
+                                       if state.get("status") in {"ready", "partial"} and state.get("latest_timestamp_ms")}
+                        repair = tuple(sid for sid, state in result["series"].items()
+                                       if state.get("status") in {"waiting_for_contiguous_source",
+                                                                  "insufficient_history", "source_stale"})
                         # A read failure is not a successful consumption of the revision.
                         retry_read = bool(getattr(worker, "_read_failures", {}))
                         last_signature = None if retry_read else signature

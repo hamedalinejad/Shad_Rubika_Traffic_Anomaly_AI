@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from sqlite_support import connect_sqlite
-from ai_engine.dual_models import MODEL_KEYS, MODEL_VERSION
+from ai_engine.dual_models import MODEL_VERSION
+from ai_engine.graph_config import config
 from collector_v4.grid import STEP_MS
 
 
@@ -301,22 +302,36 @@ class DualStateStore:
                 for _, (item, is_replay, kind) in sorted(by_timestamp.items())]
 
 
-    def ensure_walkforward_window(self, days: int, replay_protocol_version: int = 1) -> bool:
-        """Clear an old replay generation only when its training-window policy changes."""
+    def replay_compatible(self, series_id, protocol=1):
+        profile = config.profile(series_id)
         with self.connect() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replay_profiles'").fetchone():
+                return profile.matches({})
+            row = conn.execute("SELECT profile FROM replay_profiles WHERE series_id=? AND protocol=?",
+                               (series_id, protocol)).fetchone()
+            return row[0] == profile.fingerprint if row else profile.matches({})
+
+    def ensure_walkforward_window(self, days: int, replay_protocol_version: int = 1, *, series_id: str) -> bool:
+        """Invalidate only this series when its replay inputs change."""
+        profile = config.profile(series_id)
+        key = (series_id, int(replay_protocol_version))
+        with self.connect() as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS replay_profiles (
+                series_id TEXT, protocol INTEGER, profile TEXT, PRIMARY KEY(series_id, protocol))""")
+            old = conn.execute("SELECT profile FROM replay_profiles WHERE series_id=? AND protocol=?", key).fetchone()
+            conn.execute("INSERT OR REPLACE INTO replay_profiles VALUES (?,?,?)", (*key, profile.fingerprint))
             rows = conn.execute("""SELECT DISTINCT training_window_days
                 FROM candidate_walkforward_segments
-                WHERE replay_protocol_version=?""", (int(replay_protocol_version),)).fetchall()
+                WHERE series_id=? AND replay_protocol_version=?""", key).fetchall()
             existing = {int(row[0]) for row in rows}
-            if not existing or existing == {int(days)}:
+            compatible = old[0] == profile.fingerprint if old else profile.matches({})
+            if not existing or (compatible and existing == {int(days)}):
                 return False
             conn.execute(
-                "DELETE FROM candidate_walkforward_replay WHERE replay_protocol_version=?",
-                (int(replay_protocol_version),),
+                "DELETE FROM candidate_walkforward_replay WHERE series_id=? AND replay_protocol_version=?", key,
             )
             conn.execute(
-                "DELETE FROM candidate_walkforward_segments WHERE replay_protocol_version=?",
-                (int(replay_protocol_version),),
+                "DELETE FROM candidate_walkforward_segments WHERE series_id=? AND replay_protocol_version=?", key,
             )
             return True
 
@@ -441,7 +456,7 @@ class DualStateStore:
                 (series_id, int(replay_protocol_version), MODEL_VERSION, int(segment_start_ms),
                  int(segment_end_ms))).fetchall()
         counts = {row["model_key"]: int(row["n"]) for row in rows}
-        return min(counts.get(key, 0) for key in MODEL_KEYS)
+        return min(counts.get(key, 0) for key in config.profile(series_id).tree_models)
 
     def walkforward_metrics(self, series_id: str, model_key: str, start_ms: int, end_ms: int,
                             model_version: int = MODEL_VERSION, replay_protocol_version: int = 1) -> dict[str, Any]:

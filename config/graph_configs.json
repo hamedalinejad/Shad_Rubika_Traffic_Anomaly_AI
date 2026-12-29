@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "default": {
+    "feature_names": "all",
+    "tree_models": ["lightgbm", "catboost"],
+    "foundation_models": ["toto", "chronos"],
+    "min_train_rows": 2500,
+    "training_window_days": 365,
+    "holdout_slots": 2520,
+    "calibration_slots": 1440,
+    "online_calibration_samples": 60,
+    "lightgbm": {},
+    "catboost": {}
+  },
+  "graphs": {
+    "shad_rubika_traffic": {},
+    "shad_rubika_sessions": { "online_calibration_samples": 40 },
+    "network_wan": {}
+  }
+}

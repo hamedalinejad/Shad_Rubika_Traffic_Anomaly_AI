@@ -107,10 +107,10 @@ def recent(output,sid,end):
     observed = canonical_rows_by_time(rows,model_time=True)
     actual={r['timestamp_ms']:float(r['value']) for r in observed
             if start<=r['timestamp_ms']<=end}
-    forecasts={key:{} for key in ('lightgbm','catboost','toto','chronos')}
+    from ai_engine.graph_config import config
+    forecasts={key:{} for key in config.profile(sid).models}
     heads={}
-    from ai_engine.contracts import FOUNDATION_MODELS
-    for key in FOUNDATION_MODELS:
+    for key in config.profile(sid).foundation_models:
         folder=root/'data/foundation'/sid/key
         try:
             from ai_engine.durable import read_head

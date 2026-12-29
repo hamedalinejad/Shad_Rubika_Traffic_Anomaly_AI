@@ -1,5 +1,53 @@
 """The active report is the only commit point for artifacts and online state."""
 import json
+import shutil
+from contextlib import closing
+
+
+def series_generation(report, sid):
+    """A scoped publication can reference an earlier immutable candidate."""
+    for item in report.get("series", []):
+        if item.get("series_id") == sid:
+            return item.get("model_generation_id") or report.get("model_generation_id")
+    return None
+
+
+def carry_series(output, previous, report, items, comparison, selected):
+    """Copy untouched online rows while the publication lock excludes writers."""
+    if not items:
+        return
+    old = active_state(output, previous)
+    ids = tuple(item["series_id"] for item in items)
+    stores = (
+        (comparison, ("candidate_forecasts", "candidate_replay", "candidate_state")),
+        (selected, ("forecasts", "model_state", "ai_events")),
+    )
+    for store, tables in stores:
+        source = old / store.path.name
+        if not source.is_file():
+            raise RuntimeError(f"Missing online ledger: {source}")
+        with closing(store.connect()) as db, db:
+            db.execute("ATTACH DATABASE ? AS prior", (str(source),))
+            for table in tables:
+                # Schema migrations may have appended fields in a different order.
+                columns = ",".join(f'"{r[1]}"' for r in db.execute(f"PRAGMA main.table_info({table})"))
+                db.executemany(f"INSERT INTO main.{table} ({columns}) SELECT {columns} "
+                               f"FROM prior.{table} WHERE series_id=?", ((sid,) for sid in ids))
+    for item in items:
+        sid = item["series_id"]
+        item["model_generation_id"] = series_generation(previous, sid)
+        for key in item["models"]:
+            if key not in ("lightgbm", "catboost"):
+                raise ValueError(f"Unknown retained candidate: {key}")
+            name = f"river_{sid.lower()}_{key}_v5.joblib"
+            destination = comparison.path.parent / name
+            destination.unlink(missing_ok=True)
+            if (old / name).is_file():
+                shutil.copyfile(old / name, destination)
+        for field in ("artifact_integrity", "source_diagnostics", "data_load_seconds"):
+            if sid in previous.get(field, {}):
+                report[field][sid] = previous[field][sid]
+        report["series"].append(item)
 
 
 def active_state(output, report=None):
@@ -27,11 +75,13 @@ def recover(output):
     from collector_v4.storage import write_json_atomic
     def valid(report):
         try:
-            directory = active_state(output,report)
+            active_state(output,report)
             if not report.get('series'):
                 return False
             for item in report['series']:
-                for key in ('lightgbm','catboost'):
+                if not item.get("models") or not set(item["models"]) <= {"lightgbm", "catboost"}:
+                    return False
+                for key in item["models"]:
                     meta = item['models'][key]
                     file = output/meta['model_file']
                     if not file.is_file():

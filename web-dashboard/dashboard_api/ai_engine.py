@@ -14,12 +14,11 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qs
 from typing import Any
 
 from ai_engine.state import AIStateStore
 from ai_engine.dual_state import DualStateStore, replay_path
-from ai_engine.dual_models import (FEATURE_VERSION, MODEL_KEYS, MODEL_VERSION, predict_quantiles,
+from ai_engine.dual_models import (FEATURE_VERSION, MODEL_VERSION, predict_quantiles,
                                    live_feature_dict, model_artifact_path,
                                    river_feature_dict, predict_live_payload)
 from ai_engine.model import STEP_MS, _feature_vector
@@ -27,6 +26,8 @@ from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_poin
 from src.session_spike import compute_short_term_impulse_signal
 
 from ai_engine.contracts import SERIES as SERIES_ORDER, model_contract
+from ai_engine.graph_config import config
+from ai_engine.generation_state import series_generation
 SERIES = frozenset(SERIES_ORDER)
 GRID_MS = 120_000
 GRID_PHASE_MS = 60_000
@@ -212,6 +213,9 @@ def _walkforward_control() -> dict[str, Any]:
             reports[mode] = previous
     if report:
         reports.setdefault("event_time" if report.get("event_time") else "receipt_time", report)
+    for snapshot in reports.values():
+        snapshot["series"] = {sid: item for sid, item in snapshot.get("series", {}).items()
+                              if sid in SERIES and config.profile(sid).matches(item)}
     if not running and report and int(report.get("completed_at_ms") or 0) > updated_at:
         progress_status = report.get("status", "idle")
         progress = {"status": progress_status, "message": "Historical replay report available"}
@@ -234,7 +238,15 @@ def _walkforward_control() -> dict[str, Any]:
     }
 
 
-def _start_walkforward(days: int, *, event_time: bool = False) -> dict[str, Any]:
+def _validate_scope(series_ids):
+    if series_ids is not None and (not isinstance(series_ids, list) or not series_ids
+            or any(not isinstance(s, str) or s not in SERIES for s in series_ids)
+            or len(set(series_ids)) != len(series_ids)):
+        raise AIAPIError("Invalid series selection")
+
+
+def _start_walkforward(days: int, *, event_time: bool = False, series_ids=None) -> dict[str, Any]:
+    _validate_scope(series_ids)
     if not 30 <= days <= 365:
         raise AIAPIError("Walk-forward history must be between 30 and 365 days")
     with _CONTROL_LOCK:
@@ -255,6 +267,8 @@ def _start_walkforward(days: int, *, event_time: bool = False) -> dict[str, Any]
         ]
         if event_time:
             command.append("--event-time")
+        for sid in series_ids or ():
+            command.extend(["--series", sid])
         try:
             process = _spawn(
                 command, _OUTPUT / "walkforward_replay.log",
@@ -360,7 +374,7 @@ def _model_artifact_status(report: dict[str, Any] | None) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for sid in SERIES:
         result[sid] = {}
-        for model_key in MODEL_KEYS:
+        for model_key in config.profile(sid).tree_models:
             try:
                 path = model_artifact_path(_OUTPUT, sid, model_key, report)
                 stat = path.stat()
@@ -388,7 +402,8 @@ def _model_artifact_status(report: dict[str, Any] | None) -> dict[str, Any]:
     return result
 
 
-def _start_training(days: int) -> dict[str, Any]:
+def _start_training(days: int, series_ids=None) -> dict[str, Any]:
+    _validate_scope(series_ids)
     if not 30 <= days <= 365:
         raise AIAPIError("Training window must be between 30 and 365 days")
     with _CONTROL_LOCK:
@@ -403,6 +418,8 @@ def _start_training(days: int) -> dict[str, Any]:
                                       "days": days, "message": "Launching isolated training process", "updated_at_ms": int(time.time() * 1000)})
         command = [sys.executable, "-u", str(ROOT / "run_ai_training_job.py"), "--days", str(days),
                    "--root", str(ROOT), "--progress-file", str(_TRAIN_PROGRESS)]
+        for sid in series_ids or ():
+            command.extend(["--series", sid])
         try:
             process = _spawn(command, _OUTPUT / "dual_training.log", low_resource=True)
         except Exception as exc:
@@ -437,14 +454,18 @@ def _start_worker(days: int, interval: int) -> dict[str, Any]:
                 or int(report.get("model_version", 0)) != MODEL_VERSION
                 or int(report.get("feature_version", 0)) != FEATURE_VERSION):
             raise AIAPIError("Train LightGBM and CatBoost first, then start the online worker")
-        for sid in SERIES:
+        compatible = {item["series_id"] for item in report.get("series", [])
+                      if item.get("series_id") in SERIES and config.profile(item["series_id"]).matches(item)}
+        if not compatible:
+            raise AIAPIError("No compatible trained graph; train the configured candidates first")
+        for sid in compatible:
             if sid in report.get("unavailable", {}):
                 continue
-            for model_key in ("lightgbm", "catboost"):
+            for model_key in config.profile(sid).tree_models:
                 model_file = model_artifact_path(_OUTPUT, sid, model_key, report)
                 if not model_file.is_file():
                     raise AIAPIError(f"Required trained model is missing: {model_file.name}")
-                generation = str(report.get("model_generation_id") or "")
+                generation = str(series_generation(report, sid) or "")
                 if generation:
                     try:
                         artifact = joblib.load(model_file)
@@ -459,6 +480,7 @@ def _start_worker(days: int, interval: int) -> dict[str, Any]:
                         )
                     if (int(artifact.get("model_version", -1)) != MODEL_VERSION
                             or int(artifact.get("feature_version", -1)) != FEATURE_VERSION
+                            or not config.profile(sid).matches(artifact)
                             or artifact.get("series_id") != sid
                             or artifact.get("model_key") != model_key):
                         raise AIAPIError(f"Model artifact contract mismatch for {sid}/{model_key}")
@@ -548,7 +570,11 @@ def _generate_holdout_replay(
     peer_by_ts = None
 
     try:
+        from ai_engine.generation_state import verify_candidate
+        verify_candidate(model_path, report, series_id, model_key)
         payload = joblib.load(model_path)
+        if not config.profile(series_id).matches(payload) or payload.get("model_generation_id") != series_generation(report, series_id):
+            return {"generated": 0, "reason": "model_profile_or_generation_mismatch"}
         if payload.get("model_version") != MODEL_VERSION:
             return {"generated": 0, "reason": "model_version_mismatch"}
         if int(payload.get("feature_version", -1)) != FEATURE_VERSION:
@@ -607,7 +633,7 @@ def _candidate_model_curves(series_id: str, requested_slots: list[int],
                             latest_timestamp_ms: int | None = None,
                             walkforward_state: DualStateStore | None = None, clock=()) -> dict[str, list[dict[str, Any]]]:
     if not requested_slots:
-        return {key: [] for key in MODEL_KEYS}
+        return {key: [] for key in config.profile(series_id).tree_models}
     low, requested_high = min(requested_slots), max(requested_slots)
     # Live charts can refresh their AI overlay faster than the raw dashboard snapshot.
     # Extend the settled query to Collector's latest slot and anchor the future horizon
@@ -619,13 +645,13 @@ def _candidate_model_curves(series_id: str, requested_slots: list[int],
             model_version=MODEL_VERSION, include_future=include_future,
             future_limit=10, freshness_ms=10 * 60_000,
         )
-        for model_key in MODEL_KEYS
+        for model_key in config.profile(series_id).tree_models
     }
     _filter_expired(live_curves, int(time.time()*1000), clock)
     if walkforward_state is None:
         return live_curves
     combined: dict[str, list[dict[str, Any]]] = {}
-    for model_key in MODEL_KEYS:
+    for model_key in config.profile(series_id).tree_models:
         historical = walkforward_state.chart_points(
             series_id, model_key, low, high, high,
             model_version=MODEL_VERSION, include_future=False,
@@ -670,7 +696,7 @@ def _build_live_preview_bundle(
     Preview points are never persisted and never train River. The normal worker remains
     the only writer/learner; this path only keeps the chart current while it catches up.
     """
-    series_order = tuple(sid for sid in SERIES_ORDER if sid in registry)
+    series_order = tuple(sid for sid in latest_by_series if sid in registry)
 
     source_slots = tuple(
         _canonical_slot(int(latest_by_series[sid])) if latest_by_series.get(sid) else 0
@@ -683,7 +709,7 @@ def _build_live_preview_bundle(
             dual_state = DualStateStore(online / "dual_comparison_v5.sqlite")
     model_files: list[tuple[str, int, int]] = []
     for sid in series_order:
-        for model_key in MODEL_KEYS:
+        for model_key in config.profile(sid).tree_models:
             try:
                 path = model_artifact_path(ROOT / "data" / "ai_engine", sid, model_key, report)
             except ValueError:
@@ -716,7 +742,7 @@ def _build_live_preview_bundle(
             except OSError:
                 source_file_versions.append((str(path), 0, 0))
     for file in (dual_state.path,Path(str(dual_state.path)+"-wal"),
-                 *(ROOT/"data"/"quality"/sid/key/"quality.json" for sid in series_order for key in MODEL_KEYS)):
+                 *(ROOT/"data"/"quality"/sid/key/"quality.json" for sid in series_order for key in config.profile(sid).tree_models)):
         try:
             model_files.append((str(file),file.stat().st_mtime_ns,0))
         except OSError:
@@ -745,7 +771,7 @@ def _build_live_preview_bundle(
                 source_rows[sid] = []
 
         result: dict[str, Any] = {
-            "models": {sid: {key: [] for key in MODEL_KEYS} for sid in series_order},
+            "models": {sid: {key: [] for key in config.profile(sid).tree_models} for sid in series_order},
             "reasons": {}, "generated_at_ms": int(time.time() * 1000), "cache_hit": False,
         }
         for sid in series_order:
@@ -769,7 +795,7 @@ def _build_live_preview_bundle(
                 result["reasons"][sid] = "source_stale"
                 continue
 
-            for model_key in MODEL_KEYS:
+            for model_key in config.profile(sid).tree_models:
                 try:
                     model_path = model_artifact_path(ROOT / "data" / "ai_engine", sid, model_key, report)
                 except ValueError:
@@ -785,17 +811,18 @@ def _build_live_preview_bundle(
                     model_payload = joblib.load(model_path)
                     if not isinstance(model_payload, dict) or model_payload.get("models") is None:
                         raise ValueError("invalid_model_payload")
-                    expected_generation = str(report.get("model_generation_id") or "")
+                    expected_generation = str(series_generation(report, sid) or "")
                     if expected_generation and model_payload.get("model_generation_id") != expected_generation:
                         raise ValueError("model_generation_mismatch")
                     if (int(model_payload.get("model_version", -1)) != MODEL_VERSION
                             or int(model_payload.get("feature_version", -1)) != FEATURE_VERSION
+                            or not config.profile(sid).matches(model_payload)
                             or model_payload.get("series_id") != sid
                             or model_payload.get("model_key") != model_key):
                         raise ValueError("model_artifact_contract_mismatch")
                     pad50, pad80, calibration_n = dual_state.calibration_pads(
                         sid, model_key, model_version=MODEL_VERSION,
-                        minimum_samples=40 if sid == "SHAD_RUBIKA_SESSIONS" else 60,
+                        minimum_samples=config.profile(sid).online_calibration_samples,
                     )
                     if pad50 is None:
                         pad50 = float(model_payload.get("pad50_log", 0.0))
@@ -829,7 +856,7 @@ def _build_live_preview_bundle(
                             working_ts, working_values,
                             [], [], context=context,
                         )
-                        river_features = river_feature_dict(features)
+                        river_features = river_feature_dict(features, config.profile(sid).feature_names)
                         correction = (
                             gain * float(predict_correction(river_model, river_features))
                             if river_ready and river_model is not None else 0.0
@@ -862,7 +889,7 @@ def _build_live_preview_bundle(
                     result["reasons"][sid] = f"live_preview_failed:{model_key}:{type(exc).__name__}:{exc}"
                     continue
                 from ai_engine.adaptive import preview_bands
-                preview_bands(ROOT,sid,model_key,latest,report.get("model_generation_id"),
+                preview_bands(ROOT,sid,model_key,latest,series_generation(report, sid),
                               model_points[-10:],dict(zip(own_ts,own_values)))
                 result["models"][sid][model_key] = model_points
             if sid not in result["reasons"]:
@@ -887,7 +914,8 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(requested, dict) or not requested:
         raise AIAPIError("series_timestamps must be a non-empty object")
     if set(requested) - SERIES:
-        raise AIAPIError("Only SHAD_RUBIKA_TRAFFIC and SHAD_RUBIKA_SESSIONS are supported")
+        unknown = sorted(set(requested) - SERIES)
+        raise AIAPIError(f"Unsupported series: {', '.join(unknown)}")
     include_future = payload.get("include_future", True) is True
     normalized: dict[str, list[int]] = {}
     total = 0
@@ -904,17 +932,19 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
     if total > 20_000:
         raise AIAPIError("At most 20,000 timestamps may be requested")
 
-    dual_state = DualStateStore(active_state(ROOT / "data" / "ai_engine") / "dual_comparison_v5.sqlite")
+    active_report = _read_json(_OUTPUT / "dual_training_report.json") or {}
+    trained = {r["series_id"]: r for r in active_report.get("series", [])}
+    dual_state = DualStateStore(active_state(_OUTPUT, active_report) / "dual_comparison_v5.sqlite")
     event_time = payload.get("event_time") is True
     walkforward_state = DualStateStore(replay_path(ROOT / "data" / "ai_engine", event_time))
     items: dict[str, Any] = {}
     registry: dict[str, dict[str, Any]] = {}
-    latest_by_series: dict[str, int | None] = {sid: None for sid in SERIES}
+    latest_by_series: dict[str, int | None] = {sid: None for sid in normalized}
     worker_status = _read_json(ROOT / "data" / "ai_engine" / "dual_worker_status.json") or {}
     if include_future:
         try:
             registry = load_v4_registry(ROOT)
-            for source_sid in SERIES:
+            for source_sid in normalized:
                 if source_sid not in registry:
                     continue
                 try:
@@ -930,8 +960,8 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
     for sid, slots in normalized.items():
         if not slots:
             items[sid] = {
-                "status": "no_timestamps", "models": {key: [] for key in MODEL_KEYS},
-                "future_horizon_points": 0, "future_points_by_model": {key: 0 for key in MODEL_KEYS},
+                "status": "no_timestamps", "models": {key: [] for key in config.profile(sid).tree_models},
+                "future_horizon_points": 0, "future_points_by_model": {key: 0 for key in config.profile(sid).tree_models},
             }
             continue
 
@@ -956,10 +986,15 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
             if source_slot is not None and worker_slot is not None else None
         )
 
+        replay_ok = walkforward_state.replay_compatible(sid)
+        profile_ok = sid in trained and config.profile(sid).matches(trained[sid])
+        recovering = (include_future and worker_series.get("status") == "recovering_history"
+                      and not worker_status.get("stopped_ms")
+                      and 0 <= time.time()*1000 - (worker_status.get("heartbeat_timestamp_ms") or 0) < 120_000)
         models = _candidate_model_curves(
-            sid, slots, dual_state, include_future,
+            sid, slots, dual_state, include_future and profile_ok and not recovering,
             latest_timestamp_ms=chart_latest,
-            walkforward_state=walkforward_state, clock=graph_timing(registry.get(sid, {})),
+            walkforward_state=walkforward_state if replay_ok else None, clock=graph_timing(registry.get(sid, {})),
         )
         future_counts = {
             key: sum(1 for point in points if point.get("status") == "FORECAST_PENDING")
@@ -970,11 +1005,11 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
         # non-persistent causal preview from the latest eligible Hot+Cold source
         # snapshot. The background worker remains the sole writer and River learner.
         needs_preview = bool(
-            include_future and registry and sid in registry and
+            include_future and profile_ok and not recovering and registry and sid in registry and
             (
                 worker_latest is None
                 or (worker_lag_slots is not None and worker_lag_slots > 0)
-                or any(future_counts.get(key, 0) < 10 for key in MODEL_KEYS)
+                or any(future_counts.get(key, 0) < 10 for key in config.profile(sid).tree_models)
             )
         )
         preview_used = False
@@ -988,7 +1023,7 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
             preview_reason = (preview_bundle.get("reasons") or {}).get(sid)
             preview_generated_at_ms = preview_bundle.get("generated_at_ms")
             preview_models = (preview_bundle.get("models") or {}).get(sid) or {}
-            for model_key in MODEL_KEYS:
+            for model_key in config.profile(sid).tree_models:
                 existing_future = [p for p in models.get(model_key,[]) if p.get("status")=="FORECAST_PENDING"]
                 if len(existing_future)==10 and all(p.get("forecast_origin_ms")==source_slot for p in existing_future):
                     continue
@@ -1024,7 +1059,9 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
                            for rows in models.values() for p in rows)
         if not preview_used:
             preview_generated_at_ms = None
-            if stale:
+            if recovering:
+                preview_reason = "recovering_history"
+            elif stale:
                 preview_reason = "source_stale"
             elif preview_reason == "current_source_preview_ready":
                 preview_reason = None
@@ -1041,10 +1078,10 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
             "future_points_by_model": future_counts,
             "walkforward_metrics": {
                 key: walkforward_state.walkforward_metrics(sid, key, low, requested_high, MODEL_VERSION)
-                for key in MODEL_KEYS
+                for key in config.profile(sid).tree_models if replay_ok
             },
             "walkforward_summary": dict(walkforward_state.walkforward_summary(sid, MODEL_VERSION),
-                                        event_time=int(event_time)),
+                                        event_time=int(event_time)) if replay_ok else {},
             "model_version": MODEL_VERSION,
             "generated_at_ms": int(time.time() * 1000),
             "source_latest_timestamp_ms": chart_latest,
@@ -1066,7 +1103,8 @@ def shadow_curves(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(requested, dict) or not requested:
         raise AIAPIError("series_timestamps must be a non-empty object")
     if set(requested) - SERIES:
-        raise AIAPIError("Only SHAD_RUBIKA_TRAFFIC and SHAD_RUBIKA_SESSIONS are supported")
+        unknown = sorted(set(requested) - SERIES)
+        raise AIAPIError(f"Unsupported series: {', '.join(unknown)}")
     normalized: dict[str, list[int]] = {}
     total = 0
     for sid, raw in requested.items():
@@ -1114,14 +1152,14 @@ def shadow_curves(payload: dict[str, Any]) -> dict[str, Any]:
         missing_slots = [slot for slot in requested_slots if slot not in present_slots]
         if missing_slots:
             if not source_cache_loaded:
-                # Load both source signals only when chart points are missing. Normal
+                # Load requested source signals only when chart points are missing. Normal
                 # refreshes with already persisted AI points do not rescan Collector V4.
                 all_slots = [slot for values in normalized.values() for slot in values]
                 # Include all six exact weekly lags for the first target.
                 replay_context_slots = 6 * 5_040 + 61
                 lower = max(1, min(all_slots) - replay_context_slots * GRID_MS) if all_slots else 1
                 upper = max(all_slots) if all_slots else lower
-                for source_sid in SERIES:
+                for source_sid in normalized:
                     graph = registry.get(source_sid)
                     if graph:
                         raw, _audit = read_graph_points(graph, project_root=ROOT, lower_ms=lower, upper_ms=upper)
@@ -1207,6 +1245,8 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
                            and int(report.get("model_version") or 0) == MODEL_VERSION
                            and int(report.get("feature_version") or 0) == FEATURE_VERSION)
     signals: dict[str, Any] = {}
+    compatible = {item["series_id"] for item in (report or {}).get("series", [])
+                  if item.get("series_id") in SERIES and config.profile(item["series_id"]).matches(item)}
     for sid in sorted(SERIES):
         item = series.get(sid) or {}
         lag, grace = graph_timing({**timing, **graphs.get(sid, {})})
@@ -1216,12 +1256,12 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
         source_state = ("waiting" if age_ms is None else
                         "fresh" if is_current(_canonical_slot(timestamp), now_ms, lag, grace) else "stale")
         model_status = {}
-        for model_key in MODEL_KEYS:
+        for model_key in config.profile(sid).tree_models:
             evidence = next((m for m in metrics if m.get("series_id") == sid and m.get("model_key") == model_key), {})
             artifact = (artifacts.get(sid) or {}).get(model_key) or {}
             river = (item.get("river_model_cards") or {}).get(model_key) or {}
             model_status[model_key] = {
-                "artifact_ready": bool(artifact.get("exists")) and current_version,
+                "artifact_ready": bool(artifact.get("exists")) and current_version and sid in compatible,
                 "settled_samples_7d": int(evidence.get("n") or 0),
                 "success_rate_5pct": evidence.get("success_rate_5pct"),
                 "wape_pct": evidence.get("wape_pct"),
@@ -1237,7 +1277,8 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
             "source_error": item.get("reason") if item.get("status") == "source_unavailable" else None,
             "source_state": source_state, "latest_source_ms": timestamp or None,
             "source_age_ms": age_ms,
-            "cycle_status": item.get("status") or "waiting",
+            "cycle_status": (item.get("status") or "waiting") if sid in compatible else "training_required",
+            "feature_count": len(config.profile(sid).feature_names),
             "next_forecast_ms": item.get("next_forecast_timestamp_ms"),
             "forecast_horizon_points": int(item.get("forecast_horizon_points") or 0),
             "last_cycle_river_updates": int(item.get("river_updates_this_cycle") or 0),
@@ -1245,10 +1286,12 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
             "drift_detected": bool((item.get("adaptation") or {}).get("drift_detected")),
             "models": model_status,
         }
-    available = [sid for sid in signals if sid not in ((report or {}).get("unavailable") or {})]
+    available = [sid for sid in signals if sid in compatible and sid not in ((report or {}).get("unavailable") or {})]
     ready = bool(available) and all(model["artifact_ready"] for sid in available
                                     for model in signals[sid]["models"].values())
     problems = []
+    for sid, reason in (report or {}).get("refresh_failures", {}).items():
+        problems.append(f"{sid}: refresh failed; retained previous generation: {reason}")
     if not running:
         problems.append("AI worker process is stopped")
     elif not heartbeat_ok and training.get("status") != "running":
@@ -1265,7 +1308,7 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
         if item["source_state"] == "stale":
             problems.append(f"{sid}: latest telemetry outside the arrival window")
         if sid not in available:
-            problems.append(f"{sid}: waiting for sufficient training history")
+            problems.append(f"{sid}: training required or insufficient history")
         elif item["cycle_status"] in ("failed", "source_unavailable", "waiting_for_contiguous_source"):
             problems.append(f"{sid}: {item['cycle_status']}")
         if item["drift_detected"]:
@@ -1314,13 +1357,14 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
 def handle_ai_get(handler, path: str, parsed) -> bool:
     if path == "/api/ai/status":
         try:
-            store = AIStateStore(active_state(ROOT / "data" / "ai_engine") / "ai_state_v5.sqlite")
             output = ROOT / "data" / "ai_engine"
             report_path = output / "dual_training_report.json"
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
+            online = active_state(output, report or {})
+            store = AIStateStore(online / "ai_state_v5.sqlite")
             worker_path = output / "dual_worker_status.json"
             worker = json.loads(worker_path.read_text(encoding="utf-8")) if worker_path.is_file() else None
-            comparison = DualStateStore(active_state(output) / "dual_comparison_v5.sqlite").comparison(7, model_version=MODEL_VERSION)
+            comparison = DualStateStore(online / "dual_comparison_v5.sqlite").comparison(7, model_version=MODEL_VERSION)
             worker_control = _worker_control()
             artifacts = _model_artifact_status(report)
             handler.send_json(200, {
@@ -1350,7 +1394,7 @@ def handle_ai_post(handler, path: str, parsed) -> bool:
         try:
             payload = _body(handler, maximum=16 * 1024)
             if path == "/api/ai/train/start":
-                result = _start_training(int(payload.get("days", 100)))
+                result = _start_training(int(payload.get("days", 100)), payload.get("series_ids"))
             elif path == "/api/ai/train/stop":
                 result = _stop_training()
             elif path == "/api/ai/worker/start":
@@ -1358,7 +1402,8 @@ def handle_ai_post(handler, path: str, parsed) -> bool:
             elif path == "/api/ai/worker/stop":
                 result = _stop_worker()
             elif path == "/api/ai/walkforward/start":
-                result = _start_walkforward(int(payload.get("days", 100)), event_time=payload.get("event_time") is True)
+                result = _start_walkforward(int(payload.get("days", 100)), event_time=payload.get("event_time") is True,
+                                            series_ids=payload.get("series_ids"))
             else:
                 result = _stop_walkforward()
             handler.send_json(202, result)

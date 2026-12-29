@@ -4,7 +4,6 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,46 +18,12 @@ WEEK_SLOTS = 7 * 24 * 30
 from ai_engine.weekly import slot, weekly_values, WEEKS as WEEKLY_LOOKBACK, REVISION, WEIGHTS as WEEK_WEIGHTS
 from ai_engine.normal_context import build_context
 
-# Stable feature layout used by training, live inference and diagnostic logging.
-# Keep this metadata synchronized with _feature_vector; it does not alter values.
-FEATURE_NAMES = (
-    "target_minute_sin", "target_minute_cos", "target_weekday_sin", "target_weekday_cos",
-    "lag_1", "lag_2", "lag_3", "lag_5", "lag_10", "lag_15", "lag_30", "lag_60",
-    "mean_5", "std_5", "mean_15", "std_15", "mean_30", "std_30", "mean_60", "std_60",
-    "delta_median_7", "delta_mad_7", "delta_mean_5", "delta_mean_15", "delta_max_15", "delta_min_15",
-    *(f"lag_exact_slot_{week}w" for week in range(1,WEEKLY_LOOKBACK+1)),
-    "weekly_weighted_mean", "weekly_weighted_abs_dev", "weekly_median", "weekly_mad",
-    "weekly_valid_count", "current_minus_weekly_weighted_mean",
-    "weekly_step_median", "weekly_step_mad", "weekly_change_10m",
-    "latest_innovation", "prior_step_scale",
-    "weekly_scaled_expected", "weekly_growth_10m", "weekly_growth_20m", "weekly_growth_30m",
-    "weekly_growth_60m", "weekly_direction_agreement", "weekly_pattern_similarity", "weekly_confidence",
-    "live_slope_10m", "live_slope_30m", "live_acceleration", "level_scale_ratio",
-    "guard_age", "recovery_state", "raw_guard_deviation", "guarded_anchor",
-)
-FEATURE_INDEX = {name: index for index, name in enumerate(FEATURE_NAMES)}
-_GROUP_STARTS = {
-    "time_of_week_cyclic": "target_minute_sin",
-    "recent_lags": "lag_1",
-    "rolling_mean_std": "mean_5",
-    "short_term_trend": "delta_median_7",
-    "exact_weekly_lags": "lag_exact_slot_1w",
-    "weekly_robust_summaries": "weekly_weighted_mean",
-    "weekly_motion": "weekly_step_median",
-    "weekly_pattern": "weekly_scaled_expected",
-    "live_trend": "live_slope_10m",
-    "guard_and_anchor": "guard_age",
-}
-_BOUNDARIES = [FEATURE_INDEX[name] for name in _GROUP_STARTS.values()] + [len(FEATURE_NAMES)]
-if (len(FEATURE_INDEX) != len(FEATURE_NAMES) or _BOUNDARIES[0] != 0
-        or any(a >= b for a, b in zip(_BOUNDARIES, _BOUNDARIES[1:]))):
-    raise ValueError("Invalid feature names or group order")
-FEATURE_GROUPS = dict(zip(_GROUP_STARTS, zip(_BOUNDARIES, _BOUNDARIES[1:]), strict=True))
+from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as FEATURE_INDEX, FEATURE_GROUPS
 
 
-def feature_formula_config() -> dict[str, object]:
+def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
     return {
-        "feature_version": FEATURE_VERSION, "feature_count": len(FEATURE_NAMES),
+        "feature_version": FEATURE_VERSION, "feature_count": len(names),
         "step_ms": STEP_MS, "step_minutes": STEP_MS // 60_000,
         "timezone": "Asia/Tehran", "target_alignment": "next_slot_after_forecast_origin",
         "target_transform": "log1p(max(value,0))",
@@ -73,12 +38,12 @@ def feature_formula_config() -> dict[str, object]:
         "weekly_slots": WEEK_SLOTS, "weekly_lookback": WEEKLY_LOOKBACK,
         "weekly_recency_weights": list(WEEK_WEIGHTS), "slot_revision": REVISION,
         "weekly_matching": "exact Tehran lags; scale from 10 past slots, shape alignment up to 10 minutes",
-        "weekly_summaries": list(FEATURE_NAMES[slice(*FEATURE_GROUPS["weekly_robust_summaries"])]),
+        "weekly_summaries": [n for n in names if n in FEATURE_NAMES[slice(*FEATURE_GROUPS["weekly_robust_summaries"])]],
         "dual_target": "log1p(value) minus guarded_anchor",
         "series_policy": "own_signal_only",
-        "feature_groups": {name: {"start": bounds[0], "stop": bounds[1]}
+        "feature_groups": {name: {"indices": [i for i, n in enumerate(names) if n in FEATURE_NAMES[slice(*bounds)]]}
                            for name, bounds in FEATURE_GROUPS.items()},
-        "feature_names": list(FEATURE_NAMES),
+        "feature_names": list(names),
         "contiguous_source_requirement_slots": 61,
     }
 
@@ -447,7 +412,6 @@ def predict_next(model_file: Path, timestamps_ms: list[int], values: list[float]
     p90 = float(q[0.90][0])
     pad50 = float(payload.get("pad50_log", 0.0) if online_pad50 is None else online_pad50)
     pad80 = float(payload.get("pad80_log", 0.0) if online_pad80 is None else online_pad80)
-    scale = max((p90 - p10) / 2.563, 0.015)
     return {
         "expected": max(0.0, math.expm1(p50)),
         "lower_50": max(0.0, math.expm1(p25 - pad50)),

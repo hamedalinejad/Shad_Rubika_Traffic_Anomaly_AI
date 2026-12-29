@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import sqlite3
 from ai_engine.durable import replace as durable_replace
 import time
@@ -17,12 +16,13 @@ import numpy as np
 from collector_v4.baseline_source import ROOT, load_v4_registry
 from collector_v4.storage import StorageError
 from ai_engine.dual_models import (
-    MODEL_KEYS, MODEL_VERSION, fit_walkforward_snapshot, predict_quantiles,
+    MODEL_VERSION, fit_walkforward_snapshot, predict_quantiles,
     river_feature_dict, split_counts,
 )
 from ai_engine.dual_state import DualStateStore, replay_path
 from ai_engine.model import STEP_MS, FEATURE_VERSION, FEATURE_INDEX
-from ai_engine.model import MIN_TRAIN_ROWS, build_feature_rows
+from ai_engine.model import build_feature_rows
+from ai_engine.graph_config import config
 from ai_engine.normal_context import build_context, DEFER_SLOTS
 from ai_engine.legacy_context import normal_context as legacy_context
 from ai_engine.band_evidence import _receipt
@@ -35,7 +35,6 @@ REPLAY_PROTOCOL_VERSION = 1
 DAY_MS = 86_400_000
 RETRAIN_INTERVAL_MS = DAY_MS
 CALIBRATION_WINDOW_MS = 7 * DAY_MS
-MIN_ONLINE_CALIBRATION_SAMPLES = 60
 MAX_ONLINE_CALIBRATION_SAMPLES = 7 * 720
 
 
@@ -54,9 +53,26 @@ def _publish_report(root: Path, report: dict[str, Any]) -> None:
     output = Path(root) / "data" / "ai_engine"
     output.mkdir(parents=True, exist_ok=True)
     mode = "event_time" if report["event_time"] else "receipt_time"
-    content = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+    for sid, item in report["series"].items():
+        item.update(completed_at_ms=report["completed_at_ms"], profile_id=config.profile(sid).fingerprint,
+                    training_window_days=min(report["training_window_days"], config.profile(sid).training_window_days))
     for name in (f"walkforward_{mode}_report.json", "walkforward_replay_report.json"):
         path = output / name
+        snapshot = report
+        if name == f"walkforward_{mode}_report.json" and path.is_file():
+            try:
+                previous = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                previous = {}
+            if (previous.get("model_version") == MODEL_VERSION
+                    and previous.get("replay_protocol_version") == REPLAY_PROTOCOL_VERSION
+                    and previous.get("event_time") == report["event_time"]):
+                saved = {sid: dict(item, completed_at_ms=item.get("completed_at_ms", previous.get("completed_at_ms")),
+                                   training_window_days=item.get("training_window_days", previous.get("training_window_days")))
+                         for sid, item in previous.get("series", {}).items()
+                         if sid in SERIES and config.profile(sid).matches(item)}
+                snapshot = dict(report, series={**saved, **report["series"]})
+        content = json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False)
         temp = path.with_suffix(".json.tmp")
         temp.write_text(content, encoding="utf-8")
         durable_replace(temp, path)
@@ -81,6 +97,7 @@ def _source_fingerprint(
     from ai_engine.weekly import REVISION
     digest = hashlib.blake2b(digest_size=20)
     digest.update(REVISION.encode())
+    digest.update(config.profile(series_id).fingerprint.encode())
     digest.update(f"{series_id}|{days}|{MODEL_VERSION}|{FEATURE_VERSION}|{REPLAY_PROTOCOL_VERSION}".encode("utf-8"))
     for label, rows in (("own", own_rows),):
         selected = [
@@ -160,8 +177,8 @@ def _prepare_series(
         window_start_ms = checkpoint_ms - int(days) * DAY_MS
         first_usable_target_ms = window_start_ms + 61 * STEP_MS
         train_start = int(np.searchsorted(target_ts, first_usable_target_ms, side="left"))
-        train_count, calibration_count, holdout_count = split_counts(index + 1 - train_start)
-        if train_count >= MIN_TRAIN_ROWS and calibration_count >= 300 and holdout_count >= 500:
+        train_count, calibration_count, holdout_count = split_counts(index + 1 - train_start, config.profile(sid))
+        if train_count >= config.profile(sid).min_train_rows and calibration_count >= 300 and holdout_count >= 500:
             first_checkpoint_index = index
             break
     if first_checkpoint_index is None or first_checkpoint_index >= len(target_ts)-1:
@@ -196,8 +213,8 @@ def _prepare_series(
         train_feature_start_ms = window_start_ms + 61 * STEP_MS
         train_start_index = int(np.searchsorted(target_ts, train_feature_start_ms, side="left"))
         train_end_index = checkpoint_index + 1
-        train_count, calibration_count, holdout_count = split_counts(train_end_index - train_start_index)
-        if train_count < MIN_TRAIN_ROWS or calibration_count < 300 or holdout_count < 500:
+        train_count, calibration_count, holdout_count = split_counts(train_end_index - train_start_index, config.profile(sid))
+        if train_count < config.profile(sid).min_train_rows or calibration_count < 300 or holdout_count < 500:
             continue
         segment_indices = np.arange(checkpoint_index + 1, next_checkpoint_index + 1, dtype=np.int64)
         if not len(segment_indices):
@@ -277,7 +294,7 @@ def _predict_segment(
             )
             for feature_index, value in enumerate(X[index])
         }
-        river_features = river_feature_dict(features)
+        river_features = river_feature_dict(features, config.profile(model_payload["series_id"]).feature_names)
         correction = predict_correction(river_model, river_features)
         q10 = float(quantiles[0.10][index]) + correction
         q25 = float(quantiles[0.25][index]) + correction
@@ -285,7 +302,7 @@ def _predict_segment(
         q75 = float(quantiles[0.75][index]) + correction
         q90 = float(quantiles[0.90][index]) + correction
 
-        if len(scores50) >= MIN_ONLINE_CALIBRATION_SAMPLES:
+        if len(scores50) >= config.profile(model_payload["series_id"]).online_calibration_samples:
             pad50 = _finite_sample_quantile(scores50, 0.50)
             pad80 = _finite_sample_quantile(scores80, 0.80)
         else:
@@ -370,7 +387,7 @@ def _comparison(item, segment, rows_by_model):
         "scaled_week": np.expm1([ctx.weekly(int(t)-STEP_MS).scaled_last for t in ts]),
         "six_week": np.expm1(item["X"][idx, FEATURE_INDEX["weekly_scaled_expected"]].astype(float)),
     }
-    for key in MODEL_KEYS:
+    for key in old:
         for variant in ("legacy", "guard"):
             q = predict_quantiles(key, old[key]["models"], item[variant+"_X"][idx])
             predictions[f"{key}_{variant}"] = np.expm1(q[.5])
@@ -406,12 +423,12 @@ def _paired_summary(parts):
 
 def _issued_summary(root, sid, item):
     """Measure archived alternatives separately from simulated tree forecasts."""
-    from ai_engine.band_evidence import load, FAMILIES
+    from ai_engine.band_evidence import load
     from ai_engine.compact_metrics import _interval_scores
     start = item["evaluation_after"]+STEP_MS
     end = int(item["target_ts"][-1])
     points, failures, _ = load(root, sid, item["own_rows"], start, end)
-    scores = _interval_scores(points, item["own_value_by_timestamp"], FAMILIES)
+    scores = _interval_scores(points, item["own_value_by_timestamp"], config.profile(sid).models)
     scores["unavailable"] = failures
     return scores
 
@@ -420,14 +437,17 @@ def run_walkforward_replay(
     days: int = 100,
     root: Path = ROOT,
     progress_file: Path | None = None,
-    *, event_time: bool = False,
+    *, event_time: bool = False, series_ids=None,
 ) -> dict[str, Any]:
     from ai_engine.generation_lock import generation_lock
     with generation_lock(Path(root) / "data" / "ai_engine" / "replay"):
-        return _run_locked(days, root, progress_file, event_time=event_time)
+        scope = SERIES if series_ids is None else tuple(series_ids)
+        if not scope or len(set(scope)) != len(scope) or set(scope) - set(SERIES):
+            raise ValueError("Invalid replay series selection")
+        return _run_locked(days, root, progress_file, event_time=event_time, scope=scope)
 
 
-def _run_locked(days, root, progress_file, *, event_time=False):
+def _run_locked(days, root, progress_file, *, event_time=False, scope=SERIES):
     if not 30 <= int(days) <= 365:
         raise ValueError("days must be between 30 and 365")
     started_ms = int(time.time() * 1000)
@@ -436,33 +456,33 @@ def _run_locked(days, root, progress_file, *, event_time=False):
     registry = load_v4_registry(root)
     data: dict[str, list[dict[str, Any]]] = {}
     prepared: dict[str, dict[str, Any]] = {}
-    for index, sid in enumerate(SERIES):
+    for index, sid in enumerate(scope):
         _write_progress(progress_file, status="running", phase="loading_history",
-                        percent=2 + index * 3, days=int(days), current_series=sid,
+                        percent=2 + index * 4 // len(scope), days=int(days), current_series=sid,
                         message=f"Loading {sid} from Collector V4 read-only")
         try:
-            data[sid] = canonical_rows(registry[sid], int(days), root, bounded_read=True)
+            data[sid] = canonical_rows(registry[sid], min(int(days), config.profile(sid).training_window_days), root, bounded_read=True)
         except (KeyError, OSError, ValueError, sqlite3.Error, StorageError) as exc:
             prepared[sid] = dict(series_id=sid, status="source_unavailable", source_rows=0, rows=0,
                                  feature_rows=0, segments=[], reason=f"{type(exc).__name__}: {exc}"[:180])
 
-    for index, sid in enumerate(SERIES):
+    for index, sid in enumerate(scope):
         if sid not in data:
             continue
         _write_progress(progress_file, status="running", phase="preparing_features",
-                        percent=6 + index * 4, days=int(days), current_series=sid,
+                        percent=6 + index * 4 // len(scope), days=int(days), current_series=sid,
                         source_rows=len(data[sid]), message=f"Preparing causal features for {sid}")
-        def feature_progress(current: int, total: int, series_id: str = sid, base: int = 6 + index * 2) -> None:
+        def feature_progress(current: int, total: int, series_id: str = sid, base: float = 6 + index * 4 / len(scope)) -> None:
             _write_progress(
                 progress_file, status="running", phase="preparing_features",
-                percent=min(10, base + 2 * max(0, min(1, current / max(1, total)))),
+                percent=min(10, base + 4 / len(scope) * max(0, min(1, current / max(1, total)))),
                 days=int(days), current_series=series_id,
                 current_feature_row=int(current), total_feature_rows=int(total),
                 source_rows=len(data[series_id]),
                 message=f"Building causal historical features for {series_id}: {current:,}/{total:,}",
             )
         prepared[sid] = _prepare_series(
-            sid, data[sid], [], int(days), progress_callback=feature_progress, event_time=event_time
+            sid, data[sid], [], min(int(days), config.profile(sid).training_window_days), progress_callback=feature_progress, event_time=event_time
         )
 
     receipt_policy = ("event-time simulation; assumes on-time availability, including imported observations"
@@ -484,18 +504,19 @@ def _run_locked(days, root, progress_file, *, event_time=False):
         return report
 
     store = DualStateStore(replay_path(Path(root) / "data" / "ai_engine", event_time, for_write=True))
-    replay_reset_for_window_change = store.ensure_walkforward_window(
-        int(days), REPLAY_PROTOCOL_VERSION,
-    )
+    replay_reset_for_window_change = False
     completed_segments = 0
     total_predictions = 0
     series_report: dict[str, Any] = {}
 
-    for sid in SERIES:
+    for sid in scope:
         item = prepared[sid]
         if item.get("status") != "ready":
             series_report[sid] = dict(item, segments=0)
             continue
+        window = min(int(days), config.profile(sid).training_window_days)
+        replay_reset_for_window_change |= store.ensure_walkforward_window(
+            window, REPLAY_PROTOCOL_VERSION, series_id=sid)
         segment_count = len(item["segments"])
         inserted_for_series = 0
         skipped_for_series = 0
@@ -526,7 +547,6 @@ def _run_locked(days, root, progress_file, *, event_time=False):
                 )
                 continue
 
-            checkpoint_index = int(segment["checkpoint_index"])
             train_start = int(segment["train_start_index"])
             train_end = int(segment["train_end_index"])
             segment_indices = segment["segment_indices"]
@@ -564,7 +584,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
             segment_target_ts = item["target_ts"][segment_indices]
             segment_actual = item["target_actual"][segment_indices]
             segment_X = item["X"][segment_indices]
-            for model_index, model_key in enumerate(MODEL_KEYS):
+            for model_index, model_key in enumerate(config.profile(sid).tree_models):
                 _write_progress(
                     progress_file, status="running", phase=f"replaying_{model_key}",
                     percent=min(99, 10 + (completed_segments + 0.85 + model_index * 0.05) / max(1, total_segments) * 88),
@@ -595,7 +615,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
             comparison["evaluation_after"] = item["evaluation_after"]
             comparisons.append(comparison)
             training_cutoff_ms = min(
-                int(models[key]["training_cutoff_timestamp_ms"]) for key in MODEL_KEYS
+                int(models[key]["training_cutoff_timestamp_ms"]) for key in config.profile(sid).tree_models
             )
             metadata = {
                 "comparison": comparison,
@@ -605,7 +625,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
                 "expected_slots": int(segment["expected_slots"]),
                 "predicted_slots": max((len(rows) for rows in rows_by_model.values()), default=0),
                 "model_version": MODEL_VERSION,
-                "training_window_days": int(days),
+                "training_window_days": window,
             }
             inserted = store.replace_walkforward_segment(
                 sid, segment_start_ms, segment_end_ms, rows_by_model, metadata,
@@ -644,7 +664,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
                 key: store.walkforward_metrics(
                     sid, key, int(summary["first_timestamp_ms"] or 0),
                     int(summary["last_timestamp_ms"] or 0), MODEL_VERSION, REPLAY_PROTOCOL_VERSION,
-                ) for key in MODEL_KEYS
+                ) for key in config.profile(sid).tree_models
             },
         }
 
@@ -662,7 +682,7 @@ def _run_locked(days, root, progress_file, *, event_time=False):
         "river_policy": "reset at retrain; update after settlement, defer undecided shocks and replay accepted samples in order",
         "receipt_policy": receipt_policy,
         "comparison_policy": "legacy and guard use the same frozen 44-feature batch fit; current candidates include online correction. Issued shadow scores use archived predictions only.",
-        "calibration_policy": "V6 offline calibration pads, replaced by rolling settled non-impulse 7-day conformal pads after 60 samples",
+        "calibration_policy": "V6 offline calibration pads, replaced by rolling settled non-impulse 7-day conformal pads at the configured sample threshold",
         "anti_leakage_policy": "train/calibration/holdout split is chronological; holdout is never used to fit; prediction features use only timestamps <= forecast origin; actual is revealed only after prediction",
         "series": series_report,
         "elapsed_seconds": round((time.time() * 1000 - started_ms) / 1000, 2),
@@ -686,12 +706,14 @@ def main() -> None:
     parser.add_argument("--days", type=int, default=100)
     parser.add_argument("--root", default=str(ROOT))
     parser.add_argument("--progress-file", default="")
+    parser.add_argument("--series", action="append")
     parser.add_argument("--event-time", action="store_true",
                         help="Simulate chronological observations irrespective of delivery time in a separate ledger")
     args = parser.parse_args()
     progress_file = Path(args.progress_file).resolve() if args.progress_file else None
     try:
-        report = run_walkforward_replay(args.days, Path(args.root).resolve(), progress_file, event_time=args.event_time)
+        report = run_walkforward_replay(args.days, Path(args.root).resolve(), progress_file,
+                                        event_time=args.event_time, series_ids=args.series)
         print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     except Exception as exc:
         _write_progress(

@@ -12,7 +12,8 @@ from collector_v4.grid import STEP_MS as STEP, DAY_MS as DAY
 from ai_engine.weekly import slot
 from ai_engine.normal_context import REFERENCE_TTL
 
-from ai_engine.contracts import ALL_MODELS as FAMILIES, REFERENCE_POLICY
+from ai_engine.contracts import ALL_MODELS as FAMILIES, REFERENCE_POLICY  # noqa: F401 - public model list
+from ai_engine.graph_config import config
 TARGET = .99
 TRAIL = 28 * DAY
 WARM_SAMPLES = 360
@@ -199,7 +200,7 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
 
 def revision(root, sid):
     stamp = []
-    for name in FAMILIES:
+    for name in config.profile(sid).models:
         path = path_for(root, sid, name)
         for file in (path, path.with_name("quality.sqlite")):
             try:
@@ -242,7 +243,7 @@ def load(root, sid, rows, start, end):
     received = {t: _receipt(p) for t, p in actual.items()}
     points = defaultdict(dict)
     errors, pending = [], {}
-    for name in FAMILIES:
+    for name in config.profile(sid).models:
         try:
             for (t, issued, lo, l, mid, u, hi, lower, upper, n, normal, metadata), published in _records(
                     path_for(root, sid, name), start, end+STEP):

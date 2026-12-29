@@ -3,9 +3,10 @@ from math import isfinite
 from statistics import median
 
 from ai_engine import band_evidence
+from ai_engine.graph_config import config
 from collector_v4.observed_events import detect
 from ai_engine.weekly import WEEKS, weekly_values
-from collector_v4.grid import DAY_MS as DAY, STEP_MS as STEP
+from collector_v4.grid import DAY_MS as DAY, STEP_MS as STEP  # noqa: F401 - API exports
 
 LOOKBACK = WEEKS * 7
 WARM = 180 * STEP
@@ -63,7 +64,7 @@ def analyze(rows, start, end, *, root, sid):
         previous = t
         value = data[t]
         bands = evidence.get(t, {})
-        for name in band_evidence.FAMILIES:
+        for name in config.profile(sid).models:
             band = bands.get(name)
             if band is None or 'side' not in band:
                 close(name, 'unknown', t-STEP)

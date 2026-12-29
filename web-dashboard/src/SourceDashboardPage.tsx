@@ -1,3 +1,4 @@
+import { isMonitoredSeries, shadSignals, wanSignals } from "./monitoredSeries";
 import type { FormulaMeta, Audit, AIStatus, AIItem, FormulaItem, WalkMetrics } from "./api/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, RefreshCw, Search, Waves, ChevronLeft, ChevronRight, Clock3, BrainCircuit, Play, Square, LoaderCircle, CheckCircle2, XCircle } from "lucide-react";
@@ -277,13 +278,13 @@ function Chart({
     points: item.points
       .filter((point) => Number.isFinite(point.timestamp_ms) && Number.isFinite(point.value))
       .map((point) => ({
-        timestamp_ms: item.series_id?.startsWith("SHAD_RUBIKA_") ? actualChartTimestamp(point) : point.timestamp_ms,
+        timestamp_ms: isMonitoredSeries(item.series_id) ? actualChartTimestamp(point) : point.timestamp_ms,
         sourceTime: point.timestamp_ms, value: point.value,
       })),
     baseline: (item.baseline_points || [])
       .filter((point) => Number.isFinite(point.timestamp_ms) && Number.isFinite(point.value))
       .map((point) => ({
-        timestamp_ms: item.series_id?.startsWith("SHAD_RUBIKA_")
+        timestamp_ms: isMonitoredSeries(item.series_id)
           ? actualChartTimestamp({timestamp_ms:point.timestamp_ms,baseline_slot_timestamp_ms:point.slot_timestamp_ms})
           : point.timestamp_ms,
         value: point.value,
@@ -857,6 +858,11 @@ function QueryAnalytics({
                               : "PREVIEW NOT AVAILABLE"}
                     </span>
                   </div>
+                  {!historical && series.ai_live_preview_used && <div role="status" dir="rtl">پیش‌نمایش موقت مدل‌های درختی از آخرین داده؛ برای یادگیری River استفاده نمی‌شود.</div>}
+                  {!historical && !series.ai_live_preview_used && series.ai_live_preview_reason &&
+                    recoveryMessages[series.ai_live_preview_reason] && <div className="ai-operations-issues" role="status" dir="rtl">
+                      {recoveryMessages[series.ai_live_preview_reason]}
+                    </div>}
                   <FormulaV3AnalysisChart
                     historical={historical}
                     series={series}
@@ -952,6 +958,14 @@ const gapReasons: Record<string,string> = {
   receipt_unknown: "زمان دریافت کامل نیست",
   no_receipt_window: "هدف هم‌زمان با مبدأ یا پیش از آن دریافت شد",
 };
+const recoveryMessages: Record<string,string> = {
+  recovering_history: "در حال بازیابی داده‌های زمان توقف؛ صدور باند جدید و یادگیری River برای این گراف موقتاً متوقف است.",
+  source_stale: "دادهٔ تازه نرسیده است. باند آیندهٔ مدل‌های درختی تا دریافت دادهٔ معتبر نمایش داده نمی‌شود.",
+  waiting_for_contiguous_source: "در ۶۱ نمونهٔ اخیر شکاف وجود دارد. Worker برای تکمیل تاریخچه دوباره تلاش می‌کند.",
+  insufficient_history: "برای پیش‌بینی به ۶۱ نمونهٔ متوالی نیاز است.",
+  last_61_source_slots_are_not_contiguous: "به دلیل شکاف در ۶۱ نمونهٔ اخیر، پیش‌نمایش در دسترس نیست.",
+  insufficient_history_for_61_point_live_features: "تاریخچه برای محاسبهٔ باند آینده کافی نیست.",
+};
 const missingReasons: Record<string,string> = {
   late_forecast: "صدور پس از دریافت یا هم‌زمان با آن",
   unknown_issue_time: "زمان صدور ثبت نشده",
@@ -960,7 +974,7 @@ const missingReasons: Record<string,string> = {
   not_published: "منتشر نشده",
   source_gap: "وقفه در دادهٔ مبدأ",
 };
-function FoundationHealth() {
+function FoundationHealth({signalIds}: {signalIds: string[]}) {
   const [signals,setSignals] = useState<Record<string,Record<string,FoundationHealthItem>>>({});
   const [unavailable,setUnavailable] = useState(false);
   useEffect(()=>{
@@ -980,7 +994,7 @@ function FoundationHealth() {
     <strong>FOUNDATION · LIVE</strong>
     {!Object.keys(signals).length && <small>{unavailable?"API unavailable":"Checking…"}</small>}
     <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(195px,1fr))",gap:10,marginBlock:8}}>
-    {Object.keys(signals).flatMap(signal=>Object.keys(signals[signal]).map(model=>{
+    {signalIds.flatMap(signal=>Object.keys(signals[signal] ?? {}).map(model=>{
       const info=signals[signal]?.[model];
       return <div key={signal+model} style={{borderInlineStart:"3px solid "+(model==="toto"?"#e44e96":"#16a34a"),paddingInline:9,overflowWrap:"anywhere"}}>
         <strong>{signal.replace(/^SHAD_RUBIKA_/,"")} · {model.toUpperCase()}</strong>
@@ -995,12 +1009,12 @@ function FoundationHealth() {
       </div>;
     }))}
     </div>
-    <small>Enable each overlay on the live traffic and sessions charts. These models run in a separate worker.</small>
+    <small>Enable each overlay on the live charts. These models run in a separate worker.</small>
   </section>;
 }
 
-function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
-  status: AIStatus | null; onRefresh: () => Promise<void>; eventTime:boolean; setEventTime:(v:boolean)=>void
+function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }: {
+  signalIds: string[]; status: AIStatus | null; onRefresh: () => Promise<void>; eventTime:boolean; setEventTime:(v:boolean)=>void
 }) {
   const [days, setDays] = useState("100");
   const [paired,setPaired]=useState(false);
@@ -1010,11 +1024,12 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
   const training = status?.training_control || {};
   const worker = status?.worker_control || {};
   const walkforward = status?.walkforward_control || {};
-  const replayReport = walkforward.reports?.[eventTime?"event_time":"receipt_time"];
+  const latestReplay = walkforward.reports?.[eventTime?"event_time":"receipt_time"];
+  const replayReport = signalIds.some(sid=>latestReplay?.series?.[sid]) ? latestReplay : undefined;
   const walkforwardProgress = walkforward?.progress || {};
   const progress = training?.progress || {};
   const report = status?.dual_training_report || {};
-  const seriesReports = Array.isArray(report?.series) ? report.series : [];
+  const seriesReports = Array.isArray(report?.series) ? report.series.filter(r=>signalIds.includes(r.series_id)) : [];
   const liveMetrics = status?.dual_comparison?.metrics || [];
   const workerSeries = worker?.worker?.series || status?.dual_worker?.series || {};
   const candidateStates = status?.dual_comparison?.candidate_state || [];
@@ -1024,8 +1039,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
   const batchTraining = worker?.worker?.batch_training || {};
   const liveHealth = status?.live_health || {};
   const liveSignals = liveHealth?.signals || {};
-  const healthIssues: string[] = Array.isArray(liveHealth?.problems) ? liveHealth.problems : [];
-  const signalIds = Object.keys(liveSignals);
+  const healthIssues: string[] = Array.isArray(liveHealth?.problems) ? liveHealth.problems.filter(issue=>!Object.keys(liveSignals).some(sid=>!signalIds.includes(sid) && issue.startsWith(`${sid}:`))) : [];
   const signalName = (sid:string) => sid.replace(/^SHAD_RUBIKA_/, "");
   const episodes=status?.dual_worker?.episodes??{};
   const signalEvidence = signalIds.map(sid=>({sid,signal:liveSignals[sid]??{}}));
@@ -1103,6 +1117,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
   const trainingState = isTraining ? (training.status === "stalled" ? "NO RECENT PROGRESS" : "TRAINING") : training.status === "completed" ? "TRAINING COMPLETE" : training.status === "failed" ? "TRAINING FAILED" : training.status === "stopped" || training.status === "interrupted" ? "TRAINING STOPPED" : "READY";
   return (
     <section className="ai-model-center" id="model-center" aria-label="AI model training and management">
+      <p dir="rtl">آموزش دستی و بازپخش برای سری‌های همین صفحه است. Worker و توقف کارهای در حال اجرا مشترک‌اند.</p>
       <div className="ai-center-heading">
         <div className="ai-center-title"><BrainCircuit size={19} /><div><strong>AI MODEL CENTER</strong><small>LightGBM · CatBoost · Toto · Chronos · River</small></div></div>
         <span className={`ai-state-pill ${liveHealth.overall==="healthy" ? "is-running" : ""}`}>
@@ -1111,7 +1126,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
       </div>
       <div className="ai-live-matrix" dir="rtl">
         <div><strong>آخرین وضعیت مدل‌ها · آمار باند رخداد در ۲۴ ساعت منتهی به آخرین مشاهده</strong>
-          <label><input type="checkbox" checked={paired} onChange={e=>setPaired(e.target.checked)}/> فقط زمان‌های مشترک چهار مدل در هر نمودار</label></div>
+          <label><input type="checkbox" checked={paired} onChange={e=>setPaired(e.target.checked)}/> فقط زمان‌های مشترک مدل‌های فعال در هر نمودار</label></div>
         {signalIds.map(sid=>{
           const item=episodes[sid], point=item?.latest, state=workerSeries[sid];
           const guard=state?.live_behavior?.guard;
@@ -1153,6 +1168,10 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
             const weekly = seriesReports.find(r=>r.series_id===sid)?.training_diagnostics?.feature_matrix?.weekly_missing;
             return <article key={sid}>
               <strong>{signalName(sid)}</strong>
+              {state?.status && recoveryMessages[state.status] && <div role="status">{recoveryMessages[state.status]}</div>}
+              {state?.live_behavior?.guard?.protected_current && <small>تغییر سطح هنوز تأیید نشده است. این نمونه فعلاً وارد یادگیری نمی‌شود.</small>}
+              {Object.values(diag?.river_eligibility ?? {}).includes("no_forecast") &&
+                <small>برای بعضی مدل‌ها پیش‌بینی معتبر قبلی موجود نیست. یادگیری با رسیدن نتیجهٔ یک پیش‌بینی معتبر و تأیید نمونه ادامه می‌یابد.</small>}
               <small>آخرین ورودی: <bdi>{formatIranTime(state?.latest_timestamp_ms)}</bdi> · زمان مورد انتظار: <bdi>{formatIranTime(clock?.due_ms)}</bdi></small>
               <small>بررسی منبع: <bdi>{formatIranTime(clock?.checked_ms)}</bdi> · <bdi>{clock?.state?.replace(/_/g," ") ?? state?.status ?? "—"}</bdi></small>
               <table>
@@ -1172,14 +1191,14 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
           })}
         </div>
       </section>
-      <FoundationHealth />
+      <FoundationHealth signalIds={signalIds} />
       <div className="ai-operations-grid" aria-label="Live AI operations and total performance">
         <article className="ai-operations-card" aria-label="Live AI system health">
-          <div className="ai-operations-heading"><strong>LIVE SYSTEM HEALTH</strong><span className={`ai-health-indicator ai-health-${String(liveHealth.overall || "waiting")}`}>{String(liveHealth.overall || "NO STATUS").replace(/_/g, " ").toUpperCase()}</span></div>
+          <div className="ai-operations-heading"><strong>SHARED WORKER HEALTH</strong><span className={`ai-health-indicator ai-health-${String(liveHealth.overall || "waiting")}`}>{String(liveHealth.overall || "NO STATUS").replace(/_/g, " ").toUpperCase()}</span></div>
           <small>Verified against the latest status response · refreshes every 5 seconds</small>
           <div className="ai-operations-kpis">
             <div><span>Watcher / Worker</span><b>{liveHealth.heartbeat_ok ? "HEARTBEAT OK" : liveHealth.worker_running ? "WATCHER STALE" : "STOPPED"}</b></div>
-            <div><span>Tree model artifacts</span><b>{liveHealth.ready_tree_models??"—"} / {treeEvidence.length} READY</b></div>
+            <div><span>Tree model artifacts</span><b>{treeEvidence.filter(({metrics})=>metrics.artifact_ready).length} / {treeEvidence.length} READY</b></div>
             <div><span>Last completed cycle</span><b>{formatIranTime(liveHealth.last_cycle_ms)}</b></div>
             <div><span>Source check</span><b>{String(liveHealth.watch_status || "not reported").replace(/_/g, " ")}</b></div>
             <div><span>Learning / retraining</span><b>{String(liveHealth.training_status || "not reported").replace(/_/g, " ")}</b></div>
@@ -1190,6 +1209,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
               <div className="ai-operations-signal" key={`health-${sid}`}>
                 <strong>{signalName(sid)} <span className={`ai-health-indicator ai-health-${signal.source_state === "fresh" ? "healthy" : "degraded"}`}>{String(signal.source_error ? "source error" : signal.arrival || signal.source_state || "waiting").replace(/_/g," ").toUpperCase()}</span></strong>
                 {signal.source_error && <div className="ai-operations-issues" dir="auto">{signal.source_error}</div>}
+                <small>Features: {signal.feature_count ?? "—"}</small>
                 <small>Source {formatIranTime(signal.latest_source_ms)} · age {durationOrDash(signal.source_age_ms)} · {String(signal.cycle_status || "waiting").replace(/_/g, " ")}</small>
                 <small>Forecast {Number(signal.forecast_horizon_points || 0)} / 10 · next {formatIranTime(signal.next_forecast_ms)}</small>
                 <small>River updates in last cycle {Number(signal.last_cycle_river_updates || 0)} · impulses skipped {Number(signal.last_cycle_impulses_skipped || 0)} · drift {signal.drift_detected ? "DETECTED" : "not flagged"}</small>
@@ -1219,8 +1239,8 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         </label>
         <div className="ai-action-buttons">
           {!isTraining ? (
-            <button className="ai-action primary" disabled={isBusy || isWorker || isWalkforward} onClick={() => void runAction("train", () => startAiTraining(Number(days)), "Training started for both models and both signals.")}>
-              {busy === "train" ? <LoaderCircle className="ai-spin" size={15} /> : <Play size={15} />} Train LightGBM + CatBoost
+            <button className="ai-action primary" disabled={isBusy || isWorker || isWalkforward} onClick={() => void runAction("train", () => startAiTraining(Number(days), signalIds), `Training started: ${signalIds.join(", ")}`)}>
+              {busy === "train" ? <LoaderCircle className="ai-spin" size={15} /> : <Play size={15} />} Train configured tree models
             </button>
           ) : (
             <button className="ai-action danger" disabled={isBusy} onClick={() => void runAction("stop-train", stopAiTraining, "Training stop requested.")}>
@@ -1241,7 +1261,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
       <div className="ai-training-progress">
         <div className="ai-progress-label"><span>{trainingState} · {progress.message || (isTraining ? "Preparing training…" : "No training job running")}</span><b>{isTraining ? `${pct}%` : progress.status === "completed" ? "100%" : "—"}</b></div>
         <div className="ai-progress-track"><div className="ai-progress-value" style={{ width: `${isTraining || progress.status === "completed" ? pct : 0}%` }} /></div>
-        <small>{progress.current_series || "Both signals"}{progress.current_model ? ` · ${progress.current_model}` : ""} {progress.days ? `· ${progress.days}-day history` : ""} · Elapsed {durationLabel(elapsedSeconds)} · Last update {durationLabel(progressAge)} ago</small>
+        <small>{progress.current_series || "Training job"}{progress.current_model ? ` · ${progress.current_model}` : ""} {progress.days ? `· ${progress.days}-day history` : ""} · Elapsed {durationLabel(elapsedSeconds)} · Last update {durationLabel(progressAge)} ago</small>
         {training.status === "interrupted" && <div role="alert" dir="rtl" className="ai-training-warning">
           فرایند آموزش پیش از ثبت پایان کار متوقف شده است. {isCurrentModelGeneration ?
             `نسل سازگار در دسترس: ${String(report.model_generation_id ?? "—").slice(0,12)}` :
@@ -1273,7 +1293,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
             {!isWalkforward ? (
               <button className="ai-action primary" disabled={isBusy || isTraining}
                 title={isTraining ? "Wait for batch training to finish" : "Build causal one-step historical predictions for the selected history window"}
-                onClick={() => void runAction("walkforward", () => startAiWalkForwardReplay(Number(days),eventTime), `Historical walk-forward replay started for ${days} days.`)}>
+                 onClick={() => void runAction("walkforward", () => startAiWalkForwardReplay(Number(days),eventTime,signalIds), `Historical walk-forward replay started for ${days} days.`)}>
                 {busy === "walkforward" ? <LoaderCircle className="ai-spin" size={15} /> : <Play size={15} />} Build historical accuracy
               </button>
             ) : (
@@ -1293,7 +1313,7 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
             <div className="ai-progress-value" style={{ width: `${isWalkforward || walkforwardProgress.status === "completed" ? Math.max(0, Math.min(100, Number(walkforwardProgress.percent || 0))) : 0}%` }} />
           </div>
           <small>
-            {walkforwardProgress.current_series || "Traffic + Sessions"}
+            {walkforwardProgress.current_series || "Preparing replay"}
             {walkforwardProgress.current_model ? ` · ${walkforwardProgress.current_model}` : ""}
             {walkforwardProgress.completed_segments !== undefined ? ` · ${Number(walkforwardProgress.completed_segments).toLocaleString("en-US")}/${Number(walkforwardProgress.total_segments || 0).toLocaleString("en-US")} daily segments` : ""}
             {walkforwardProgress.predicted_points !== undefined ? ` · ${Number(walkforwardProgress.predicted_points).toLocaleString("en-US")} replay points` : ""}
@@ -1310,8 +1330,9 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         </small>
         {!replayReport && !isWalkforward && <small dir="rtl">برای این روش و نسخهٔ مدل، گزارش نهایی موجود نیست. بازپخش را جداگانه با دکمهٔ Build historical accuracy آغاز کنید.</small>}
         {replayReport?.series && <div className="ai-live-matrix" dir="rtl">
-          <strong>آخرین گزارش · {replayReport.event_time?"شبیه‌سازی تاریخچه":"زمان دریافت واقعی"} · {replayReport.training_window_days} روز · {formatIranTime(replayReport.completed_at_ms)}</strong>
-          {Object.entries(replayReport.series).map(([sid,r])=><div key={sid}>
+          <strong>آخرین گزارش · {replayReport.event_time?"شبیه‌سازی تاریخچه":"زمان دریافت واقعی"}</strong>
+          {Object.entries(replayReport.series).filter(([id])=>signalIds.includes(id)).map(([sid,r])=><div key={sid}>
+            <small>{r.training_window_days ?? replayReport.training_window_days} روز · {formatIranTime(r.completed_at_ms ?? replayReport.completed_at_ms)}</small>
             <bdi>{sid.split("_").at(-1)}</bdi> · ورودی {r.source_rows} · پذیرفته‌شده {r.rows} · ویژگی کامل {r.feature_rows}
             {" · "}هدف بازپخش {r.predicted_points_in_this_run??0}
             {!eventTime && r.rejected_receipts && <small>دیررس {r.rejected_receipts.late} · نامشخص {r.rejected_receipts.unknown} · هم‌زمان یا خارج از ترتیب {r.rejected_receipts.unordered}</small>}
@@ -1345,13 +1366,14 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         {autoTraining.status === "running" && <div className="ai-auto-retrain-progress">
           <div><span>{autoTraining.message || "Refreshing batch models"} · {autoTraining.reason || "scheduled"}</span><b>{autoProgressPct}%</b></div>
           <div className="ai-progress-track"><div className="ai-progress-value" style={{ width: `${autoProgressPct}%` }} /></div>
-          <small>{autoTrainingProgress?.current_series || "Both signals"} {autoTrainingProgress?.current_model ? `· ${autoTrainingProgress.current_model}` : ""} {autoTrainingProgress?.message ? `· ${autoTrainingProgress.message}` : ""}</small>
+          <small>{autoTrainingProgress?.current_series || "Automatic training"} {autoTrainingProgress?.current_model ? `· ${autoTrainingProgress.current_model}` : ""} {autoTrainingProgress?.message ? `· ${autoTrainingProgress.message}` : ""}</small>
         </div>}
         {autoTraining.status === "failed" && <div className="ai-action-feedback is-error">{autoTraining.error || "Automatic retraining failed. Existing model files are retained if publication did not complete."}</div>}
         {autoTraining.status === "failed" && Number(autoTraining.retry_after_ms) > 0 && <small className="ai-learning-note">Automatic retry after: {formatIranTime(autoTraining.retry_after_ms)}. The previous complete model generation remains active.</small>}
         <div className="ai-learning-signal-grid">
-          {[["SHAD_RUBIKA_TRAFFIC", "TRAFFIC"], ["SHAD_RUBIKA_SESSIONS", "SESSIONS"]].map(([sid, label]) => {
+          {signalIds.map(sid => {
             const item = workerSeries[sid] || {};
+            const label = sid.endsWith("_TRAFFIC") ? "Traffic" : sid.endsWith("_SESSIONS") ? "Sessions" : sid.split("_").at(-1);
             return <div className="ai-learning-signal-card" key={sid}>
               <strong>{label}</strong>
               <div><span>Source status</span><b>{String(item.status || "waiting").replace(/_/g, " ").toUpperCase()}</b></div>
@@ -1365,10 +1387,11 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
         <div className="ai-learning-model-table-wrap">
           <table className="ai-model-table ai-learning-model-table">
             <thead><tr><th>Signal</th><th>Model</th><th>River updates · this cycle</th><th>River updates · current generation</th><th>Live settled samples · 7D</th><th>Last settled forecast</th></tr></thead>
-            <tbody>{["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"].flatMap((sid) => ["lightgbm", "catboost"].map((model) => {
+            <tbody>{signalIds.flatMap((sid) => Object.keys(liveSignals[sid]?.models ?? {}).map((model) => {
               const metric = metricItem(sid, model);
               const cycleUpdates = Number(workerSeries[sid]?.river_updates_by_model_this_cycle?.[model] || 0);
-              return <tr key={`learning-${sid}-${model}`}><td>{sid.endsWith("TRAFFIC") ? "Traffic" : "Sessions"}</td><td>{model === "lightgbm" ? "LightGBM" : "CatBoost"}</td><td>{cycleUpdates.toLocaleString("en-US")}</td><td>{riverCount(sid, model)}</td><td>{Number(metric?.n || 0).toLocaleString("en-US")}</td><td>{formatIranTime(metric?.last_settled_at_ms)}</td></tr>;
+              const label = sid.endsWith("_TRAFFIC") ? "Traffic" : sid.endsWith("_SESSIONS") ? "Sessions" : sid.split("_").at(-1);
+              return <tr key={`learning-${sid}-${model}`}><td>{label}</td><td>{model === "lightgbm" ? "LightGBM" : "CatBoost"}</td><td>{cycleUpdates.toLocaleString("en-US")}</td><td>{riverCount(sid, model)}</td><td>{Number(metric?.n || 0).toLocaleString("en-US")}</td><td>{formatIranTime(metric?.last_settled_at_ms)}</td></tr>;
             }))}</tbody>
           </table>
         </div>
@@ -1386,16 +1409,17 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
           </div>;
         })}
         <div className="ai-data-card-grid">
-          {["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"].flatMap((sid) => ["lightgbm", "catboost"].map((model) => {
+          {signalIds.flatMap((sid) => Object.keys(liveSignals[sid]?.models ?? {}).map((model) => {
             const meta = modelMeta(sid, model);
             const river = riverCard(sid, model);
             const artifact = modelArtifacts?.[sid]?.[model as "lightgbm" | "catboost"] || {};
             const riverArtifact = modelArtifacts?.[sid]?.river?.[model] || {};
             const adaptation = workerSeries[sid]?.adaptation || {};
             const active = workerSeries[sid]?.active_model === model;
+            const upperSid = sid.endsWith("_TRAFFIC") ? "TRAFFIC" : sid.endsWith("_SESSIONS") ? "SESSIONS" : sid.split("_").at(-1)?.toUpperCase() || sid;
             return <article className="ai-data-card" key={`data-card-${sid}-${model}`}>
               <div className="ai-data-card-top">
-                <div><strong>{sid.endsWith("TRAFFIC") ? "TRAFFIC" : "SESSIONS"} · {model === "lightgbm" ? "LIGHTGBM" : "CATBOOST"}</strong><small>{active ? "Selected live candidate" : "Shadow candidate"}</small></div>
+                <div><strong>{upperSid} · {model === "lightgbm" ? "LIGHTGBM" : "CATBOOST"}</strong><small>{active ? "Selected live candidate" : "Shadow candidate"}</small></div>
                 <span className={`ai-learning-pill ${artifact.exists ? "" : "is-error"}`}>{artifact.exists ? "ARTIFACT FOUND" : "ARTIFACT MISSING"}</span>
               </div>
               <div className="ai-data-card-metrics">
@@ -1427,8 +1451,8 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
       <div className="ai-model-table-wrap">
         <table className="ai-model-table">
           <thead><tr><th>Signal</th><th>Model</th><th>Offline Pinball</th><th>Live 7D Pinball</th><th>WAPE</th><th>Within ±5%</th><th>Within ±10%</th><th>River updates</th><th>Active</th></tr></thead>
-          <tbody>{["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"].flatMap((sid) => ["lightgbm", "catboost"].map((model) => (
-            <tr key={`${sid}-${model}`}><td>{sid.endsWith("TRAFFIC") ? "Traffic" : "Sessions"}</td><td>{model === "lightgbm" ? "LightGBM" : "CatBoost"}</td><td>{offlineMetric(sid, model)}</td><td>{liveMetric(sid, model)}</td><td>{livePercent(sid, model, "wape_pct")}</td><td>{livePercent(sid, model, "success_rate_5pct")}</td><td>{livePercent(sid, model, "success_rate_10pct")}</td><td>{riverCount(sid, model)}</td><td>{workerSeries[sid]?.active_model === model ? <span className="ai-active-tag">ACTIVE</span> : "—"}</td></tr>
+          <tbody>{signalIds.flatMap((sid) => Object.keys(liveSignals[sid]?.models ?? {}).map((model) => (
+            <tr key={`${sid}-${model}`}><td>{sid.endsWith("_TRAFFIC") ? "Traffic" : sid.endsWith("_SESSIONS") ? "Sessions" : sid.split("_").at(-1)}</td><td>{model === "lightgbm" ? "LightGBM" : "CatBoost"}</td><td>{offlineMetric(sid, model)}</td><td>{liveMetric(sid, model)}</td><td>{livePercent(sid, model, "wape_pct")}</td><td>{livePercent(sid, model, "success_rate_5pct")}</td><td>{livePercent(sid, model, "success_rate_10pct")}</td><td>{riverCount(sid, model)}</td><td>{workerSeries[sid]?.active_model === model ? <span className="ai-active-tag">ACTIVE</span> : "—"}</td></tr>
           )))}</tbody>
         </table>
       </div>
@@ -1437,7 +1461,11 @@ function AIModelCenter({ status, onRefresh, eventTime, setEventTime }: {
   );
 }
 
-export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | "mci-wan" | "keyhan-users" | "shad-rubika" }) {
+export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | "mci-wan" | "keyhan-users" | "shad-rubika" | "network-wan" }) {
+  const wan = dashboardType === "network-wan";
+  const monitored = wan || dashboardType === "shad-rubika";
+  const signalIds = wan ? wanSignals : shadSignals;
+  const source = wan ? "network-wan" : "shad-rubika";
   const [data, setData] = useState<DcnPayload | null>(null);
   const dataRef = useRef<DcnPayload | null>(null);
   const [limit, setLimit] = useState("180");
@@ -1517,7 +1545,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
     }
   }, [rangeHours, rangeEndMs, effectiveRangeEndMs, latestAvailableEndMs, historyOverview, data]);
 
-  const chartRangeKey = dashboardType === "shad-rubika"
+  const chartRangeKey = monitored
     ? `${rangeHours}:${rangeEndMs ?? "latest"}`
     : "live";
 
@@ -1535,13 +1563,13 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
   }, []);
 
   useEffect(() => {
-    if (dashboardType !== "shad-rubika") {
+    if (!monitored) {
       setHistoryOverview(null);
       setHistoryOverviewError("");
       return;
     }
     let active = true;
-    fetchSourceDashboardOverview(90).then((payload) => {
+    fetchSourceDashboardOverview(90, source).then((payload) => {
       if (!active) return;
       if (payload?.status === "ok" && Array.isArray(payload.series)) {
         setHistoryOverview(payload as HistoryOverview);
@@ -1571,7 +1599,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
       const rangeToMs = rangeEndMs ?? Date.now();
       const rangeFromMs = rangeToMs - rangeDurationMs;
       const result = await fetchSourceDashboard(
-        "shad-rubika",
+        source,
         Number(limit),
         rangeEndMs !== null ? rangeFromMs : undefined,
         rangeEndMs !== null ? rangeToMs : undefined,
@@ -1604,15 +1632,8 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
       let formulaV3Items: Record<string, FormulaItem> = includeShadow ? {} : formulaV3ItemsRef.current;
       if (includeShadow) formulaV3ItemsRef.current = {};
       if (Object.keys(seriesTimestamps).length) {
-        // Only Shad/Rubika Traffic and Sessions are registered Formula V3
-        // live candidates. The evaluator checks the Collector V4 raw revision
-        // first: unchanged data uses the derived cache; new telemetry triggers
-        // a fresh causal evaluation so the live model does not remain frozen.
         if (includeShadow) {
-          const shadowSeriesIds = new Set(["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"]);
-          const shadowEntries = Object.entries(seriesTimestamps).filter(([seriesId]) =>
-            shadowSeriesIds.has(seriesId),
-          );
+          const shadowEntries = Object.entries(seriesTimestamps).filter(([id]) => signalIds.includes(id));
           if (shadowEntries.length) {
             try {
               const shadowResult = await fetchFormulaV3ShadowCurves(Object.fromEntries(shadowEntries));
@@ -1646,7 +1667,8 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
           const formulaV3 = series.series_id ? formulaV3Items[series.series_id] : null;
           const ai = series.series_id ? aiItems[series.series_id] : null;
           const currentTimestamps = new Set((series.points || []).map((point) => Number(point.timestamp_ms)));
-          const isFormulaV3Series = series.series_id === "SHAD_RUBIKA_TRAFFIC" || series.series_id === "SHAD_RUBIKA_SESSIONS";
+          const sid2 = series.series_id || "";
+          const isFormulaV3Series = isMonitoredSeries(sid2);
           const formulaV3Points = includeShadow
             ? formulaV3?.points || []
             : (formulaV3?.points || []).filter((point) => currentTimestamps.has(Number(point.timestamp_ms)));
@@ -1720,16 +1742,16 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
         }
       }
     }
-  }, [limit, rangeHours, rangeEndMs,eventTime]);
+  }, [source, signalIds, limit, rangeHours, rangeEndMs,eventTime]);
 
   useEffect(() => {
     refreshCallback.current = refresh;
   }, [refresh]);
 
   const hasTransientV4ReadIssue = useMemo(() => {
-    if (dashboardType !== "shad-rubika") return false;
+    if (!monitored) return false;
     return (data?.panels || []).some((panel) => (panel.series || []).some((series) =>
-      (series.series_id === "SHAD_RUBIKA_SESSIONS" || series.series_id === "SHAD_RUBIKA_TRAFFIC") &&
+      isMonitoredSeries(series.series_id) &&
       series.status === "source_unavailable" &&
       /PermissionError|access is denied|sharing violation|unable to open database file/i.test(String(series.reason || ""))
     ));
@@ -1746,7 +1768,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
   }, [hasTransientV4ReadIssue, lastUpdatedAt, refresh]);
 
   useEffect(() => {
-    if (dashboardType !== "shad-rubika") return;
+    if (!monitored) return;
     let active = true;
     const loadAiStatus = async () => {
       try {
@@ -1768,7 +1790,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
   }, [dashboardType]);
 
   useEffect(() => {
-    if (dashboardType !== "shad-rubika") return;
+    if (!monitored) return;
     let active = true;
     let inFlight = false;
     const refreshOnlyAiCurves = async () => {
@@ -1778,7 +1800,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
       for (const panel of current.panels || []) {
         for (const series of panel.series || []) {
           const sid = String(series.series_id || "").trim();
-          if (!sid || !["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"].includes(sid) || seriesTimestamps[sid]) continue;
+          if (!sid || seriesTimestamps[sid]) continue;
           seriesTimestamps[sid] = Array.from(new Set<number>((series.points || [])
             .map((point) => Number(point.timestamp_ms))
             .filter((timestamp) => Number.isSafeInteger(timestamp) && timestamp > 0)))
@@ -1854,14 +1876,14 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
 
   useEffect(() => {
     void refresh({ includeShadow: true });
-    // Poll the two live Shad/Rubika signals every 30 seconds. Collector writes
+    // Poll the visible signals every 30 seconds. Collector writes
     // on a two-minute grid, so this detects new slots and in-place corrections
     // promptly without waiting for a full additional collection interval. The
     // Formula V3 raw-revision preflight serves cached results when unchanged.
-    const timer = dashboardType === "shad-rubika" && rangeEndMs !== null
+    const timer = monitored && rangeEndMs !== null
       ? null
       : window.setInterval(
-          () => void refresh({ includeShadow: dashboardType === "shad-rubika" }),
+          () => void refresh({ includeShadow: monitored }),
           30000,
         );
     return () => {
@@ -1879,23 +1901,27 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
   const totalSignals = data?.unique_series_count || 0;
   const shadSlotAlignment = useMemo(() => {
     const allSeries = (data?.panels || []).flatMap((panel) => panel.series || []);
-    const sessions = allSeries.find((item) => item.series_id === "SHAD_RUBIKA_SESSIONS");
-    const traffic = allSeries.find((item) => item.series_id === "SHAD_RUBIKA_TRAFFIC");
-    if (!sessions || !traffic) return null;
+    const seriesList = allSeries.filter((item) => item.points?.length);
+    if (seriesList.length < 2) return null;
+    const first = seriesList[0];
+    const second = seriesList[1];
     const slots = (item: DcnSeries) => new Set((item.points || [])
       .map(actualChartTimestamp)
       .filter((timestamp) => Number.isSafeInteger(timestamp) && timestamp > 0));
-    const sessionSlots = slots(sessions);
-    const trafficSlots = slots(traffic);
+    const firstSlots = slots(first);
+    const secondSlots = slots(second);
     let common = 0;
-    for (const slot of sessionSlots) if (trafficSlots.has(slot)) common += 1;
-    return {
-      sessions: sessionSlots.size,
-      traffic: trafficSlots.size,
-      common,
-      sessionsOnly: sessionSlots.size - common,
-      trafficOnly: trafficSlots.size - common,
-    };
+    for (const slot of firstSlots) if (secondSlots.has(slot)) common += 1;
+    const firstId = first.series_id || "";
+    const secondId = second.series_id || "";
+    const firstLabel = firstId.endsWith("_TRAFFIC") ? "Traffic" : firstId.endsWith("_SESSIONS") ? "Sessions" : firstId;
+    const secondLabel = secondId.endsWith("_TRAFFIC") ? "Traffic" : secondId.endsWith("_SESSIONS") ? "Sessions" : secondId;
+    const result: Record<string, number> = { common };
+    result[firstLabel] = firstSlots.size;
+    result[secondLabel] = secondSlots.size;
+    result[`${firstLabel}Only`] = firstSlots.size - common;
+    result[`${secondLabel}Only`] = secondSlots.size - common;
+    return result;
   }, [data?.panels]);
   const shadWindowCoverage = useMemo(() => {
     const allSeries = (data?.panels || []).flatMap((panel) => panel.series || []);
@@ -1920,20 +1946,21 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
         lastTimestamp: item.points?.length ? item.points[item.points.length - 1].timestamp_ms : null,
       };
     };
-    return {
-      sessions: summarize("SHAD_RUBIKA_SESSIONS"),
-      traffic: summarize("SHAD_RUBIKA_TRAFFIC"),
-    };
+    return Object.fromEntries(allSeries.map(item => {
+      const sid = item.series_id || "";
+      const label = sid.endsWith("_TRAFFIC") ? "traffic" : sid.endsWith("_SESSIONS") ? "sessions" : sid.toLowerCase();
+      return [label, summarize(sid)];
+    }));
   }, [data?.panels]);
 
   return (
-    <div className={"dcn-dashboard" + (dashboardType === "shad-rubika" ? " dcn-dashboard-shad-rubika" : "")}>
+    <div className={"dcn-dashboard" + (monitored ? " dcn-dashboard-shad-rubika" : "")}>
       <div className="phase-d-panel">
         <div className="dcn-panel-heading">
           <div>
-            <div className="eyebrow">{dashboardType === "mci-wan" ? "MCI WAN · SOURCE DASHBOARD REPLICA" : dashboardType === "dcn" ? "MCI DATA CENTER · SOURCE DASHBOARD REPLICA" : dashboardType === "keyhan-users" ? "KEYHAN USERS · SOURCE DASHBOARD REPLICA" : "SHAD + RUBIKA · NETWORK ANALYTICS"}</div>
-            <h2 style={{ margin: "5px 0 4px" }}>{data?.dashboard_title || (dashboardType === "mci-wan" ? "MCI-WAN Dashboard" : dashboardType === "dcn" ? "DCN Dashboard" : dashboardType === "keyhan-users" ? "Keyhan Users Dashboard" : "Shad + Rubika Dashboard")}</h2>
-            {dashboardType !== "shad-rubika" && <p className="dcn-source-note">Panel layout and signal definitions are read from {dashboardType === "mci-wan" ? "Other-Data/grafana-mci-wan.json" : dashboardType === "dcn" ? "Other-Data/grafana-mci-dcn.json" : "Other-Data/grafana-keyhan-users.json"}. Telemetry is read from the configured collector source.</p>}
+            <div className="eyebrow">{wan ? "NETWORK WAN · NETWORK ANALYTICS" : dashboardType === "mci-wan" ? "MCI WAN · SOURCE DASHBOARD REPLICA" : dashboardType === "dcn" ? "MCI DATA CENTER · SOURCE DASHBOARD REPLICA" : dashboardType === "keyhan-users" ? "KEYHAN USERS · SOURCE DASHBOARD REPLICA" : "SHAD + RUBIKA · NETWORK ANALYTICS"}</div>
+            <h2 style={{ margin: "5px 0 4px" }}>{data?.dashboard_title || (wan ? "Network WAN" : dashboardType === "mci-wan" ? "MCI-WAN Dashboard" : dashboardType === "dcn" ? "DCN Dashboard" : dashboardType === "keyhan-users" ? "Keyhan Users Dashboard" : "Shad + Rubika Dashboard")}</h2>
+            {!monitored && <p className="dcn-source-note">Panel layout and signal definitions are read from {dashboardType === "mci-wan" ? "Other-Data/grafana-mci-wan.json" : dashboardType === "dcn" ? "Other-Data/grafana-mci-dcn.json" : "Other-Data/grafana-keyhan-users.json"}. Telemetry is read from the configured collector source.</p>}
           </div>
           <Waves size={25} color="var(--blue)" />
         </div>
@@ -1943,7 +1970,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
             <input aria-label="Filter dashboard panels and signals" placeholder="Filter by panel, signal, or series ID…" value={search} onChange={(event) => setSearch(event.target.value)} />
             {search && <button type="button" onClick={()=>setSearch("")} aria-label="پاک کردن جست‌وجو">×</button>}
           </div>
-          {dashboardType === "shad-rubika" ? (
+          {monitored ? (
             <div className="shad-history-toolbar" role="group" aria-label="Historical chart navigation">
               <Clock3 size={15} />
               <select aria-label="Historical time window" value={rangeHours} onChange={(event) => setRangeHours(event.target.value)}>
@@ -1970,29 +1997,30 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
           )}
           <button type="button" onClick={() => void refresh({ includeShadow: true })} disabled={loading}><RefreshCw size={14} /> {loading ? "Refreshing…" : "Refresh"}</button>
         </div>
-        {dashboardType === "shad-rubika" && <section className="shad-overview" dir="rtl" aria-label="خلاصهٔ بازه">
+        {monitored && <section className="shad-overview" dir="rtl" aria-label="خلاصهٔ بازه">
           <div className="shad-period"><strong>{error ? "آخرین دریافت موفق" : loading ? "در حال دریافت…" : rangeEndMs===null ? "آخرین بازه" : "تاریخچه"}</strong>
             <bdi dir="ltr">{data ? `${timeLabel(positiveTimestamp(data.time_window?.from_ms) ?? effectiveRangeEndMs - Number(rangeHours)*3600000)} — ${timeLabel(positiveTimestamp(data.time_window?.to_ms) ?? effectiveRangeEndMs)}` : "—"}</bdi>
             <span>ساعت تهران · Collector V4</span>
           </div>
-          {(["traffic","sessions"] as const).map(key=>{
-            const info=shadWindowCoverage[key];
+          {Object.entries(shadWindowCoverage ?? {}).map(([key, info]) => {
+            if (!info) return null;
+            const label = key === "traffic" ? "پهنای باند" : key === "sessions" ? "تعداد سشن" : key.charAt(0).toUpperCase() + key.slice(1);
             return <div key={key} className="shad-coverage">
-              <strong>{key==="traffic"?"پهنای باند":"تعداد سشن"}</strong>
-              <span>مشاهده <bdi dir="ltr">{info?.observedSlots??"—"} / {info?.expectedSlots??"—"}</bdi></span>
-              <span>آمادهٔ Formula V3 <bdi dir="ltr">{info?.readyPoints??"—"} / {info?.requestedPoints??"—"}</bdi></span>
-              {!!info?.missingSlots && <em>{info.missingSlots} نمونهٔ غایب</em>}
+              <strong>{label}</strong>
+              <span>مشاهده <bdi dir="ltr">{info.observedSlots??"—"} / {info.expectedSlots??"—"}</bdi></span>
+              <span>آمادهٔ Formula V3 <bdi dir="ltr">{info.readyPoints??"—"} / {info.requestedPoints??"—"}</bdi></span>
+              {!!info.missingSlots && <em>{info.missingSlots} نمونهٔ غایب</em>}
             </div>;
           })}
-          <div className="shad-coverage">
-            <strong>هم‌زمانی دو نمودار</strong>
+          {!wan && <div className="shad-coverage">
+            <strong>هم‌زمانی نمودارها</strong>
             <span>بازه‌های دو دقیقه‌ای مشترک <bdi>{shadSlotAlignment?.common??"—"}</bdi></span>
-            <span>فقط ترافیک {shadSlotAlignment?.trafficOnly??"—"} · فقط سشن {shadSlotAlignment?.sessionsOnly??"—"}</span>
-          </div>
+            {Object.entries(shadSlotAlignment ?? {}).map(([key, value]) => key.endsWith("Only") && <span key={key}>{key.replace("Only", " فقط ")} {value}</span>)}
+          </div>}
           <nav className="shad-jumps" aria-label="دسترسی سریع">
             {[
               ["source-plots","نمودارهای منبع"], ["signal-analysis","تحلیل و اعتبارسنجی"],
-              ["analysis-SHAD_RUBIKA_TRAFFIC","ترافیک"], ["analysis-SHAD_RUBIKA_SESSIONS","سشن‌ها"],
+              ...signalIds.map(id=>[`analysis-${id}`, wan ? "Network WAN" : id.endsWith("_TRAFFIC") ? "ترافیک" : "سشن‌ها"]),
               ["model-center","مرکز مدل‌ها"],
             ].map(([id,title])=><button type="button" key={id}
               disabled={id==="source-plots" ? !filteredPanels.length : id.startsWith("analysis-") &&
@@ -2010,39 +2038,33 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
           {hasTransientV4ReadIssue ? " · Temporary Collector V4 file-access contention · retrying automatically" : ""}
         </p>
         <div className="dcn-summary">
-          <div className="dcn-summary-card"><span>GRAFANA PANELS</span><strong>{data?.panel_count ?? "—"}</strong><small>Shad/Rubika source layout</small></div>
-          <div className="dcn-summary-card"><span>UNIQUE SIGNALS</span><strong>{totalSignals || "—"}</strong><small>Traffic and Sessions only</small></div>
+          <div className="dcn-summary-card"><span>GRAFANA PANELS</span><strong>{data?.panel_count ?? "—"}</strong><small>{wan ? "Network WAN" : "Shad/Rubika"} source layout</small></div>
+          <div className="dcn-summary-card"><span>UNIQUE SIGNALS</span><strong>{totalSignals || "—"}</strong><small>{wan ? "Network WAN" : "Traffic and Sessions"}</small></div>
           <div className="dcn-summary-card"><span>WITH STORED DATA</span><strong>{readySignals}/{totalSignals || "—"}</strong><small>Signals with eligible telemetry</small></div>
-          {dashboardType === "shad-rubika" && (() => {
+          {monitored && (() => {
             const workerSeries = aiStatus?.dual_worker?.series || aiStatus?.worker?.series || {};
-            const reportResults = aiStatus?.dual_training_report?.series || [];
-            const trainedIds = new Set(reportResults.filter((item) => item?.status === "ready").map((item) => item.series_id));
-            const modelReady = ["SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"].every((id) => trainedIds.has(id));
-            const drift = (aiStatus?.state?.models || []).some((item) => Boolean(item.drift_detected));
-            const trafficState = workerSeries.SHAD_RUBIKA_TRAFFIC?.active_model || (modelReady ? "trained · starting worker" : "waiting");
-            const sessionsState = workerSeries.SHAD_RUBIKA_SESSIONS?.active_model || (modelReady ? "trained · starting worker" : "waiting");
-            const liveMetrics = aiStatus?.dual_comparison?.metrics || [];
-            const metricFor = (sid: string, model: string) => liveMetrics.find((m) => m.series_id === sid && m.model_key === model);
-            const trafficN = metricFor("SHAD_RUBIKA_TRAFFIC", "lightgbm")?.n || 0;
-            const sessionsN = metricFor("SHAD_RUBIKA_SESSIONS", "lightgbm")?.n || 0;
-            const score = (sid: string, model: string) => {
-              const item = metricFor(sid, model);
-              return item ? Number(item.mean_pinball_loss).toFixed(5) : "—";
-            };
-            const health = aiStatusError ? "STATUS UNAVAILABLE" : aiStatus?.live_health?.overall?.toUpperCase() ?? "CHECKING";
+            const metrics = aiStatus?.dual_comparison?.metrics ?? [];
             return <div className="dcn-summary-card"><span>AI ENGINE · LIGHTGBM + CATBOOST + RIVER</span>
-              <strong>{health}{drift ? " · DRIFT REVIEW" : ""}</strong>
-              <small>Traffic: {trafficState} · Sessions: {sessionsState} · LightGBM samples: T {trafficN} / S {sessionsN}{aiStatusError ? ` · Status: ${aiStatusError}` : ""}</small>
-              <small>7D Pinball · Traffic LGBM {score("SHAD_RUBIKA_TRAFFIC", "lightgbm")} / CatBoost {score("SHAD_RUBIKA_TRAFFIC", "catboost")} · Sessions LGBM {score("SHAD_RUBIKA_SESSIONS", "lightgbm")} / CatBoost {score("SHAD_RUBIKA_SESSIONS", "catboost")}</small></div>;
+              {aiStatusError && <strong>{aiStatusError}</strong>}
+              {signalIds.map(sid=>{
+                const state = workerSeries[sid];
+                return <div key={sid}>
+                  <strong>{wan ? "Network WAN" : sid.replace(/^SHAD_RUBIKA_/, "")}: {state?.status ?? "waiting"} · {state?.active_model ?? "—"}</strong>
+                  {metrics.filter(m=>m.series_id===sid).map(m=><small key={m.model_key}>
+                    {m.model_key} · 7D Pinball {m.mean_pinball_loss == null ? "—" : Number(m.mean_pinball_loss).toFixed(5)} · n={m.n}
+                  </small>)}
+                </div>;
+              })}
+            </div>;
           })()}
         </div>
-        {dashboardType === "shad-rubika" && (
-          <AIModelCenter status={aiStatus} eventTime={eventTime} setEventTime={setEventTime} onRefresh={async () => { const result = await fetchAiStatus(); setAiStatus(result); setAiStatusError(""); }} />
+        {monitored && (
+          <AIModelCenter signalIds={signalIds} status={aiStatus} eventTime={eventTime} setEventTime={setEventTime} onRefresh={async () => { const result = await fetchAiStatus(); setAiStatus(result); setAiStatusError(""); }} />
         )}
         <p className="dcn-source-note">
-          Registry: {data?.registry_series_count ?? "—"} Shad/Rubika signals · visible panels: {filteredPanels.length}/{data?.panel_count ?? "—"} · each source signal is read once from Collector V4 Hot/Cold SQLite.
+          Registry: {data?.registry_series_count ?? "—"} {wan ? "Network WAN" : "Shad/Rubika"} signals · visible panels: {filteredPanels.length}/{data?.panel_count ?? "—"} · each source signal is read once from Collector V4 Hot/Cold SQLite.
         </p>
-        {dashboardType === "shad-rubika" && historyOverview && (
+        {monitored && historyOverview && (
           <HistoryNavigator
             overview={historyOverview}
             selectedFromMs={effectiveRangeEndMs - Number(rangeHours) * 60 * 60 * 1000}
@@ -2050,7 +2072,7 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
             onSelectWindowEnd={(timestamp) => setRangeEndMs(timestamp >= latestAvailableEndMs - 30_000 ? null : timestamp)}
           />
         )}
-        {dashboardType === "shad-rubika" && historyOverviewError && (
+        {monitored && historyOverviewError && (
           <p className="dcn-source-note" role="status">90-day navigator unavailable · {historyOverviewError}</p>
         )}
       </div>
@@ -2061,10 +2083,10 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
               key={panel.panel_id + ":" + chartRangeKey}
               panel={panel}
               search={search}
-              onNavigateWindow={dashboardType === "shad-rubika" ? navigateShadWindow : undefined}
+              onNavigateWindow={monitored ? navigateShadWindow : undefined}
               canNavigateLater={rangeEndMs !== null}
-              windowFromMs={dashboardType === "shad-rubika" ? positiveTimestamp(data?.time_window?.from_ms) : null}
-              windowToMs={dashboardType === "shad-rubika" ? positiveTimestamp(data?.time_window?.to_ms) : null}
+              windowFromMs={monitored ? positiveTimestamp(data?.time_window?.from_ms) : null}
+              windowToMs={monitored ? positiveTimestamp(data?.time_window?.to_ms) : null}
             />
           ))}
           {filteredPanels.length === 0 && <div className="dcn-empty-chart">No panels or signals match this filter.</div>}
@@ -2080,14 +2102,14 @@ export function SourceDashboardPage({ dashboardType }: { dashboardType: "dcn" | 
         panels={filteredPanels}
         search={search}
         aiStatus={aiStatus}
-        historical={dashboardType === "shad-rubika" && rangeEndMs !== null}
+        historical={monitored && rangeEndMs !== null}
         chartRangeKey={chartRangeKey}
-        requestedWindowHours={dashboardType === "shad-rubika" ? Number(rangeHours) : undefined}
-        onRequestWindowHours={dashboardType === "shad-rubika" ? requestShadWindowHours : undefined}
-        onNavigateWindow={dashboardType === "shad-rubika" ? navigateShadWindow : undefined}
-        onReturnToLive={dashboardType === "shad-rubika" ? () => setRangeEndMs(null) : undefined}
-        windowFromMs={dashboardType === "shad-rubika" ? positiveTimestamp(data?.time_window?.from_ms) : null}
-        windowToMs={dashboardType === "shad-rubika" ? positiveTimestamp(data?.time_window?.to_ms) : null}
+        requestedWindowHours={monitored ? Number(rangeHours) : undefined}
+        onRequestWindowHours={monitored ? requestShadWindowHours : undefined}
+        onNavigateWindow={monitored ? navigateShadWindow : undefined}
+        onReturnToLive={monitored ? () => setRangeEndMs(null) : undefined}
+        windowFromMs={monitored ? positiveTimestamp(data?.time_window?.from_ms) : null}
+        windowToMs={monitored ? positiveTimestamp(data?.time_window?.to_ms) : null}
       />
     </div>
   );

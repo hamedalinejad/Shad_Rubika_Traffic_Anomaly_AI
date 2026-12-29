@@ -91,7 +91,7 @@ export async function postJson<T = unknown>(url: string, body: unknown, signal?:
 }
 
 export async function fetchSourceDashboard(
-  source: "shad-rubika",
+  source: string,
   limit = 180,
   fromMs?: number,
   toMs?: number,
@@ -104,12 +104,14 @@ export async function fetchSourceDashboard(
     qs.set("follow_latest", "1");
     qs.set("window_hours", String(options.windowHours ?? 24));
   }
-  return fetchJson("/api/source-dashboard?" + qs.toString());
+  const path = source === "network-wan" ? "/api/network-wan-dashboard" : "/api/source-dashboard";
+  return fetchJson(path + "?" + qs.toString());
 }
 
-export async function fetchSourceDashboardOverview(days = 90): Promise<HistoryOverview & {error?: string}> {
-  const qs = new URLSearchParams({ source: "shad-rubika", days: String(days) });
-  return fetchJson("/api/source-dashboard-overview?" + qs.toString());
+export async function fetchSourceDashboardOverview(days = 90, source = "shad-rubika"): Promise<HistoryOverview & {error?: string}> {
+  const qs = new URLSearchParams({ source, days: String(days) });
+  const path = source === "network-wan" ? "/api/network-wan-dashboard-overview" : "/api/source-dashboard-overview";
+  return fetchJson(path + "?" + qs.toString());
 }
 
 export async function fetchFormulaV3ShadowCurves(seriesTimestamps: Record<string, number[]>): Promise<{ items?: Record<string, FormulaItem> }> {
@@ -143,8 +145,8 @@ export async function postShutdown(): Promise<unknown> {
   return postJson("/api/system/shutdown", {});
 }
 
-export async function startAiTraining(days: number): Promise<unknown> {
-  return postJson("/api/ai/train/start", { days });
+export async function startAiTraining(days: number, seriesIds: string[]): Promise<unknown> {
+  return postJson("/api/ai/train/start", { days, series_ids: seriesIds });
 }
 
 export async function stopAiTraining(): Promise<unknown> {
@@ -159,8 +161,8 @@ export async function stopAiWorker(): Promise<unknown> {
   return postJson("/api/ai/worker/stop", {});
 }
 
-export async function startAiWalkForwardReplay(days: number, eventTime = false): Promise<unknown> {
-  return postJson("/api/ai/walkforward/start", { days, event_time:eventTime });
+export async function startAiWalkForwardReplay(days: number, eventTime: boolean, seriesIds: string[]): Promise<unknown> {
+  return postJson("/api/ai/walkforward/start", { days, event_time:eventTime, series_ids:seriesIds });
 }
 
 export async function stopAiWalkForwardReplay(): Promise<unknown> {

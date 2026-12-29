@@ -9,7 +9,7 @@ from collector_v4.baseline_source import ROOT, load_v4_registry, latest_eligible
 from ai_engine.model import train_series
 from ai_engine.state import AIStateStore
 
-from ai_engine.contracts import SERIES
+from ai_engine.contracts import SERIES as SERIES, SHAD_SERIES
 
 
 def canonical_rows(graph: dict, days: int, root: Path, *, bounded_read: bool = False) -> list[dict]:
@@ -33,13 +33,13 @@ def canonical_rows(graph: dict, days: int, root: Path, *, bounded_read: bool = F
 
 def train_all(days: int = 100, root: Path = ROOT) -> dict:
     registry = load_v4_registry(root)
-    if missing := set(SERIES) - registry.keys():
+    if missing := set(SHAD_SERIES) - registry.keys():
         raise RuntimeError(f"Collector V4 registry is missing: {sorted(missing)}")
-    data = {sid: canonical_rows(registry[sid], days, root, bounded_read=True) for sid in SERIES}
+    data = {sid: canonical_rows(registry[sid], days, root, bounded_read=True) for sid in SHAD_SERIES}
     output = root / "data" / "ai_engine"
     state = AIStateStore(output / "ai_state_v3.sqlite")
     results = []
-    for sid in SERIES:
+    for sid in SHAD_SERIES:
         own = data[sid]
         if not own:
             raise RuntimeError(f"{sid}: no eligible Collector V4 points found")

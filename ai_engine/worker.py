@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,8 @@ import numpy as np
 from collector_v4.baseline_source import ROOT, load_v4_registry
 from ai_engine.model import FEATURE_VERSION, MODEL_VERSION, STEP_MS, predict_next
 from ai_engine.state import AIStateStore
-from ai_engine.train_shadow import SERIES, canonical_rows, train_all
+from ai_engine.train_shadow import canonical_rows, train_all
+from ai_engine.contracts import SHAD_SERIES as SERIES
 from src.session_spike import compute_short_term_impulse_signal
 
 

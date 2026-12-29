@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from math import exp, nan, isfinite
 from statistics import median
 from collector_v4.grid import DAY_MS, STEP_MS as STEP
+from ai_engine.feature_schema import WEEKLY_LOOKBACK as WEEKS
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 WEEK = 7 * DAY_MS
-WEEKS = 6
 REVISION = "weekly-scaled-shape-v4"
 WEIGHTS = (.30, .24, .18, .13, .09, .06)
 

@@ -1,3 +1,4 @@
+import { isMonitoredSeries } from "./monitoredSeries";
 import "./compare.css";
 import { useReviewLayers, useEpisodeReview, useEpisodeData, referenceLabels, type Sample } from "./EpisodeReview";
 import { modelKeys, modelColors, modelNames, selectModels } from "./ModelEvidence";
@@ -654,7 +655,7 @@ export function FormulaV3AnalysisChart({
     .sort((a, b) => a.timestamp_ms - b.timestamp_ms), [series.formula_v3_frozen_points]);
   const livePoints = useMemo(() => {
     const bySlot=new Map<number,ModelPoint>();
-    const canonical=series.series_id==="SHAD_RUBIKA_SESSIONS" || series.series_id==="SHAD_RUBIKA_TRAFFIC";
+    const canonical=isMonitoredSeries(series.series_id);
     for (const point of [...(series.formula_v3_points??[])].sort((a,b)=>a.timestamp_ms-b.timestamp_ms)) {
       if (!Number.isFinite(point.timestamp_ms)) continue;
       const t=canonical ? actualChartTimestamp(point) : point.timestamp_ms;
@@ -676,8 +677,7 @@ export function FormulaV3AnalysisChart({
   const diagnostics = frozenMode
     ? series.formula_v3_frozen_meta || {}
     : (series.formula_v3_live_meta?.diagnostics as Record<string, unknown> | undefined) || {};
-  const isSessionsSeries = series.series_id === "SHAD_RUBIKA_SESSIONS";
-  const isShadRubikaSeries = isSessionsSeries || series.series_id === "SHAD_RUBIKA_TRAFFIC";
+  const monitored = isMonitoredSeries(series.series_id);
   const levelParameters = diagnostics.effective_level_parameters as Record<string, unknown> | undefined;
   const levelProfileText = levelParameters &&
     finite(levelParameters.window_hours) &&
@@ -694,11 +694,11 @@ export function FormulaV3AnalysisChart({
     const values = new Map<number, number>();
     for (const point of [...(series.points??[])].sort((a,b)=>a.timestamp_ms-b.timestamp_ms)) {
       if (!Number.isFinite(point.timestamp_ms) || !Number.isFinite(point.value)) continue;
-      values.set(isShadRubikaSeries ? actualChartTimestamp(point) : point.timestamp_ms, point.value);
+      values.set(monitored ? actualChartTimestamp(point) : point.timestamp_ms, point.value);
     }
     return values;
-  }, [series.points,isShadRubikaSeries]);
-  const sid = isShadRubikaSeries && !frozenMode ? (series.series_id ?? null) : null;
+  }, [series.points,monitored]);
+  const sid = monitored && !frozenMode ? (series.series_id ?? null) : null;
   const episodeData=useEpisodeData(sid,!!historical,liveByTime);
   const [treeSource,setTreeSource]=useState("auto");
   const aiLightgbmPoints=useMemo(()=>treeCurve(series.ai_model_points?.lightgbm,"lightgbm",episodeData.rows,treeSource),
@@ -821,13 +821,13 @@ export function FormulaV3AnalysisChart({
         time,
         value: Math.max(-8, Math.min(8, point.z as number)),
       })), fromTime, toTime),
-      spikeScore: isShadRubikaSeries
+      spikeScore: monitored
         ? withWindowWhitespace(smoothImpulseForDisplay(chartRows), fromTime, toTime)
         : withWindowWhitespace([], fromTime, toTime),
-      spikeUp: withWindowWhitespace(isShadRubikaSeries ? chartRows.filter((row) =>
+      spikeUp: withWindowWhitespace(monitored ? chartRows.filter((row) =>
         row.point.spike_detected === true && row.point.spike_direction === "UP" && finite(row.actual)
       ).map(({ actual, time }) => ({ time, value: actual as number })) : [], fromTime, toTime,false),
-      spikeDown: withWindowWhitespace(isShadRubikaSeries ? chartRows.filter((row) =>
+      spikeDown: withWindowWhitespace(monitored ? chartRows.filter((row) =>
         row.point.spike_detected === true && row.point.spike_direction === "DOWN" && finite(row.actual)
       ).map(({ actual, time }) => ({ time, value: actual as number })) : [], fromTime, toTime,false),
       zM50Upper: withWindowWhitespace(chartRows.filter((row) => finite(row.point.m50))
@@ -841,7 +841,7 @@ export function FormulaV3AnalysisChart({
       firstTime,
       lastTime,
     };
-  }, [future, chartRows, isShadRubikaSeries, windowFromMs, windowToMs]);
+  }, [future, chartRows, monitored, windowFromMs, windowToMs]);
   const canUseLogScale = useMemo(() => {
     const chartYValues = [
       // withWindowWhitespace intentionally adds time-only points at the
@@ -906,23 +906,23 @@ export function FormulaV3AnalysisChart({
   const rowsByTime = useMemo(()=>new Map(chartRows.map(row=>[row.point.timestamp_ms,row])),[chartRows]);
   const layers=useReviewLayers();
   const [focusRequested, setFocusRequested] = useState(false);
-  const eventFocus = focusRequested && isShadRubikaSeries && !frozenMode;
+  const eventFocus = focusRequested && monitored && !frozenMode;
   const [showImpulses, setShowImpulses] = useState(false);
   const [showObserved, setShowObserved] = useState(true);
-  const [showExpected, setShowExpected] = useState(!isShadRubikaSeries);
+  const [showExpected, setShowExpected] = useState(!monitored);
   const [showAiLightgbm, setShowAiLightgbm] = useState(true);
   const [showAiCatboost, setShowAiCatboost] = useState(true);
   const [showAiLightgbmLower50, setShowAiLightgbmLower50] = useState(false);
   const [showAiLightgbmUpper50, setShowAiLightgbmUpper50] = useState(false);
-  const [showAiLightgbmLower80, setShowAiLightgbmLower80] = useState(!isShadRubikaSeries);
-  const [showAiLightgbmUpper80, setShowAiLightgbmUpper80] = useState(!isShadRubikaSeries);
+  const [showAiLightgbmLower80, setShowAiLightgbmLower80] = useState(!monitored);
+  const [showAiLightgbmUpper80, setShowAiLightgbmUpper80] = useState(!monitored);
   const [showAiCatboostLower50, setShowAiCatboostLower50] = useState(false);
   const [showAiCatboostUpper50, setShowAiCatboostUpper50] = useState(false);
-  const [showAiCatboostLower80, setShowAiCatboostLower80] = useState(!isShadRubikaSeries);
-  const [showAiCatboostUpper80, setShowAiCatboostUpper80] = useState(!isShadRubikaSeries);
+  const [showAiCatboostLower80, setShowAiCatboostLower80] = useState(!monitored);
+  const [showAiCatboostUpper80, setShowAiCatboostUpper80] = useState(!monitored);
   const [show50, setShow50] = useState(false);
-  const [show80, setShow80] = useState(!isShadRubikaSeries);
-  const [showZ, setShowZ] = useState(!isShadRubikaSeries);
+  const [show80, setShow80] = useState(!monitored);
+  const [showZ, setShowZ] = useState(!monitored);
   const [preferLog, setLogScale] = useState(false);
   const logScale = preferLog && canUseLogScale;
   const [rangePreset, setRangePreset] = useState(() => requestedWindowHours ? String(requestedWindowHours * 3600000) : "fit");
@@ -1738,7 +1738,7 @@ export function FormulaV3AnalysisChart({
     const span = Math.min(maxIndex, Math.max(1, range.to - range.from));
     const atEarlierEdge = direction < 0 && range.from <= 1;
     const atLaterEdge = direction > 0 && range.to >= maxIndex - 1;
-    if ((atEarlierEdge || atLaterEdge) && onNavigateWindow && isShadRubikaSeries) {
+    if ((atEarlierEdge || atLaterEdge) && onNavigateWindow && monitored) {
       fitModeRef.current = true;
       onNavigateWindow(direction);
       return;
@@ -1802,7 +1802,7 @@ export function FormulaV3AnalysisChart({
   const requestOrApplyDuration = (durationMs: number | null) => {
     if (
       durationMs !== null &&
-      isShadRubikaSeries &&
+      monitored &&
       onRequestWindowHours
     ) {
       const requestedHours = durationMs / (60 * 60 * 1000);
@@ -2103,13 +2103,13 @@ export function FormulaV3AnalysisChart({
           <span className="formula-v3-control-label">NAVIGATE</span>
           <button type="button" onClick={() => panTime(-1)} title="Move the visible time window earlier" aria-label="Pan time window left">←</button>
           <button type="button" onClick={() => panTime(1)} title="Move the visible time window later" aria-label="Pan time window right">→</button>
-          {isShadRubikaSeries && onNavigateWindow && (
+          {monitored && onNavigateWindow && (
             <>
               <button type="button" onClick={() => onNavigateWindow(-1)} title="Load the previous data-containing source window">Earlier data</button>
               <button type="button" onClick={() => onNavigateWindow(1)} title="Load the next source window">Later data</button>
             </>
           )}
-          {isShadRubikaSeries && onReturnToLive && (
+          {monitored && onReturnToLive && (
             <button type="button" onClick={() => {
               fitModeRef.current = true;
               setRangePreset("fit");
@@ -2177,7 +2177,7 @@ export function FormulaV3AnalysisChart({
         <button type="button" aria-pressed={show80} title="Show or hide the outer empirical band" onClick={() => setShow80((value) => !value)}><i className="band80" />Formula V3 · Outer band</button>
         <button type="button" aria-pressed={showZ} title="Show or hide the lower Z-Score chart" onClick={() => setShowZ((value) => !value)}><i className="zscore" />Z-Score</button>
         {sid && <button type="button" aria-pressed={showImpulses} onClick={()=>setShowImpulses(v=>!v)}>Formula V3 · impulse markers</button>}
-        {isShadRubikaSeries && frozenMode && <span className="formula-v3-spike-legend">Up-spike / down-drop markers</span>}
+        {monitored && frozenMode && <span className="formula-v3-spike-legend">Up-spike / down-drop markers</span>}
       </div>}
 
       {review}
@@ -2224,17 +2224,17 @@ export function FormulaV3AnalysisChart({
       {showZ && (
         <>
           <div className="formula-v3-z-heading">
-            <strong>{isShadRubikaSeries ? "BASELINE Z-SCORE + SHORT-TERM IMPULSE" : "WALK-FORWARD Z-SCORE"}</strong>
+            <strong>{monitored ? "BASELINE Z-SCORE + SHORT-TERM IMPULSE" : "WALK-FORWARD Z-SCORE"}</strong>
             <span>Purple · Formula V3 Z  |  Cyan · LightGBM Z  |  Amber · CatBoost Z  |  Orange · short-term impulse</span>
           </div>
           <div className="formula-v3-z-legend" aria-label="Z-score reference limits">
             <span><i className="z-m50" /> ±m50 · calibrated 50%</span>
             <span><i className="z-m80" /> ±effective m80 · outer band</span>
-            <span><i className="z-guardrail" /> {isShadRubikaSeries ? "±3 · Baseline Z guardrail / impulse threshold" : "±3σ · guardrail only"}</span>
+            <span><i className="z-guardrail" /> {monitored ? "±3 · Baseline Z guardrail / impulse threshold" : "±3σ · guardrail only"}</span>
             <span><i className="z-center" /> 0 · expected level</span>
             <span><i style={{ background: "#0891b2" }} /> LightGBM Z</span>
             <span><i style={{ background: "#d97706" }} /> CatBoost Z</span>
-            {isShadRubikaSeries && <span><i className="z-spike" /> Short-term impulse · ±3 local threshold</span>}
+            {monitored && <span><i className="z-spike" /> Short-term impulse · ±3 local threshold</span>}
           </div>
         </>
       )}
@@ -2270,7 +2270,7 @@ export function FormulaV3AnalysisChart({
         <div><span>CATBOOST · 50% BAND</span><strong>{formatMetric(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms)?.lower_50 : null, series.unit)} — {formatMetric(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms)?.upper_50 : null, series.unit)}</strong></div>
         <div><span>CATBOOST · 80% BAND</span><strong>{formatMetric(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms)?.lower_80 : null, series.unit)} — {formatMetric(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms)?.upper_80 : null, series.unit)}</strong></div>
         <div><span>CATBOOST · Z / RIVER Δ</span><strong>{formatNumber(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms)?.z : null)}σ / {riverDeltaLabel(selected?.timestamp_ms ? aiCatboostByTime.get(selected.timestamp_ms) : undefined)}</strong></div>
-        {isShadRubikaSeries && <>
+        {monitored && <>
           <div><span>SHORT-TERM IMPULSE</span><strong>{formatNumber(selected?.spike_score)} local σ</strong></div>
           <div><span>SHORT-TERM EVENT</span><strong>{!finite(selectedActual) || selected?.spike_detected == null ? "—" : selected.spike_detected
             ? (selected.spike_direction === "UP" ? "UPWARD SPIKE" : "SUDDEN DROP")
@@ -2310,11 +2310,11 @@ export function FormulaV3AnalysisChart({
               <div><span>MEDIAN Z</span><strong>{formatNumber(zMedian)}σ</strong></div>
               <div><span>P95 ABSOLUTE Z</span><strong>{formatNumber(absZ95)}σ</strong></div>
               <div><span>OUTSIDE OUTER BAND · ABOVE / BELOW</span><strong>{outsideAbove} / {outsideBelow}</strong></div>
-              {isShadRubikaSeries && <div><span>SHORT-TERM IMPULSES · UP / DOWN</span><strong>{spikeDetectedCount} · {spikeUpCount} / {spikeDownCount}</strong><small>Past-only local impulse detector · max |score| {formatNumber(maxAbsSpikeScore)}σ</small></div>}
+              {monitored && <div><span>SHORT-TERM IMPULSES · UP / DOWN</span><strong>{spikeDetectedCount} · {spikeUpCount} / {spikeDownCount}</strong><small>Past-only local impulse detector · max |score| {formatNumber(maxAbsSpikeScore)}σ</small></div>}
             </div>
           </section>
 
-          {!frozenMode && isShadRubikaSeries && (
+          {!frozenMode && monitored && (
             <section className="formula-v3-validation" aria-label={"Walk-forward historical AI accuracy for " + series.label}>
               <div className="formula-v3-validation-heading">
                 <div>
@@ -2359,7 +2359,7 @@ export function FormulaV3AnalysisChart({
             </section>
           )}
 
-          {!frozenMode && isShadRubikaSeries && (
+          {!frozenMode && monitored && (
             <section className="formula-v3-validation" aria-label={"Persisted AI model performance for " + series.label}>
               <div className="formula-v3-validation-heading">
                 <div><strong>AI MODEL PERFORMANCE · LIVE SETTLED RECORDS</strong><span>Persistent SQLite forecast ledger · rolling 7-day statistics · refreshed after every settled observation. Only forecasts stored before their actual values are included.</span></div>
@@ -2392,7 +2392,7 @@ export function FormulaV3AnalysisChart({
 
           <section className="formula-v3-calibration-diagnostics">
             <div className="formula-v3-calibration-heading">
-              <div><strong>TRAFFIC / SESSIONS CALIBRATION DIAGNOSTICS</strong><span>Temporal slices reveal whether misses are persistent, directional, or concentrated in one part of the window</span></div>
+              <div><strong>CALIBRATION DIAGNOSTICS</strong><span>Temporal slices reveal whether misses are persistent, directional, or concentrated in one part of the window</span></div>
               <small>Read-only · no band or model adjustment</small>
             </div>
             <div className="formula-v3-calibration-grid">

@@ -14,14 +14,15 @@ import joblib
 import numpy as np
 
 from ai_engine.model import (
-    FEATURE_VERSION, MIN_TRAIN_ROWS, QUANTILES, STEP_MS,
+    FEATURE_VERSION, QUANTILES, STEP_MS,
     FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, _feature_vector, _finite_sample_quantile,
     _local_calendar, _mean_pinball_loss, build_feature_rows, feature_formula_config,
 )
+from ai_engine.graph_config import Profile, config
 
 from ai_engine.contracts import (
-    DUAL_ENGINE_VERSION as ENGINE_VERSION, DUAL_MODEL_VERSION as MODEL_VERSION,
-    FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,
+    DUAL_ENGINE_VERSION as ENGINE_VERSION, DUAL_MODEL_VERSION as MODEL_VERSION,  # noqa: F401 - public contracts
+    FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,  # noqa: F401
 )
 try:
     _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "4"))
@@ -65,15 +66,31 @@ def model_artifact_path(output: Path, series_id: str, model_key: str,
     return Path(output) / f"{series_id.lower()}_{model_key}_v4.joblib"
 
 
-def split_counts(n: int) -> tuple[int, int, int]:
+def split_counts(n: int, profile: Profile = Profile()) -> tuple[int, int, int]:
     """Reserve training rows before allocating validation/calibration and holdout."""
-    holdout = min(max(2_520, n // 10), max(500, n // 4))
-    calibration = min(max(1_440, n // 20), max(300, n // 8))
-    budget = n - MIN_TRAIN_ROWS
+    holdout = min(max(profile.holdout_slots, n // 10), max(500, n // 4))
+    calibration = min(max(profile.calibration_slots, n // 20), max(300, n // 8))
+    budget = n - profile.min_train_rows
     if budget < holdout + calibration:
         calibration = max(300, min(calibration, budget - 500))
         holdout = max(500, budget - calibration)
     return n - calibration - holdout, calibration, holdout
+
+
+def _project(X, names):
+    """Keep causal anchors and evaluation baselines outside estimator inputs."""
+    if names == FEATURE_NAMES:
+        return X
+    return X[:, [FEATURE_INDEX[n] for n in names]]
+
+
+def _fit_candidate(fit, key, X, y, progress, weights, profile):
+    names = profile.feature_names
+    fitted = fit(_project(X, names), y - _anchors(X), progress,
+                 weights=weights, params=dict(getattr(profile, key)))
+    if names == FEATURE_NAMES:
+        return fitted
+    return {"columns": names, "estimator": fitted}
 
 
 def _fit_size(train_y: np.ndarray) -> int:
@@ -107,7 +124,7 @@ def _training_weights(y: np.ndarray, timestamps: np.ndarray, context=None) -> np
     return (weights / weights.mean()).astype(np.float32)
 
 
-def _fit_lightgbm(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], None] | None = None, *, weights=None) -> dict[str, Any]:
+def _fit_lightgbm(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], None] | None = None, *, weights=None, params=None) -> dict[str, Any]:
     from lightgbm import LGBMRegressor
     import pandas as pd
 
@@ -118,7 +135,7 @@ def _fit_lightgbm(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
     fitted: dict[str, Any] = {}
     for q_index, q in enumerate(QUANTILES):
         model = LGBMRegressor(
-            **LIGHTGBM_PARAMS, alpha=float(q), n_jobs=TRAIN_THREADS,
+            **{**LIGHTGBM_PARAMS, **(params or {})}, alpha=float(q), n_jobs=TRAIN_THREADS,
         )
         callback = None
         if progress is not None:
@@ -137,19 +154,19 @@ def _fit_lightgbm(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
     return fitted
 
 
-def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], None] | None = None, *, weights=None) -> Any:
+def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], None] | None = None, *, weights=None, params=None) -> Any:
     from catboost import CatBoostRegressor
 
     alpha = ",".join(str(float(q)) for q in QUANTILES)
     model = CatBoostRegressor(
-        **CATBOOST_PARAMS, loss_function=f"MultiQuantile:alpha={alpha}",
+        **{**CATBOOST_PARAMS, **(params or {})}, loss_function=f"MultiQuantile:alpha={alpha}",
         thread_count=TRAIN_THREADS,
     )
     callbacks = []
     if progress is not None:
         class _ProgressCallback:
             def after_iteration(self, info):
-                total = int(CATBOOST_PARAMS["iterations"])
+                total = int((params or {}).get("iterations", CATBOOST_PARAMS["iterations"]))
                 current = int(info.iteration)
                 if current == total or current % 10 == 0:
                     progress(current, total)
@@ -170,6 +187,10 @@ def _anchors(X: np.ndarray) -> np.ndarray:
 
 def predict_quantiles(model_key: str, models: Any, X: np.ndarray,
                       diagnostics: dict[str, Any] | None = None) -> dict[float, np.ndarray]:
+    anchors = _anchors(X)
+    if isinstance(models, dict) and "estimator" in models:
+        X = _project(X, models["columns"])
+        models = models["estimator"]
     if model_key == "lightgbm":
         import pandas as pd
         frame = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
@@ -195,7 +216,7 @@ def predict_quantiles(model_key: str, models: Any, X: np.ndarray,
         })
     # Both tree families fit deviations around a causal, robust local anchor.
     # Restore log levels here for every caller, including replay and River.
-    matrix = matrix + _anchors(X)[:, None].astype(np.float64)
+    matrix = matrix + anchors[:, None].astype(np.float64)
     if diagnostics is not None:
         diagnostics["clipped_values"] = int(np.sum(matrix < 0))
     np.maximum(matrix, 0., out=matrix)
@@ -410,24 +431,27 @@ def _metrics(actual: np.ndarray, predictions: dict[float, np.ndarray],
 def _feature_importance_summary(model_key: str, model: Any) -> dict[str, Any]:
     """Return within-model feature importance; values are not compared across libraries."""
     try:
+        names = FEATURE_NAMES
+        if isinstance(model, dict) and "estimator" in model:
+            names, model = model["columns"], model["estimator"]
         if model_key == "lightgbm":
-            importance = np.zeros(len(FEATURE_NAMES), dtype=np.float64)
+            importance = np.zeros(len(names), dtype=np.float64)
             for quantile_model in model.values():
                 importance += np.asarray(quantile_model.booster_.feature_importance(importance_type="gain"), dtype=np.float64)
             method = "sum_lightgbm_gain_across_quantiles"
         else:
             importance = np.asarray(model.get_feature_importance(type="FeatureImportance"), dtype=np.float64)
             method = "catboost_feature_importance"
-        if importance.size != len(FEATURE_NAMES):
+        if importance.size != len(names):
             return {"status": "unavailable", "reason": "feature_count_mismatch", "returned_count": int(importance.size)}
         total = float(np.sum(np.maximum(importance, 0.0)))
         normalized = importance / total * 100.0 if total > 0 else np.zeros_like(importance)
         order = np.argsort(normalized)[::-1]
-        top = [{"feature": FEATURE_NAMES[int(index)], "importance_pct": round(float(normalized[index]), 4)}
+        top = [{"feature": names[int(index)], "importance_pct": round(float(normalized[index]), 4)}
                for index in order[:15] if normalized[index] > 0]
         group_share = {}
         for group, (start, stop) in FEATURE_GROUPS.items():
-            group_share[group] = round(float(np.sum(normalized[start:stop])), 4)
+            group_share[group] = round(float(sum(normalized[i] for i, n in enumerate(names) if start <= FEATURE_INDEX[n] < stop)), 4)
         return {
             "status": "ok", "method": method, "top_features": top,
             "zero_importance_features": int(np.sum(importance <= 0)),
@@ -437,12 +461,13 @@ def _feature_importance_summary(model_key: str, model: Any) -> dict[str, Any]:
         return {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"[:160]}
 
 
-def _weekly_missing(X, targets, source):
+def _weekly_missing(X, targets, source, names=FEATURE_NAMES):
     """Partition missing exact lags by timestamp, without guessing why a point was rejected."""
     from ai_engine.model import WEEK_SLOTS
     start, stop = FEATURE_GROUPS["exact_weekly_lags"]
-    missing = ~np.isfinite(X[:, start:stop])
-    required = np.asarray(targets)[:, None] - np.arange(1, stop-start+1)*WEEK_SLOTS*STEP_MS
+    columns = [i for i in range(start, stop) if FEATURE_NAMES[i] in names]
+    missing = ~np.isfinite(X[:, columns])
+    required = np.asarray(targets)[:, None] - (np.asarray(columns)-start+1)*WEEK_SLOTS*STEP_MS
     warm = required < source[0]
     absent = missing & ~warm & ~np.isin(required, source)
     eligible = int((~warm).sum())
@@ -452,14 +477,14 @@ def _weekly_missing(X, targets, source):
                 if eligible else None)
 
 
-def _feature_matrix_diagnostics(X: np.ndarray, y: np.ndarray) -> dict[str, Any]:
+def _feature_matrix_diagnostics(X: np.ndarray, y: np.ndarray, names=FEATURE_NAMES) -> dict[str, Any]:
     """Compact but rich diagnostics for feature availability, scale and target association."""
-    X = np.asarray(X, dtype=np.float64)
+    X = np.asarray(_project(X, names), dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     missing = ~np.isfinite(X)
     per_feature: dict[str, Any] = {}
     correlations: list[tuple[float, str, float, int]] = []
-    for index in range(min(X.shape[1], len(FEATURE_NAMES))):
+    for index, feature in enumerate(names):
         column = X[:, index]
         mask = np.isfinite(column) & np.isfinite(y)
         values = column[mask]
@@ -480,17 +505,17 @@ def _feature_matrix_diagnostics(X: np.ndarray, y: np.ndarray) -> dict[str, Any]:
             if len(values) >= 20 and std > 1e-12 and float(np.std(y[mask])) > 1e-12:
                 corr = float(np.corrcoef(values, y[mask])[0, 1])
                 if math.isfinite(corr):
-                    correlations.append((abs(corr), FEATURE_NAMES[index], corr, len(values)))
-        per_feature[FEATURE_NAMES[index]] = item
+                    correlations.append((abs(corr), feature, corr, len(values)))
+        per_feature[feature] = item
     groups = {}
     for name, (start, stop) in FEATURE_GROUPS.items():
-        block = X[:, start:stop]
+        indices = [i for i, n in enumerate(names) if start <= FEATURE_INDEX[n] < stop]
+        block = X[:, indices]
         groups[name] = {
-            "columns": int(stop - start),
+            "columns": len(indices),
             "missing_pct": round(float(np.mean(~np.isfinite(block)) * 100), 3) if block.size else None,
             "columns_with_missing": int(np.sum(np.any(~np.isfinite(block), axis=0))) if block.size else 0,
-            "constant_columns": int(sum(bool(per_feature.get(FEATURE_NAMES[i], {}).get("constant"))
-                                         for i in range(start, min(stop, len(FEATURE_NAMES))))),
+            "constant_columns": sum(bool(per_feature[names[i]].get("constant")) for i in indices),
         }
     finite_y = y[np.isfinite(y)]
     target_stats = {}
@@ -524,6 +549,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                      output: Path,
                      progress_callback: Callable[..., None] | None = None,
                      model_generation_id: str | None = None) -> dict[str, Any]:
+    profile = config.profile(series_id)
     generation_id = str(model_generation_id or uuid.uuid4().hex)
     training_started = time.perf_counter()
     feature_started = time.perf_counter()
@@ -545,11 +571,11 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
 
     # Strict chronological split shared by both algorithms: train -> validation ->
     # conformal calibration -> untouched final holdout.
-    calibration_start, _, holdout_n = split_counts(len(y))
+    calibration_start, _, holdout_n = split_counts(len(y), profile)
     test_start = len(y) - holdout_n
-    if calibration_start < MIN_TRAIN_ROWS:
+    if calibration_start < profile.min_train_rows:
         raise ValueError(
-            f"{series_id}: need {MIN_TRAIN_ROWS + 300 + 500} eligible targets including validation, "
+            f"{series_id}: need {profile.min_train_rows + 300 + 500} eligible targets including validation, "
             f"calibration and holdout; got {len(y)} of {possible_targets} observed targets "
             f"({skipped} lack 61 consecutive inputs)"
         )
@@ -571,14 +597,16 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     shifted = size < len(train_y)
     weights = _training_weights(train_y[-size:], target_ts[calibration_start-size:calibration_start], context)
     for model_key, fit_model in (("lightgbm", _fit_lightgbm), ("catboost", _fit_catboost)):
+        if model_key not in profile.tree_models:
+            continue
         fit_started = time.perf_counter()
         if progress_callback:
             progress_callback(model_key, "started", 0, 1)
         def iteration_progress(current: int, total: int, key: str = model_key) -> None:
             if progress_callback:
                 progress_callback(key, "progress", current, total)
-        models_by_key[model_key] = fit_model(train_X[-size:], train_y[-size:]-_anchors(train_X[-size:]), iteration_progress,
-                                              weights=weights)
+        models_by_key[model_key] = _fit_candidate(
+            fit_model, model_key, train_X[-size:], train_y[-size:], iteration_progress, weights, profile)
         model_fit_seconds[model_key] = round(time.perf_counter() - fit_started, 3)
         if progress_callback:
             progress_callback(model_key, "completed", 1, 1)
@@ -586,7 +614,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     results: dict[str, Any] = {}
     holdout_predictions: dict[str, list[dict[str, Any]]] = {}
     selection_losses: dict[str, float] = {}
-    for key in MODEL_KEYS:
+    for key in profile.tree_models:
         model = models_by_key[key]
         quantile_crossing: dict[str, Any] = {}
         validation_crossing: dict[str, Any] = {}
@@ -607,7 +635,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 except Exception as exc:
                     decision = "replace_invalid"
                     print("Incumbent unavailable",series_id,key,type(exc).__name__,flush=True)
-        if (prior and prior.get("feature_version")==FEATURE_VERSION and prior.get("model_version")==MODEL_VERSION
+        if (prior and profile.matches(prior) and prior.get("feature_version")==FEATURE_VERSION and prior.get("model_version")==MODEL_VERSION
                 and prior.get("series_id")==series_id and prior.get("model_key")==key):
             # Only compare on targets after the incumbent's selection window.
             cutoff = prior.get("comparison_end_ms", prior.get("selection_end_ms",prior.get("validation_end_timestamp_ms",0)))
@@ -698,16 +726,16 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             })
         holdout_predictions[key] = replay_rows
         payload = {
-            "model_key": key, "models": model, "model_version": MODEL_VERSION,
+            "model_key": key, "models": model, "profile_id": profile.fingerprint, "model_version": MODEL_VERSION,
             "feature_version": FEATURE_VERSION, "series_id": series_id,
             "model_generation_id": generation_id,
             "quantiles": list(QUANTILES), "pad50_log": pad50, "pad80_log": pad80,
             "training_config": {
                 "weights": "normalized (0.4 + 0.6 * 2^(-age_days/28)) times adaptive state weight at fitting cutoff",
-                "lightgbm": {**LIGHTGBM_PARAMS, "alpha": "per_quantile", "n_jobs": TRAIN_THREADS},
-                "catboost": {**CATBOOST_PARAMS, "loss_function": "MultiQuantile", "thread_count": TRAIN_THREADS},
+                "lightgbm": {**LIGHTGBM_PARAMS, **dict(profile.lightgbm), "alpha": "per_quantile", "n_jobs": TRAIN_THREADS},
+                "catboost": {**CATBOOST_PARAMS, **dict(profile.catboost), "loss_function": "MultiQuantile", "thread_count": TRAIN_THREADS},
                 "train_threads": TRAIN_THREADS, "quantiles": list(QUANTILES),
-                "feature_formula": feature_formula_config(),
+                "feature_formula": feature_formula_config(profile.feature_names),
             },
             "trained_at_ms": int(time.time() * 1000),
             "training_cutoff_timestamp_ms": int(target_ts[calibration_start - 1]),
@@ -742,7 +770,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         residual = calibration_y-cal_q[.50]
         residual[np.array([int(t) in context.blocked and context.label(int(t), int(seed_ts[-1])) != "EXPECTED_TREND"
                            for t in seed_ts],dtype=bool)] = np.nan
-        payload["river_gain"] = seed(seed_path,calibration_X,residual,seed_ts)
+        payload["river_gain"] = seed(seed_path, _project(calibration_X, profile.feature_names), residual, seed_ts)
         model_path = output / f"{series_id.lower()}_{key}_v4.joblib"
         fd, tmp_name = tempfile.mkstemp(prefix=f".{model_path.name}.", suffix=".tmp", dir=output)
         os.close(fd)
@@ -767,9 +795,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 "policy": "count residual crossings, restore anchor, clip at zero, recount before ascending sort",
             },
             "feature_importance": _feature_importance_summary(key, model),
-            "model_parameters": ({**LIGHTGBM_PARAMS, "n_jobs": TRAIN_THREADS, "quantile_models": len(QUANTILES)}
+            "model_parameters": ({**LIGHTGBM_PARAMS, **dict(profile.lightgbm), "n_jobs": TRAIN_THREADS, "quantile_models": len(QUANTILES)}
                                  if key == "lightgbm" else
-                                 {**CATBOOST_PARAMS, "thread_count": TRAIN_THREADS, "loss_function": "MultiQuantile"}),
+                                 {**CATBOOST_PARAMS, **dict(profile.catboost), "thread_count": TRAIN_THREADS, "loss_function": "MultiQuantile"}),
             "model_generation_id": generation_id,
             "training_cutoff_timestamp_ms": payload["training_cutoff_timestamp_ms"],
             "training_start_timestamp_ms": payload["training_start_timestamp_ms"],
@@ -795,13 +823,14 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
 
     # Candidate selection uses a dedicated earlier validation slice. The final
     # chronological holdout remains untouched for final out-of-sample reporting.
-    winner = min(MODEL_KEYS, key=lambda key: selection_losses[key])
-    holdout_losses = {key: results[key]["metrics"]["mean_pinball_loss"] for key in MODEL_KEYS}
+    winner = min(profile.tree_models, key=lambda key: selection_losses[key])
+    holdout_losses = {key: results[key]["metrics"]["mean_pinball_loss"] for key in profile.tree_models}
     holdout_best = min(holdout_losses.values())
     leaders = [key for key, loss in holdout_losses.items() if loss == holdout_best]
     return {
         "series_id": series_id, "status": "ready", "model_version": MODEL_VERSION,
         "feature_version": FEATURE_VERSION, "model_generation_id": generation_id,
+        "profile_id": profile.fingerprint, "feature_names": list(profile.feature_names),
         "source_rows": len(timestamps_ms),
         "source_start_timestamp_ms": int(timestamps_ms[0]) if timestamps_ms else None,
         "source_end_timestamp_ms": int(timestamps_ms[-1]) if timestamps_ms else None,
@@ -815,8 +844,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "feature_preparation_seconds": round(feature_elapsed_seconds, 3),
             "model_fit_seconds": model_fit_seconds,
             "total_series_training_seconds": round(time.perf_counter() - training_started, 3),
-            "feature_matrix": {**_feature_matrix_diagnostics(X, y),
-                               "weekly_missing": _weekly_missing(X, target_ts, timestamps_ms)},
+            "feature_matrix": {**_feature_matrix_diagnostics(X, y, profile.feature_names),
+                               "weekly_missing": _weekly_missing(X, target_ts, timestamps_ms, profile.feature_names)},
             "split": {
                 "train_rows": int(len(train_y)), "validation_rows": int(len(validation_y)),
                 "calibration_rows": int(len(calibration_y)), "holdout_rows": int(len(test_y)),
@@ -824,12 +853,12 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 "validation_pct": round(len(validation_y) / len(y) * 100, 3),
                 "calibration_pct": round(len(calibration_y) / len(y) * 100, 3),
                 "holdout_pct": round(len(test_y) / len(y) * 100, 3),
-                "holdout_formula": "min(max(2520, floor(n*0.10)), max(500, floor(n/4)))",
-                "calibration_formula": "min(max(1440, floor(n*0.05)), max(300, floor(n/8)))",
-                "small_window_policy": "Reserve 2500 fit rows; reduce holdout to 500 before reducing combined validation/calibration to 300.",
+                "holdout_formula": f"min(max({profile.holdout_slots}, floor(n*0.10)), max(500, floor(n/4)))",
+                "calibration_formula": f"min(max({profile.calibration_slots}, floor(n*0.05)), max(300, floor(n/8)))",
+                "small_window_policy": f"Reserve {profile.min_train_rows} fit rows; reduce holdout to 500 before reducing combined validation/calibration to 300.",
                 "validation_policy": "first_half_of_reserved_calibration_window",
             },
-            "feature_formula": feature_formula_config(),
+            "feature_formula": feature_formula_config(profile.feature_names),
         },
         "winner_by_selection_pinball": winner,
         "winner_by_holdout_pinball": leaders[0] if len(leaders) == 1 else None,
@@ -870,12 +899,13 @@ def fit_walkforward_snapshot(
         len(X) == len(y) == len(target_ts)
     ):
         raise ValueError(f"{series_id}: invalid walk-forward feature arrays")
-    if len(y) < MIN_TRAIN_ROWS:
-        raise ValueError(f"{series_id}: need at least {MIN_TRAIN_ROWS} feature rows; got {len(y)}")
+    profile = config.profile(series_id)
+    if len(y) < profile.min_train_rows:
+        raise ValueError(f"{series_id}: need at least {profile.min_train_rows} feature rows; got {len(y)}")
 
-    calibration_start, _, holdout_n = split_counts(len(y))
+    calibration_start, _, holdout_n = split_counts(len(y), profile)
     test_start = len(y) - holdout_n
-    if calibration_start < MIN_TRAIN_ROWS or test_start <= calibration_start:
+    if calibration_start < profile.min_train_rows or test_start <= calibration_start:
         raise ValueError(
             f"{series_id}: insufficient past-only train/calibration/holdout rows "
             f"(train={calibration_start}, calibration={test_start - calibration_start}, holdout={holdout_n})"
@@ -891,6 +921,8 @@ def fit_walkforward_snapshot(
         weights *= np.where(np.isin(target_ts[:calibration_start], list(legacy_guard)), .02, 1.)
     fitted: dict[str, dict[str, Any]] = {}
     for model_key, fit_model in (("lightgbm", _fit_lightgbm), ("catboost", _fit_catboost)):
+        if model_key not in profile.tree_models:
+            continue
         if progress_callback:
             progress_callback(model_key, "started", 0, 1)
 
@@ -898,7 +930,8 @@ def fit_walkforward_snapshot(
             if progress_callback:
                 progress_callback(key, "progress", current, total)
 
-        models = fit_model(train_X, train_y-_anchors(train_X), iteration_progress, weights=weights)
+        models = _fit_candidate(fit_model, model_key, train_X, train_y, iteration_progress, weights,
+                                Profile() if legacy_guard is not None else profile)
         calibration_q = predict_quantiles(model_key, models, calibration_X)
         score50 = np.maximum.reduce((
             calibration_q[0.25] - calibration_y,
@@ -965,9 +998,11 @@ def live_feature_dict(timestamps_ms: list[int], values: list[float],
             for i, v in enumerate(vector)}
 
 
-def river_feature_dict(model_features: dict[str, float]) -> dict[str, float]:
+def river_feature_dict(model_features: dict[str, float], names=FEATURE_NAMES) -> dict[str, float]:
     """Create finite, explicit missingness features for River and JSON persistence."""
     result: dict[str, float] = {}
+    if names != FEATURE_NAMES:
+        model_features = {f"f{i}": model_features[f"f{FEATURE_INDEX[n]}"] for i, n in enumerate(names)}
     for key, raw in model_features.items():
         value = float(raw)
         missing = not math.isfinite(value)

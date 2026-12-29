@@ -6,10 +6,11 @@ import "./App.css";
 import { NetworkMonitor } from "./NetworkMonitor";
 
 const ShadRubikaDashboardPage = lazy(async () => ({ default: (await import("./ShadRubikaDashboardPage")).ShadRubikaDashboardPage }));
+const NetworkWanDashboardPage = lazy(async () => ({ default: (await import("./NetworkWanDashboardPage")).NetworkWanDashboardPage }));
 const HistorySyncPage = lazy(async () => ({ default: (await import("./HistorySyncPage")).HistorySyncPage }));
 
 export default function App() {
-  const [activePage, setActivePage] = useState<"monitor" | "dashboard" | "history">("monitor");
+  const [activePage, setActivePage] = useState<"monitor" | "dashboard" | "network-wan" | "history">("monitor");
   const [shutdownPending, setShutdownPending] = useState(false);
   const [shutdownMessage, setShutdownMessage] = useState("");
   useEffect(() => { document.title = "Shad / Rubika Intelligence"; }, []);
@@ -43,6 +44,11 @@ export default function App() {
             <span className="nav-icon"><Waves size={18} strokeWidth={1.9} /></span>
             <span className="nav-copy"><strong>Shad / Rubika</strong><small>Live telemetry · Formula V3 · AI Shadow</small></span>
             <span className="nav-index">01</span>
+          </button>
+          <button type="button" className={"nav-item" + (activePage === "network-wan" ? " active" : "")} aria-current={activePage === "network-wan" ? "page" : undefined} onClick={() => setActivePage("network-wan")}>
+            <span className="nav-icon"><Activity size={18} strokeWidth={1.9} /></span>
+            <span className="nav-copy"><strong>Network Wan</strong><small>WAN telemetry · source dashboard</small></span>
+            <span className="nav-index">03</span>
           </button>
           <button type="button" className={"nav-item" + (activePage === "history" ? " active" : "")} aria-current={activePage === "history" ? "page" : undefined} onClick={() => setActivePage("history")}>
             <span className="nav-icon"><Database size={18} strokeWidth={1.9} /></span>
@@ -85,8 +91,13 @@ export default function App() {
             <div className="page-heading-copy"><div className="eyebrow">SHAD / RUBIKA · TRAFFIC OPERATIONS</div><h1>Shad / Rubika Dashboard</h1><p>Live traffic, sessions, historical baseline and AI prediction comparison.</p></div>
             <div className="page-heading-meta"><span className="meta-label">ENGINE</span><strong>V4 + AI</strong></div>
           </section>}
+          {activePage === "network-wan" && <section className="page-heading">
+            <div className="page-heading-icon"><Activity size={22} /></div>
+            <div className="page-heading-copy"><div className="eyebrow">NETWORK WAN · TRAFFIC OPERATIONS</div><h1>Network WAN Dashboard</h1><p>Live WAN traffic, historical baseline and AI prediction comparison.</p></div>
+            <div className="page-heading-meta"><span className="meta-label">ENGINE</span><strong>V4 + AI</strong></div>
+          </section>}
           <Suspense fallback={<div role="status">Loading…</div>}>
-            {activePage === "dashboard" ? <div className="page-view"><ShadRubikaDashboardPage /></div> : <div className="page-view"><HistorySyncPage /></div>}
+            {activePage === "dashboard" ? <div className="page-view"><ShadRubikaDashboardPage /></div> : activePage === "network-wan" ? <div className="page-view"><NetworkWanDashboardPage /></div> : <div className="page-view"><HistorySyncPage /></div>}
           </Suspense>
           <footer className="page-footer"><span>TRAFFICWATCH <i /> SHAD / RUBIKA</span><span>COLLECTOR V4 · FORMULA V3 · AI SHADOW</span></footer>
         </div>

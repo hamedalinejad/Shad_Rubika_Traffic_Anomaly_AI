@@ -85,6 +85,7 @@ type Worker = { status?: string; series?: Record<string, Signal>; auto_training?
   episodes?: Record<string,{latest?:Sample;day?:{models:DayScores;paired:DayScores};unavailable?:string[];error?:string;observed_slots?:number}> };
 type ReplayReport = {status?:string; event_time?:boolean; completed_at_ms?:number; training_window_days?:number; series?:Record<string,{
   status:string; source_rows:number; rows:number; feature_rows:number; reason?:string;
+  completed_at_ms?:number; training_window_days?:number;
   warm_until_ms?:number; first_prediction_ms?:number; last_prediction_ms?:number; segments_reused?:number; segments?:number;
   rejected_receipts?:Stats; predicted_points_in_this_run?:number;
   paired_comparison?:Record<string,{n:number;eligible:number;wape_pct:Stats}>;
@@ -111,7 +112,7 @@ export type AIStatus = {
     schedule_driver?: {signal:string; model:string};
     signals?: Record<string, {
       models?: Record<string, Stats>; source_state?: string; latest_source_ms?: number;
-      arrival?:string; source_error?:string;
+      arrival?:string; source_error?:string; feature_count?: number;
       source_age_ms?: number; cycle_status?: string; forecast_horizon_points?: number;
       next_forecast_ms?: number; last_cycle_river_updates?: number; last_cycle_impulses_skipped?: number;
       drift_detected?: boolean;

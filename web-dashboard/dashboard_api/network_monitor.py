@@ -19,7 +19,7 @@ from ai_engine.episodes import analyze
 from ai_engine.band_evidence import revision
 from collector_v4.grid import canonical_rows_by_time, is_current, timing
 from ai_engine.durable import read_head
-from ai_engine.contracts import TREE_MODELS, FOUNDATION_MODELS
+from ai_engine.graph_config import config as graph_config
 
 _CACHE: OrderedDict = OrderedDict()
 _LOCKS = {sid: Lock() for sid in SERIES}
@@ -46,14 +46,14 @@ def _live_status(root, sid, now, latest, lag, grace):
     errors = dict(signal.get("model_errors") or {})
     heartbeat = worker.get("heartbeat_timestamp_ms") or worker.get("timestamp_ms") or 0
     aligned = latest is not None and signal.get("latest_timestamp_ms") == latest
-    for key in TREE_MODELS:
+    for key in graph_config.profile(sid).tree_models:
         if worker.get("source_watch_status") == "stopped" or now - heartbeat >= 60_000:
             errors.setdefault(key, "وضعیت تازه از Worker دریافت نشده است")
         elif signal.get("status") not in ("ready", "partial"):
             errors.setdefault(key, signal.get("reason") or signal.get("status") or worker.get("status") or "waiting")
         elif not aligned:
             errors.setdefault(key, "در انتظار پردازش آخرین مشاهده")
-    for key in FOUNDATION_MODELS:
+    for key in graph_config.profile(sid).foundation_models:
         head = read_head(root / "data/foundation" / sid / key)
         if head.get("status") != "ready":
             errors[key] = str(head.get("error") or head.get("status") or "وضعیت مدل در دسترس نیست")[:180]

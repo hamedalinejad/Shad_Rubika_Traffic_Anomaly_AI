@@ -32,6 +32,7 @@ def main() -> int:
     parser.add_argument("--days", type=int, required=True)
     parser.add_argument("--root", required=True)
     parser.add_argument("--progress-file", required=True)
+    parser.add_argument("--series", action="append")
     args = parser.parse_args()
     progress = Path(args.progress_file).resolve()
     root = Path(args.root).resolve()
@@ -48,7 +49,7 @@ def main() -> int:
         from ai_engine.dual_train import train_all
         write_progress(progress, status="running", phase="modules_loaded", percent=2,
                        days=args.days, message="AI modules loaded; validating Collector V4 history")
-        report = train_all(args.days, root, progress)
+        report = train_all(args.days, root, progress, series_ids=args.series)
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
         print(f"[AI Training] Completed in {time.time() - started:.1f}s", flush=True)
         return 0

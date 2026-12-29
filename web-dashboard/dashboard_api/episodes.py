@@ -6,9 +6,11 @@ import time
 from ai_engine.band_evidence import revision
 from ai_engine.episodes import analyze, DAY, STEP, LOOKBACK, WARM
 from collector_v4.baseline_source import load_v4_registry, read_graph_points, read_graph_revision_token
-from collector_v4.grid import canonical_rows_by_time, canonical_slot, is_current
+from collector_v4.grid import canonical_slot, is_current
 
-_locks = {s:Lock() for s in ('SHAD_RUBIKA_TRAFFIC','SHAD_RUBIKA_SESSIONS')}
+from ai_engine.contracts import SERIES
+
+_locks = {s: Lock() for s in SERIES}
 _cache = {}
 
 

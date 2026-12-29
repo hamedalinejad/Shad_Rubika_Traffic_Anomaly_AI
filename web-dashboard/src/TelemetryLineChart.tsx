@@ -1,3 +1,4 @@
+import { isMonitoredSeries } from "./monitoredSeries";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createChart, LineSeries, LineStyle, PriceScaleMode, type MouseEventParams, type IChartApi, type Time } from "lightweight-charts";
 import { changeLabel, MomentCard, useChartInspector, type DetailRow } from "./ChartInspector";
@@ -188,7 +189,7 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
     const metric = (v?:number|null)=>fmt(v??undefined,item.unit);
     rows.push({label:item.label,color:item.color,value:metric(point?.value)});
     if(point?.sourceTime!=null && point.sourceTime!==time) rows.push({label:"زمان منبع",value:sourceClock.format(point.sourceTime)});
-    if(item.key.startsWith("SHAD_RUBIKA_") && point) rows.push({label:"تغییر دو دقیقه‌ای",value:changeLabel(point.value,actual.get(time-120000)?.value)});
+    if(isMonitoredSeries(item.key) && point) rows.push({label:"تغییر دو دقیقه‌ای",value:changeLabel(point.value,actual.get(time-120000)?.value)});
     if(!ref || !baselineVisible) continue;
     rows.push({label:"مبنا",value:metric(ref.value),color:"#c026d3"});
     if(point) rows.push({label:"اختلاف واقعی با مبنا",value:changeLabel(point.value,ref.value)});

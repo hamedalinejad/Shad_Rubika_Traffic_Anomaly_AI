@@ -835,8 +835,9 @@ def build_live_formula_v3_shadow(
                 frame = frame.sort_values("baseline_slot_timestamp_ms").reset_index(drop=True)
                 model, metadata = build_formula_v3_walk_forward(frame, config=formula_cfg)
                 diagnostics = dict(metadata.get("diagnostics") or {})
-                if series_id in {"SHAD_RUBIKA_SESSIONS", "SHAD_RUBIKA_TRAFFIC"}:
-                    # Add an independent, causal short-term impulse signal to both Shad/Rubika series.
+                from ai_engine.contracts import SERIES
+                if series_id in SERIES:
+                    # Add an independent, causal short-term impulse signal.
                     # It never changes Base, Level, Sigma, Expected, calibrated bands,
                     # READY status, or the original historical Z-Score.
                     spike_signal = compute_short_term_impulse_signal(

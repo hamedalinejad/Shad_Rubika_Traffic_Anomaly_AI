@@ -3,13 +3,12 @@ from contextlib import closing
 import sqlite3
 import math
 import time
-import json
 from urllib.parse import parse_qs
 from collector_v4.grid import STEP_MS, DAY_MS, is_current
 from collector_v4.baseline_source import load_v4_registry
 from collector_v4.grid import timing
-from dashboard_api.shad_rubika import SERIES
-from ai_engine.contracts import FOUNDATION_MODELS
+from ai_engine.contracts import SERIES
+from ai_engine.graph_config import config
 
 
 def curves(root, query):
@@ -28,7 +27,7 @@ def _curves(root, params, sid, clock):
     end = min(now+20*STEP_MS, int(params.get('end', [now])[0]))
     start = max(end-100*DAY_MS, int(params.get('start', [end-DAY_MS])[0]))
     result = {}
-    for name in FOUNDATION_MODELS:
+    for name in config.profile(sid).foundation_models:
         folder = root/'data/foundation'/sid/name
         try:
             from ai_engine.durable import read_head

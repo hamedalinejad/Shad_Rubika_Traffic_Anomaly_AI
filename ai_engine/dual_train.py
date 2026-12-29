@@ -17,12 +17,13 @@ from typing import Any
 import joblib
 
 from collector_v4.baseline_source import ROOT, load_v4_registry
-from ai_engine.dual_models import ENGINE_VERSION, MODEL_KEYS, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, train_one_series
+from ai_engine.dual_models import ENGINE_VERSION, MODEL_VERSION, FROZEN_SHADOW_SCHEMA, train_one_series
 from ai_engine.model import FEATURE_VERSION, STEP_MS
 from ai_engine.weekly import WEEK, slot as time_slot
 from ai_engine.dual_state import DualStateStore
 from ai_engine.state import AIStateStore
 from ai_engine.train_shadow import SERIES, canonical_rows
+from ai_engine.graph_config import config
 
 
 def _quantile(values: list[float], q: float) -> float | None:
@@ -224,16 +225,20 @@ def _write_progress(path: Path | None, **values: Any) -> None:
     durable_replace(tmp, path)
 
 
-def train_all(days: int = 100, root: Path = ROOT, progress_file: Path | None = None) -> dict[str, Any]:
+def train_all(days: int = 100, root: Path = ROOT, progress_file: Path | None = None,
+              *, series_ids=None) -> dict[str, Any]:
+    scope = SERIES if series_ids is None else tuple(series_ids)
+    if not scope or len(set(scope)) != len(scope) or set(scope) - set(SERIES):
+        raise ValueError("Invalid training series selection")
     from ai_engine.generation_lock import generation_lock
     with generation_lock(Path(root) / "data" / "ai_engine" / "trainer", wait_seconds=0):
         with generation_lock(Path(root)/"data"/"training_queue",wait_seconds=3600):
             from ai_engine.adaptive import memory_guard
             memory_guard()
-            return _train_all(days, root, progress_file)
+            return _train_all(days, root, progress_file, scope)
 
 
-def _train_all(days, root, progress_file):
+def _train_all(days, root, progress_file, scope=SERIES):
     global _TRAINING_PEAK_RSS_BYTES
     _TRAINING_PEAK_RSS_BYTES = 0
     if not 30 <= int(days) <= 365:
@@ -244,22 +249,8 @@ def _train_all(days, root, progress_file):
                     days=int(days), message="Validating Collector V4 source")
     registry = load_v4_registry(root)
     unavailable = {}
-    data = {}
+    source_diagnostics = {}
     data_load_seconds: dict[str, float] = {}
-    for index, sid in enumerate(SERIES):
-        _write_progress(progress_file, status="running", phase="loading_history", percent=5 + index * 8,
-                        days=int(days), current_series=sid, message=f"Loading {sid} from Collector V4")
-        read_started = time.time()
-        try:
-            data[sid] = canonical_rows(registry[sid], days, root, bounded_read=True)
-        except Exception as exc:
-            data[sid] = []
-            unavailable[sid] = str(exc)[:180]
-        data_load_seconds[sid] = round(time.time() - read_started, 3)
-        _write_progress(progress_file, status="running", phase="history_loaded", percent=13 + index * 7,
-                        days=int(days), current_series=sid, source_rows=len(data[sid]),
-                        load_seconds=round(time.time() - read_started, 2),
-                        message=f"Loaded {len(data[sid]):,} eligible rows for {sid}")
     output = root / "data" / "ai_engine"
     output.mkdir(parents=True, exist_ok=True)
     generation_id = uuid.uuid4().hex
@@ -269,28 +260,33 @@ def _train_all(days, root, progress_file):
     staging.mkdir(parents=True, exist_ok=True)
     results = []
     historical_rows_by_series: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for index, sid in enumerate(SERIES):
-        _write_progress(progress_file, status="running", phase="training_series", percent=20 + index * 38,
+    for index, sid in enumerate(scope):
+        series_base = 5 + index * 91 / len(scope)
+        _write_progress(progress_file, status="running", phase="loading_history", percent=int(series_base),
                         days=int(days), current_series=sid, completed_series=index,
-                        message=f"Training LightGBM and CatBoost for {sid}")
-        own = data[sid]
+                        message=f"Loading {sid} from Collector V4")
+        read_started = time.perf_counter()
+        try:
+            window = min(days, config.profile(sid).training_window_days)
+            own = canonical_rows(registry[sid], window, root, bounded_read=True)
+        except Exception as exc:
+            unavailable[sid] = str(exc)[:180]
+            continue
+        finally:
+            data_load_seconds[sid] = round(time.perf_counter() - read_started, 3)
         if not own:
             unavailable[sid] = unavailable.get(sid, "No eligible points")
             continue
-        series_base = 20 + index * 38
+        candidates = config.profile(sid).tree_models
+
         def model_progress(model_key: str, state: str, current: int = 0, total: int = 1) -> None:
-            model_index = 0 if model_key in {"preparing", "lightgbm"} else 1
-            model_start = series_base + (2 if model_index == 0 else 20)
+            fraction = max(0.0, min(1.0, float(current) / max(1, total)))
             if model_key == "preparing":
-                fraction = max(0.0, min(1.0, float(current) / max(1, total)))
-                percent = series_base + (2.0 * fraction if state in {"progress", "completed"} else 0.0)
-            elif state == "progress":
-                fraction = max(0.0, min(1.0, float(current) / max(1, total)))
-                percent = model_start + 17.0 * fraction
+                progress = 5 * fraction
             else:
-                percent = model_start + (17 if state == "completed" else 0)
+                progress = 5 + 84 * (candidates.index(model_key) + fraction) / len(candidates)
             _write_progress(progress_file, status="running", phase=f"{model_key}_{state}",
-                            percent=min(96, int(percent)), days=int(days), current_series=sid,
+                            percent=int(series_base + progress / len(scope)), days=window, current_series=sid,
                             current_model=model_key if model_key != "preparing" else "feature_preparation",
                             current_iteration=int(current), total_iterations=int(total),
                             completed_series=index,
@@ -298,21 +294,24 @@ def _train_all(days, root, progress_file):
                                      f"Training {model_key} for {sid}: {current}/{total}" if state == "progress" else
                                      f"{state.title()} {model_key} for {sid}"))
         try:
+            source_diagnostics[sid] = _source_diagnostics(own)
             result = train_one_series(
                 sid, [int(r["timestamp_ms"]) for r in own], [float(r["value"]) for r in own],
                 [], [], staging,
                 progress_callback=model_progress,
                 model_generation_id=generation_id,
             )
-        except ValueError as exc:
-            unavailable[sid] = str(exc)[:180]
+        except Exception as exc:
+            unavailable[sid] = f"{type(exc).__name__}: {exc}"[:240]
             continue
+        finally:
+            del own
         if not isinstance(result, dict) or result.get("series_id") != sid:
             raise ValueError(f"{sid}: training result has an invalid series identity")
         models = result.get("models")
         winner = result.get("winner_by_selection_pinball") or result.get("winner_by_holdout_pinball")
-        if not isinstance(models, dict) or set(models) != set(MODEL_KEYS) or winner not in MODEL_KEYS:
-            raise ValueError(f"{sid}: invalid training result: expected both candidate models and a selected candidate")
+        if not isinstance(models, dict) or set(models) != set(config.profile(sid).tree_models) or winner not in models:
+            raise ValueError(f"{sid}: invalid training result: expected configured models and a selected candidate")
         for key, meta in models.items():
             if not isinstance(meta, dict) or not meta.get("model_file"):
                 raise ValueError(f"{sid}/{key}: missing trained model metadata")
@@ -322,7 +321,7 @@ def _train_all(days, root, progress_file):
                 raise ValueError(f"{sid}/{key}: invalid holdout timestamps")
         holdout_predictions = result.pop("_holdout_predictions", None)
         if not isinstance(holdout_predictions, dict) or any(
-            not isinstance(holdout_predictions.get(key), list) for key in MODEL_KEYS
+            not isinstance(holdout_predictions.get(key), list) for key in result["models"]
         ):
             raise ValueError(f"{sid}: missing per-model holdout predictions")
         historical_rows_by_series[sid] = holdout_predictions
@@ -333,14 +332,15 @@ def _train_all(days, root, progress_file):
             "end_timestamp_ms": max(int(meta["holdout_end_timestamp_ms"]) for meta in result["models"].values()),
             "method": "strict_chronological_holdout_for_each_candidate_no_future_features",
         }
+        result["training_window_days"] = min(days, config.profile(sid).training_window_days)
         results.append(result)
-        _write_progress(progress_file, status="running", phase="series_complete", percent=58 + index * 38,
+        _write_progress(progress_file, status="running", phase="series_complete", percent=5 + (index + 1) * 91 // len(scope),
                         days=int(days), current_series=sid, completed_series=index + 1,
-                        series_results=results, message=f"Completed {sid}")
+                        message=f"Completed {sid}")
 
     if not results:
         raise RuntimeError(f"No trainable series: {unavailable}")
-    # Validate all four staged artifacts before publishing an immutable generation.
+    # Validate all staged artifacts before publishing an immutable generation.
     # The report pointer is atomically replaced only after the generation directory
     # is complete, so an interrupted publish leaves the previous generation usable.
     _write_progress(progress_file, status="running", phase="publishing_models", percent=96,
@@ -348,13 +348,14 @@ def _train_all(days, root, progress_file):
                     message="Validating available per-signal model pairs")
     for result in results:
         sid = result["series_id"]
-        for model_key in MODEL_KEYS:
+        for model_key in result["models"]:
             model_name = result["models"][model_key]["model_file"]
             source_model = staging / model_name
             if not source_model.is_file():
                 raise RuntimeError(f"Staged model is missing: {model_name}")
             payload = joblib.load(source_model)
             if (not isinstance(payload, dict)
+                    or not config.profile(sid).matches(payload)
                     or payload.get("model_generation_id") != generation_id
                     or payload.get("series_id") != sid
                     or payload.get("model_key") != model_key
@@ -369,7 +370,7 @@ def _train_all(days, root, progress_file):
         raise RuntimeError(f"Model generation already exists: {generation_id}")
     durable_replace(staging, generation_dir)
     for result in results:
-        for model_key in MODEL_KEYS:
+        for model_key in result["models"]:
             model_meta = result["models"][model_key]
             filename = model_meta["model_file"]
             model_meta["model_file"] = f"generations/{generation_id}/{filename}"
@@ -391,12 +392,12 @@ def _train_all(days, root, progress_file):
     selected_state = AIStateStore(online / "ai_state_v5.sqlite")
     for result in results:
         sid = result["series_id"]
-        for model_key in MODEL_KEYS:
+        for model_key in result["models"]:
             comparison_state.set_trained(sid, model_key, int(result["trained_at_ms"]))
     for result in results:
         sid = result["series_id"]
         model_rows = historical_rows_by_series.get(sid, {})
-        for model_key in MODEL_KEYS:
+        for model_key in result["models"]:
             persisted = comparison_state.upsert_historical_holdout(
                 sid, model_key, model_rows.get(model_key, [])
             )
@@ -421,12 +422,12 @@ def _train_all(days, root, progress_file):
             "configured_model_threads": __import__("ai_engine.dual_models", fromlist=["TRAIN_THREADS"]).TRAIN_THREADS,
         },
         "data_load_seconds": data_load_seconds,
-        "source_diagnostics": {sid: _source_diagnostics(rows) for sid, rows in data.items()},
-        "series": results,
+        "source_diagnostics": source_diagnostics,
+        "series": list(results), "training_scope": list(scope), "refresh_failures": {},
         "artifact_integrity": {
             sid: {key: {"size_bytes": result["models"][key].get("artifact_size_bytes"),
                         "sha256": result["models"][key].get("artifact_sha256")}
-                  for key in MODEL_KEYS}
+                  for key in result["models"]}
             for sid, result in ((item["series_id"], item) for item in results)
         },
         "comparison_policy": "candidate selection uses a dedicated earlier validation slice; conformal padding uses a separate calibration slice; final holdout is untouched for out-of-sample reporting; live selection uses paired settled forecasts",
@@ -435,8 +436,8 @@ def _train_all(days, root, progress_file):
         "series_policy": "own_signal_only", "unavailable": unavailable,
         "river_seed_source": "calibration",
         "chart_policy": "LightGBM and CatBoost holdout/live curves are persisted and returned independently; River is a residual correction layer, not a third absolute-value predictor",
-        "feature_policy": "59 own-signal features: six raw weekly lags, scaled shape and growth, causal live trend, guard state and anchor",
-        "calibration_policy": "rolling 7-day conformal padding per candidate using settled non-impulse forecasts; minimum 60 samples; otherwise use offline calibration pads",
+        "feature_policy": "Per-graph selection from canonical own-signal features: six raw weekly lags, scaled shape and growth, causal live trend, guard state and anchor",
+        "calibration_policy": "rolling 7-day conformal padding per candidate using settled non-impulse forecasts at the graph sample threshold; otherwise use offline pads",
     }
     path = output / "dual_training_report.json"
     temp = path.with_suffix(".json.tmp")
@@ -451,14 +452,28 @@ def _train_all(days, root, progress_file):
             except ValueError:
                 previous = {}
             if previous.get('status') == 'ready_for_shadow':
-                old_series = {item['series_id'] for item in previous.get('series', [])}
+                updated = {item["series_id"] for item in results}
+                untouched = [r for r in previous.get("series", [])
+                             if r["series_id"] in SERIES and r["series_id"] not in updated]
                 compatible = (previous.get("model_version") == MODEL_VERSION
                               and previous.get("feature_version") == FEATURE_VERSION)
-                if compatible and old_series - {item['series_id'] for item in results}:
-                    raise RuntimeError('Refresh would drop an active signal')
+                if untouched and not compatible:
+                    raise RuntimeError("Incompatible generation requires a full training run")
                 if compatible:
                     from ai_engine.adaptive import retain_compatible
+                    from ai_engine.generation_state import carry_series
                     retain_compatible(output,previous,online,results)
+                    carry_series(output, previous, report, untouched, comparison_state, selected_state)
+                    for item in untouched:
+                        sid = item["series_id"]
+                        if sid in unavailable:
+                            report["refresh_failures"][sid] = unavailable.pop(sid)
+                    for sid, reason in previous.get("unavailable", {}).items():
+                        if sid in SERIES and sid not in scope:
+                            unavailable[sid] = reason
+                    for sid, reason in previous.get("refresh_failures", {}).items():
+                        if sid in SERIES and sid not in scope:
+                            report["refresh_failures"][sid] = reason
                 (generation_dir / 'previous_report.json').write_bytes(old)
                 from collector_v4.storage import write_json_atomic
                 write_json_atomic(output/'last_good.json',previous)
@@ -480,13 +495,15 @@ def _train_all(days, root, progress_file):
         print(f"AI training diagnostics unavailable; training remains successful: {type(diagnostic_exc).__name__}: {diagnostic_exc}", flush=True)
     # Keep the active and one previous immutable generation for rollback/debugging.
     protected = {generation_id, previous.get("model_generation_id"), report.get("shadow_generation")}
+    for snapshot in (report, previous):
+        protected.update(r.get("model_generation_id") for r in snapshot.get("series", []))
     for old_generation in generations.iterdir():
         if old_generation.is_dir() and old_generation.name not in protected and (old_generation / 'report.json').is_file():
             shutil.rmtree(old_generation, ignore_errors=True)
     _write_progress(progress_file, status="completed", phase="completed", percent=100,
                     days=int(days), completed_series=len(results), series_results=results,
                     trained_at_ms=report["trained_at_ms"], elapsed_seconds=round((time.time() * 1000 - started_ms) / 1000, 2),
-                    message="Both candidate models trained successfully")
+                     message=f"Published {len(results)} of {len(scope)} requested series")
     return report
 
 

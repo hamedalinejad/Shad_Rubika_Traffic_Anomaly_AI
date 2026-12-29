@@ -63,7 +63,7 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
   const left = 12 + ((selectedStart - start) / Math.max(1, end - start)) * 936;
   const right = 12 + ((clampEnd(draftEnd) - start) / Math.max(1, end - start)) * 936;
   const sessions = useMemo(() => overview.series.find((item) => item.series_id === "SHAD_RUBIKA_SESSIONS"), [overview.series]);
-  const traffic = useMemo(() => overview.series.find((item) => item.series_id === "SHAD_RUBIKA_TRAFFIC"), [overview.series]);
+  const traffic = useMemo(() => overview.series.find((item) => item.series_id.endsWith("_TRAFFIC")), [overview.series]);
   const commit = () => {
     onSelectWindowEnd(clampEnd(draftEnd));
     setDraftEnd(null);
@@ -78,18 +78,18 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
         </div>
         <small>{numberLabel(overview.series.reduce((sum, item) => sum + item.points.length, 0))} overview points</small>
       </div>
-      <svg className="shad-history-navigator-plot" viewBox="0 0 960 64" role="img" aria-label="Ninety-day Sessions and Traffic history with selected time window">
+      <svg className="shad-history-navigator-plot" viewBox="0 0 960 64" role="img" aria-label="Signal history with selected time window">
         <rect x="12" y="5" width="936" height="24" rx="4" fill="var(--surface-soft)" />
         <rect x="12" y="35" width="936" height="24" rx="4" fill="var(--surface-soft)" />
         <path d={sessions ? linePath(sessions.points, start, end, 7, 20) : ""} fill="none" stroke="#2563eb" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
-        <path d={traffic ? linePath(traffic.points, start, end, 37, 20) : ""} fill="none" stroke="#0d9488" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+        <path d={traffic ? linePath(traffic.points, start, end, sessions ? 37 : 7, sessions ? 20 : 50) : ""} fill="none" stroke="#0d9488" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
         <rect x={left} y="4" width={Math.max(1, right - left)} height="56" fill="#64748b" fillOpacity="0.13" stroke="#64748b" strokeOpacity="0.72" strokeWidth="1" vectorEffect="non-scaling-stroke" />
         <line x1={left} x2={left} y1="3" y2="61" stroke="#64748b" strokeWidth="1" vectorEffect="non-scaling-stroke" />
         <line x1={right} x2={right} y1="3" y2="61" stroke="#64748b" strokeWidth="1" vectorEffect="non-scaling-stroke" />
       </svg>
       <div className="shad-history-navigator-legend">
-        <span><i className="sessions" /> Sessions</span>
-        <span><i className="traffic" /> Traffic</span>
+        {sessions && <span><i className="sessions" /> Sessions</span>}
+        {traffic && <span><i className="traffic" /> {traffic.series_id === "NETWORK_WAN_TRAFFIC" ? "Network WAN" : "Traffic"}</span>}
         <small>{iranTime(start)} — {iranTime(end)} Iran</small>
       </div>
       <div className="shad-history-navigator-slider">

@@ -86,29 +86,34 @@ def seed(path, X, residual, targets):
     return float([0,.5,1][int(losses.argmin())])
 
 
-def backfill(worker):
+def backfill(worker, scope=None, *, retry=False):
     from collector_v4.history_sync import sync_history
     from ai_engine.train_shadow import SERIES
     status = worker._read_worker_status()
     previous = int(status.get("timestamp_ms") or 0)
-    elapsed = time.time()*1000-previous
+    elapsed = max(0, time.time()*1000-previous)
     # Even a brief restart can cross a slot boundary. Sync skips valid slots.
     days = min(worker.days, max(1,math.ceil((elapsed+STEP)/DAY))) if previous else min(worker.days,28)
-    for sid in SERIES:
+    for sid in SERIES if scope is None else scope:
         graph = worker.registry.get(sid)
-        if not graph:
-            continue
         try:
-            summary = sync_history(graph['graph_id'],days,root=worker.root)
+            if not graph:
+                continue
+            summary = sync_history(graph['graph_id'], 1 if retry else days, root=worker.root)
             from collector_v4.storage import write_json_atomic
             write_json_atomic(worker.output/('sync_'+graph['series_id']+'.json'),summary)
         except Exception as exc:
-            print("History recovery deferred",str(exc)[:120],flush=True)
+            print("History recovery deferred",sid,str(exc)[:120],flush=True)
+        finally:
+            if hasattr(worker, "_recovering"):
+                worker._recovering = worker._recovering.difference((sid,))
 
 
 def quality(root):
     from collector_v4.grid import is_current, timing
-    from ai_engine.contracts import SERIES, ALL_MODELS, FOUNDATION_MODELS
+    from ai_engine.contracts import SERIES, FOUNDATION_MODELS
+    from ai_engine.graph_config import config as graph_config
+    from ai_engine.generation_state import series_generation
     now = int(time.time()*1000)
     def read(path):
         try:
@@ -122,7 +127,7 @@ def quality(root):
     graphs = {g.get("series_id"):g for g in config.get("graphs",[]) if isinstance(g,dict)}
     for sid in SERIES:
         clock = timing({**config, **graphs.get(sid,{})})
-        for key in ALL_MODELS:
+        for key in graph_config.profile(sid).models:
             try:
                 item = json.loads((root/'data'/'quality'/sid/key/'quality.json').read_text('utf8'))
             except (ValueError,OSError):
@@ -138,7 +143,7 @@ def quality(root):
             else:
                 state=(worker.get('series') or {}).get(sid) or {}
                 item['error']=key in (state.get('model_errors') or {}) or state.get('status')=='failed'
-                active=report.get('model_generation_id')
+                active=series_generation(report, sid)
                 item['training']=(worker.get('auto_training') or {}).get('status')=='running'
             if active and str(active)!=item.get('version'):
                 for field in ('horizons','maturity','origin'):

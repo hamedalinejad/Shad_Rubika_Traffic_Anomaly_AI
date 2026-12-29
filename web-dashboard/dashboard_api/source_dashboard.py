@@ -47,6 +47,36 @@ def handle_source_dashboard_get(handler, path: str, parsed, services: dict) -> b
         except Exception as exc:
             handler.send_json(503, {"status": "error", "error": f"{type(exc).__name__}: {exc}", "panels": []})
         return True
+    if path == "/api/network-wan-dashboard":
+        from dashboard_api.network_wan import api_network_wan_dashboard
+        query = parse_qs(parsed.query)
+        source = str((query.get("source") or ["network-wan"])[0]).strip()
+        try:
+            limit = int((query.get("limit") or ["180"])[0])
+            from_ms = int(query["from_ms"][0]) if query.get("from_ms") else None
+            to_ms = int(query["to_ms"][0]) if query.get("to_ms") else None
+            follow = str((query.get("follow_latest") or ["0"])[0]).casefold() in {"1", "true", "yes"}
+            hours = float((query.get("window_hours") or ["24"])[0])
+            handler.send_json(200, api_network_wan_dashboard(source, limit, from_ms, to_ms,
+                                                             follow_latest=follow, window_hours=hours))
+        except (TypeError, ValueError, OverflowError) as exc:
+            handler.send_json(400, {"status": "error", "error": f"{exc}", "panels": []})
+        except Exception as exc:
+            handler.send_json(503, {"status": "error", "error": f"{type(exc).__name__}: {exc}", "panels": []})
+        return True
+    if path == "/api/network-wan-dashboard-overview":
+        from dashboard_api.network_wan import api_network_wan_dashboard_overview
+        query = parse_qs(parsed.query)
+        source = str((query.get("source") or ["network-wan"])[0]).strip()
+        try:
+            days = int((query.get("days") or ["90"])[0])
+            maximum = int((query.get("maximum_points") or ["1800"])[0])
+            handler.send_json(200, api_network_wan_dashboard_overview(source, days, maximum))
+        except (TypeError, ValueError, OverflowError) as exc:
+            handler.send_json(400, {"status": "error", "error": f"{exc}", "series": []})
+        except Exception as exc:
+            handler.send_json(503, {"status": "error", "error": f"{type(exc).__name__}: {exc}", "series": []})
+        return True
     if path == "/api/health":
         from collector_v4.baseline_source import load_v4_registry, latest_eligible_timestamp_ms, ROOT
         import time
@@ -55,11 +85,17 @@ def handle_source_dashboard_get(handler, path: str, parsed, services: dict) -> b
             now = int(time.time() * 1000)
             registry = load_v4_registry(ROOT)
             status = {}
-            for sid in ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS"):
+            from ai_engine.contracts import SERIES
+            for sid in SERIES:
                 graph = registry.get(sid)
                 lag, grace = timing(graph or {})
                 due = due_slot(now, lag)
-                latest = latest_eligible_timestamp_ms(graph, project_root=ROOT, before_ms=now+1) if graph else None
+                try:
+                    latest = latest_eligible_timestamp_ms(graph, project_root=ROOT, before_ms=now+1) if graph else None
+                except Exception as exc:
+                    status[sid] = {"registered": graph is not None, "fresh": False, "due_slot_ms": due,
+                                   "error": f"{type(exc).__name__}: {exc}"[:200]}
+                    continue
                 slot = canonical_slot(latest)[0] if latest is not None else None
                 status[sid] = {"registered": graph is not None, "latest_timestamp_ms": latest,
                                "latest_slot_ms": slot, "due_slot_ms": due,
