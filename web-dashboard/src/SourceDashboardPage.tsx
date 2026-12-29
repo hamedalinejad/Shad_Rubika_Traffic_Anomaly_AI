@@ -9,29 +9,6 @@ import { TelemetryLineChart } from "./TelemetryLineChart";
 import { HistoryNavigator, type HistoryOverview } from "./HistoryNavigator";
 import "./QueryAnalytics.css";
 
-// Pause polling when the browser tab is hidden so an idle open window does not
-// keep the CPU busy. Each interval also cleans itself up on unmount.
-function useVisibleInterval(callback: () => void, delay: number | null): void {
-  const savedCallback = useRef(callback);
-  useEffect(() => {
-    savedCallback.current = callback;
-  }, [callback]);
-  useEffect(() => {
-    if (delay === null) return;
-    let handler: any;
-    const tick = () => {
-      if (document.visibilityState === "visible") savedCallback.current();
-    };
-    if (delay > 0) handler = window.setInterval(tick, delay);
-    const onVisibility = () => { if (document.visibilityState === "visible") savedCallback.current(); };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      if (handler) window.clearInterval(handler);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [delay]);
-}
-
 type DcnPoint = {
   timestamp_ms: number;
   model_interval_closed?: boolean;
@@ -1008,19 +985,21 @@ const missingReasons: Record<string,string> = {
 function FoundationHealth({signalIds}: {signalIds: string[]}) {
   const [signals,setSignals] = useState<Record<string,Record<string,FoundationHealthItem>>>({});
   const [unavailable,setUnavailable] = useState(false);
-  const controller = useRef<AbortController | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
   const refresh = useCallback(() => {
     const ticket=++seqRef.current;
-    fetchJson<Record<string,Record<string,FoundationHealthItem>>>("/api/ai/foundation?summary=1&sid=*",controller.current?.signal)
-      .then(data=>{ if(ticket===seqRef.current && !controller.current?.signal.aborted) {setSignals(data); setUnavailable(false);} })
-      .catch(()=>{ if(ticket===seqRef.current && !controller.current?.signal.aborted) {setUnavailable(true); setSignals({});} });
+    fetchJson<Record<string,Record<string,FoundationHealthItem>>>("/api/ai/foundation?summary=1&sid=*",controllerRef.current?.signal)
+      .then(data=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setSignals(data); setUnavailable(false);} })
+      .catch(()=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setUnavailable(true); setSignals({});} });
   }, []);
   refresh();
-  useVisibleInterval(refresh, 20000);
   useEffect(()=>{
-    controller.current = new AbortController();
-    return ()=>{ controller.current?.abort(); controller.current = null; };
+    controllerRef.current = new AbortController();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") refresh();
+    }, 20000);
+    return ()=>{ controllerRef.current?.abort(); controllerRef.current = null; window.clearInterval(id); };
   },[]);
   return <section className="ai-operations-card" aria-label="Foundation worker">
     <strong>FOUNDATION · LIVE</strong>
@@ -1817,8 +1796,10 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
       }
     };
     void loadAiStatus();
-    useVisibleInterval(() => void loadAiStatus(), 5_000);
-    return () => { active = false; };
+    const aiStatusInterval = window.setInterval(() => {
+      if (document.visibilityState === "visible") loadAiStatus();
+    }, 5_000);
+    return () => { active = false; window.clearInterval(aiStatusInterval); };
   }, [dashboardType]);
 
   useEffect(() => {
@@ -1900,8 +1881,13 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
       }
     };
     void refreshOnlyAiCurves();
-    useVisibleInterval(() => void refreshOnlyAiCurves(), rangeEndMs === null ? 10_000 : null);
-    return () => { active = false; };
+    let aiCurvesInterval: any;
+    if (rangeEndMs === null) {
+      aiCurvesInterval = window.setInterval(() => {
+        if (document.visibilityState === "visible") refreshOnlyAiCurves();
+      }, 10_000);
+    }
+    return () => { active = false; if (aiCurvesInterval) window.clearInterval(aiCurvesInterval); };
   }, [dashboardType, rangeEndMs, rangeHours,eventTime]);
 
   useEffect(() => {
@@ -1910,9 +1896,13 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
     // on a two-minute grid, so this detects new slots and in-place corrections
     // promptly without waiting for a full additional collection interval. The
     // Formula V3 raw-revision preflight serves cached results when unchanged.
-    useVisibleInterval(() => void refresh({ includeShadow: monitored }),
-      (monitored && rangeEndMs !== null) ? null : 30_000);
-    return () => { requestSequence.current += 1; };
+    let dashInterval: any;
+    if (!(monitored && rangeEndMs !== null)) {
+      dashInterval = window.setInterval(() => {
+        if (document.visibilityState === "visible") refresh({ includeShadow: monitored });
+      }, 30_000);
+    }
+    return () => { requestSequence.current += 1; if (dashInterval) window.clearInterval(dashInterval); };
   }, [refresh, dashboardType, rangeEndMs]);
 
   const filteredPanels = useMemo(() => (data?.panels || []).filter((panel) =>
