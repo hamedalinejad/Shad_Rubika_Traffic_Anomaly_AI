@@ -8,6 +8,7 @@ import { ModelEvidence, modelNames as names, modelKeys as keys, modelColors, cla
 const endings = {open:"باز در انتهای بازه",resolved:"بازگشت",gap:"وقفه داده",unknown:"باند در دسترس نیست",reversal:"تغییر جهت",reference_change:"تغییر مبنای پایش"};
 const reasons:Record<string,string> = {
   insufficient_reference:"شواهد کافی برای مرجع اسلات بعد وجود ندارد",
+  incompatible_weekly_prefix:"برای سطح پیش از تغییر، شواهد هفتگی سازگار کافی نیست",
   missing_previous_slot:"نمونهٔ قبلی در دسترس نبود", weekly_match:"توافق روند و دامنه با تاریخچه",
   inside_band:"داخل باند", severe_deviation:"انحراف شدید از رفتار عادی",
   weekly_match_outside_band:"خروج از باند با روند هفتگی مشابه", persistent_exit:"خروج ادامه‌دار",

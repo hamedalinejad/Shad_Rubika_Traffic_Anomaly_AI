@@ -94,13 +94,21 @@ class Context:
         clean = self.clean[-1]
         state = d.state
         source, reference = "model", None
+        reference_reason = None
         if d.protected:
             source = "provisional"
             minimum = 3 if d.age+1 >= REFERENCE_TTL else 2
+            if p.source == "historical_median" and d.start is not None:
+                # Only the independent event baseline needs this check.
+                # Forecast features and recovery labels retain their own evidence.
+                p = historical_pattern(self.raw, t, t+STEP, d.start-STEP, match_prefix=True)
+                minimum = 3
+                if p.matches < minimum or p.confidence < .4:
+                    reference_reason = "incompatible_weekly_prefix"
             if (state not in ("REFERENCE_UNCERTAIN", "DATA_GAP")
                     and p.matches >= minimum and p.confidence >= .4 and isfinite(p.expected)):
                 source, reference = p.source, p.expected
-            elif d.local_reference is not None:
+            elif d.local_reference is not None and reference_reason is None:
                 source, reference = "pre_shock", d.local_reference
         if (state == "NORMAL" and slope is not None and p.confidence >= .6
                 and abs(slope) > .001 and p.growth[0]*slope > 0 and p.agreement >= .6
@@ -114,6 +122,7 @@ class Context:
                     protected_current=d.protected,
                     event_reference_available=source != "provisional",
                     event_reference_source=source,
+                    event_reference_reason=reference_reason,
                     event_reference_log=reference,
                     guard_deviation_pct=100*expm1(self.raw[t]-d.reference) if d.reference is not None else None,
                     guard_reason="weekly_match" if state == "EXPECTED_TREND" else d.reason,

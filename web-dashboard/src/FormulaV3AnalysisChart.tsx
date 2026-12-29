@@ -914,12 +914,12 @@ export function FormulaV3AnalysisChart({
   const [showAiCatboost, setShowAiCatboost] = useState(true);
   const [showAiLightgbmLower50, setShowAiLightgbmLower50] = useState(false);
   const [showAiLightgbmUpper50, setShowAiLightgbmUpper50] = useState(false);
-  const [showAiLightgbmLower80, setShowAiLightgbmLower80] = useState(!monitored);
-  const [showAiLightgbmUpper80, setShowAiLightgbmUpper80] = useState(!monitored);
+  const [showAiLightgbmLower80, setShowAiLightgbmLower80] = useState(true);
+  const [showAiLightgbmUpper80, setShowAiLightgbmUpper80] = useState(true);
   const [showAiCatboostLower50, setShowAiCatboostLower50] = useState(false);
   const [showAiCatboostUpper50, setShowAiCatboostUpper50] = useState(false);
-  const [showAiCatboostLower80, setShowAiCatboostLower80] = useState(!monitored);
-  const [showAiCatboostUpper80, setShowAiCatboostUpper80] = useState(!monitored);
+  const [showAiCatboostLower80, setShowAiCatboostLower80] = useState(true);
+  const [showAiCatboostUpper80, setShowAiCatboostUpper80] = useState(true);
   const [show50, setShow50] = useState(false);
   const [show80, setShow80] = useState(!monitored);
   const [showZ, setShowZ] = useState(!monitored);
@@ -1830,7 +1830,8 @@ export function FormulaV3AnalysisChart({
 
   const [foundation, setFoundation] = useState<{key:string; data:FoundationData}>();
   const [visibleModels, setVisibleModels] = useState<Record<string,boolean>>({toto:true,chronos:true});
-  const [intervals, setIntervals] = useState<Record<string,boolean>>({});
+  const [intervals, setIntervals] = useState<Record<string,boolean>>(() =>
+    sid ? Object.fromEntries(families.map(({id})=>[id+"80",true])) : {});
   const review = useEpisodeReview(layers,mainChartRef,sid,series.unit,episodeData,eventFocus || showObserved,eventFocus,
     cursor ?? undefined,formatMetric,(from,to)=>{
       const chart=mainChartRef.current;
@@ -2003,7 +2004,8 @@ export function FormulaV3AnalysisChart({
         value:finite(band?.lower) && finite(band?.upper)
           ? `${formatMetric(band.lower,series.unit)} – ${formatMetric(band.upper,series.unit)}`
           : band?.classification==="REFERENCE_UNCERTAIN" ? "مرجع نامطمئن" : "بدون باند",
-        note:source ? `${previous && previous!==source ? "تغییر مبنا به " : ""}${referenceLabels[source]??source}` : undefined});
+        note:band?.anomaly_reason==="incompatible_weekly_prefix" ? "سطح پیش از تغییر با هفته‌های کافی تطابق ندارد" :
+          source ? `${previous && previous!==source ? "تغییر مبنا به " : ""}${referenceLabels[source]??source}` : undefined});
     }
     if (!eventFocus && show80 && finite(selected?.lower_80) && finite(selected.upper_80)) {
       details.push({label:"باند بیرونی",value:`${formatMetric(selected.lower_80,series.unit)} – ${formatMetric(selected.upper_80,series.unit)}`});

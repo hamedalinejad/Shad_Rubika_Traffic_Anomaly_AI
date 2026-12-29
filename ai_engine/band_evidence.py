@@ -160,6 +160,7 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
                   "weekly_confidence", "weekly_direction_agreement", "live_slope", "historical_slope")
         metadata = {k:profile[k] for k in fields}
         metadata.update(reference_policy=REFERENCE_POLICY, reference_source=reference_source,
+                        reference_reason=profile.get("event_reference_reason"),
                         shadow_mid=shadow, residual_shadow=residual_shadow,
                         persistence=math.expm1(context.raw[origin]))
         metadata = json.dumps(metadata, allow_nan=False, separators=(",", ":"))
@@ -269,8 +270,8 @@ def load(root, sid, rows, start, end):
                 if expired or provisional:
                     item.update(classification="REFERENCE_UNCERTAIN",
                                 anomaly_reason="legacy_reference" if expired else
-                                "insufficient_reference" if info.get("reference_policy", 0) >= 4
-                                else "expired_without_consensus")
+                                info.get("reference_reason") or ("insufficient_reference"
+                                if info.get("reference_policy", 0) >= 4 else "expired_without_consensus"))
                     if expired and valid:
                         item["archived_bounds"] = [lower, upper]
                 elif valid:

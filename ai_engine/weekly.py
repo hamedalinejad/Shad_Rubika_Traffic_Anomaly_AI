@@ -63,7 +63,7 @@ def _alignment(raw, recent, anchor, shift):
     return scale, exp(-mismatch/.055), len(offsets)/16
 
 
-def historical_pattern(raw, origin, target, cutoff):
+def historical_pattern(raw, origin, target, cutoff, *, match_prefix=False):
     """Unscaled evidence independent of the current level and the entire shock.
 
     Never infer a scale from the suspect samples themselves. Require a quorum
@@ -77,6 +77,16 @@ def historical_pattern(raw, origin, target, cutoff):
         past = target-week*WEEK
         if past > cutoff or past not in raw or slot(past) != slot(target):
             continue
+        if match_prefix:
+            # A consensus at the target alone can belong to a different
+            # traffic level. Compare the same weeks before the incident;
+            # never rescale them using observations inside it.
+            shift = week*WEEK
+            prefix = range(cutoff-6*STEP, cutoff+STEP, STEP)
+            agrees = [t in raw and t-shift in raw and raw[t] > 0 and raw[t-shift] > 0
+                      and abs(raw[t]-raw[t-shift]) <= .10 for t in prefix]
+            if sum(agrees) < 5 or not all(agrees[-2:]):
+                continue
         estimates.append((raw[past], weight))
         if start in raw:
             for dest, h in zip(growth, (5, 10, 15, 30)):
