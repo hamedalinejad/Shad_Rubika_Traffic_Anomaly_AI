@@ -200,8 +200,9 @@ def build_feature_rows(
     count = 0
     total_steps = max(1, int(ts.size) - 61)
     for i in range(60, ts.size - 1):
-        if observed is not None and not (observed[i] and observed[i+1]):
-            # The forecast origin and training/scoring target must be real.
+        if observed is not None and not observed[i+1]:
+            # The training/scoring target must be a real observation. The origin
+            # slot may be forward-filled inside max_sample_gap_seconds (WAN).
             continue
         # 61 consecutive 2-minute intervals are required for the 60-lag window
         # and the next-step target. No interpolation across source gaps.

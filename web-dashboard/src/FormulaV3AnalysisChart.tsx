@@ -776,6 +776,7 @@ export function FormulaV3AnalysisChart({
     const dataLastTime = chartRows[chartRows.length - 1]?.time ?? null;
     const firstTime = fromTime ?? dataFirstTime;
     const lastTime = toTime ?? dataLastTime;
+    const gapSeconds = series.max_sample_gap_seconds || 120;
     return {
       bands: chartRows.filter(({ point }) =>
         finite(point.lower_50) && finite(point.upper_50) &&
@@ -789,50 +790,50 @@ export function FormulaV3AnalysisChart({
         upper80: point.upper_80,
       })),
       expected: withWindowWhitespace(chartRows.filter(({ point }) => finite(point.expected))
-        .map(({ point, time }) => ({ time, value: point.expected as number })), fromTime, toTime),
+        .map(({ point, time }) => ({ time, value: point.expected as number })), fromTime, toTime, true, gapSeconds),
       observed: withWindowWhitespace(native
         ? Array.from(native, ([stamp,value])=>({time:toChartTime(stamp),value}))
         : chartRows.filter((row) => finite(row.actual)).map((row) => ({ time: row.time, value: row.actual as number })),
-        fromTime, toTime, true, series.max_sample_gap_seconds || 120),
+        fromTime, toTime, true, gapSeconds),
       aiLightgbmExpected: withWindowWhitespace(chartRows.filter((row) => row.aiLightgbm && row.aiLightgbm.status !== "FORECAST_PENDING" && finite(row.aiLightgbm.expected))
-        .map((row) => ({ time: row.time, value: row.aiLightgbm?.expected as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiLightgbm?.expected as number })), fromTime, toTime, true, gapSeconds),
       aiLightgbmFuture: withWindowWhitespace((() => {
         return chartRows.filter(row=>row.aiLightgbm?.status==="FORECAST_PENDING" && finite(row.aiLightgbm.expected))
           .map(row=>({time:row.time,value:row.aiLightgbm?.expected as number}));
-      })(), fromTime, toTime),
+      })(), fromTime, toTime, true, gapSeconds),
       aiLightgbmLower50: withWindowWhitespace(chartRows.filter((row) => (future || row.aiLightgbm?.status!=="FORECAST_PENDING") && finite(row.aiLightgbm?.lower_50))
-        .map((row) => ({ time: row.time, value: row.aiLightgbm?.lower_50 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiLightgbm?.lower_50 as number })), fromTime, toTime, true, gapSeconds),
       aiLightgbmUpper50: withWindowWhitespace(chartRows.filter((row) => (future || row.aiLightgbm?.status!=="FORECAST_PENDING") && finite(row.aiLightgbm?.upper_50))
-        .map((row) => ({ time: row.time, value: row.aiLightgbm?.upper_50 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiLightgbm?.upper_50 as number })), fromTime, toTime, true, gapSeconds),
       aiLightgbmLower80: withWindowWhitespace(chartRows.filter((row) => (future || row.aiLightgbm?.status!=="FORECAST_PENDING") && finite(row.aiLightgbm?.lower_80))
-        .map((row) => ({ time: row.time, value: row.aiLightgbm?.lower_80 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiLightgbm?.lower_80 as number })), fromTime, toTime, true, gapSeconds),
       aiLightgbmUpper80: withWindowWhitespace(chartRows.filter((row) => (future || row.aiLightgbm?.status!=="FORECAST_PENDING") && finite(row.aiLightgbm?.upper_80))
-        .map((row) => ({ time: row.time, value: row.aiLightgbm?.upper_80 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiLightgbm?.upper_80 as number })), fromTime, toTime, true, gapSeconds),
       aiLightgbmZ: withWindowWhitespace(chartRows.filter((row) => finite(row.aiLightgbm?.z))
-        .map((row) => ({ time: row.time, value: Math.max(-8, Math.min(8, row.aiLightgbm?.z as number)) })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: Math.max(-8, Math.min(8, row.aiLightgbm?.z as number)) })), fromTime, toTime, true, gapSeconds),
       aiCatboostExpected: withWindowWhitespace(chartRows.filter((row) => row.aiCatboost && row.aiCatboost.status !== "FORECAST_PENDING" && finite(row.aiCatboost.expected))
-        .map((row) => ({ time: row.time, value: row.aiCatboost?.expected as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiCatboost?.expected as number })), fromTime, toTime, true, gapSeconds),
       aiCatboostFuture: withWindowWhitespace((() => {
         return chartRows.filter(row=>row.aiCatboost?.status==="FORECAST_PENDING" && finite(row.aiCatboost.expected))
           .map(row=>({time:row.time,value:row.aiCatboost?.expected as number}));
-      })(), fromTime, toTime),
+      })(), fromTime, toTime, true, gapSeconds),
       aiCatboostLower50: withWindowWhitespace(chartRows.filter((row) => (future || row.aiCatboost?.status!=="FORECAST_PENDING") && finite(row.aiCatboost?.lower_50))
-        .map((row) => ({ time: row.time, value: row.aiCatboost?.lower_50 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiCatboost?.lower_50 as number })), fromTime, toTime, true, gapSeconds),
       aiCatboostUpper50: withWindowWhitespace(chartRows.filter((row) => (future || row.aiCatboost?.status!=="FORECAST_PENDING") && finite(row.aiCatboost?.upper_50))
-        .map((row) => ({ time: row.time, value: row.aiCatboost?.upper_50 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiCatboost?.upper_50 as number })), fromTime, toTime, true, gapSeconds),
       aiCatboostLower80: withWindowWhitespace(chartRows.filter((row) => (future || row.aiCatboost?.status!=="FORECAST_PENDING") && finite(row.aiCatboost?.lower_80))
-        .map((row) => ({ time: row.time, value: row.aiCatboost?.lower_80 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiCatboost?.lower_80 as number })), fromTime, toTime, true, gapSeconds),
       aiCatboostUpper80: withWindowWhitespace(chartRows.filter((row) => (future || row.aiCatboost?.status!=="FORECAST_PENDING") && finite(row.aiCatboost?.upper_80))
-        .map((row) => ({ time: row.time, value: row.aiCatboost?.upper_80 as number })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: row.aiCatboost?.upper_80 as number })), fromTime, toTime, true, gapSeconds),
       aiCatboostZ: withWindowWhitespace(chartRows.filter((row) => finite(row.aiCatboost?.z))
-        .map((row) => ({ time: row.time, value: Math.max(-8, Math.min(8, row.aiCatboost?.z as number)) })), fromTime, toTime),
+        .map((row) => ({ time: row.time, value: Math.max(-8, Math.min(8, row.aiCatboost?.z as number)) })), fromTime, toTime, true, gapSeconds),
       z: withWindowWhitespace(chartRows.filter((row) => finite(row.point.z)).map(({ point, time }) => ({
         time,
         value: Math.max(-8, Math.min(8, point.z as number)),
-      })), fromTime, toTime),
+      })), fromTime, toTime, true, gapSeconds),
       spikeScore: monitored
-        ? withWindowWhitespace(smoothImpulseForDisplay(chartRows), fromTime, toTime)
-        : withWindowWhitespace([], fromTime, toTime),
+        ? withWindowWhitespace(smoothImpulseForDisplay(chartRows), fromTime, toTime, true, gapSeconds)
+        : withWindowWhitespace([], fromTime, toTime, true, gapSeconds),
       spikeUp: withWindowWhitespace(monitored ? chartRows.filter((row) =>
         row.point.spike_detected === true && row.point.spike_direction === "UP" && finite(row.actual)
       ).map(({ actual, time }) => ({ time, value: actual as number })) : [], fromTime, toTime,false),
@@ -840,13 +841,13 @@ export function FormulaV3AnalysisChart({
         row.point.spike_detected === true && row.point.spike_direction === "DOWN" && finite(row.actual)
       ).map(({ actual, time }) => ({ time, value: actual as number })) : [], fromTime, toTime,false),
       zM50Upper: withWindowWhitespace(chartRows.filter((row) => finite(row.point.m50))
-        .map(({ point, time }) => ({ time, value: point.m50 as number })), fromTime, toTime),
+        .map(({ point, time }) => ({ time, value: point.m50 as number })), fromTime, toTime, true, gapSeconds),
       zM50Lower: withWindowWhitespace(chartRows.filter((row) => finite(row.point.m50))
-        .map(({ point, time }) => ({ time, value: -(point.m50 as number) })), fromTime, toTime),
+        .map(({ point, time }) => ({ time, value: -(point.m50 as number) })), fromTime, toTime, true, gapSeconds),
       zM80Upper: withWindowWhitespace(chartRows.filter((row) => finite(row.point.m80))
-        .map(({ point, time }) => ({ time, value: point.m80 as number })), fromTime, toTime),
+        .map(({ point, time }) => ({ time, value: point.m80 as number })), fromTime, toTime, true, gapSeconds),
       zM80Lower: withWindowWhitespace(chartRows.filter((row) => finite(row.point.m80))
-        .map(({ point, time }) => ({ time, value: -(point.m80 as number) })), fromTime, toTime),
+        .map(({ point, time }) => ({ time, value: -(point.m80 as number) })), fromTime, toTime, true, gapSeconds),
       firstTime,
       lastTime,
     };

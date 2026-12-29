@@ -19,7 +19,7 @@
 }
 ```
 
-این نمونه در تنظیمات فعلی WAN اعمال نشده است.
+گراف WAN (`TEH-TDC-F01-RE607-MCI-FWL-FG2601-01`) پروفایل جداگانه دارد: Foundation خاموش است و `min_train_rows`، `holdout_slots`، `calibration_slots` و `online_calibration_samples` به ترتیب ۱۰۰۰، ۵۰۰، ۳۰۰ و ۳۰ هستند تا تاریخچهٔ کم‌پشت سرعت WAN هم آموزش ببیند.
 
 - `tree_models`: حداقل یکی از `lightgbm` و `catboost` الزامی است. River برای هر مدل درختی جداگانه نگهداری می‌شود.
 - `foundation_models`: صفر تا دو گزینه از `toto` و `chronos`. آموزش و انتشار این مدل‌ها در فرایند Foundation انجام می‌شود.

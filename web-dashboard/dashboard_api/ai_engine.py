@@ -599,7 +599,7 @@ def _generate_holdout_replay(
     for target in eligible:
         origin = int(target) - STEP_MS
         index = index_by_ts.get(origin)
-        if index is None or index < 60 or int(target) not in actual_by_ts or origin not in actual_by_ts:
+        if index is None or index < 60 or int(target) not in actual_by_ts:
             continue
         history_ts = own_ts[index - 60:index + 1]
         if not feature_window_ready(history_ts, breaks=breaks) or target in breaks:

@@ -163,7 +163,7 @@ def _prepare_series(
     )
     if not len(y):
         return dict(audit, status="insufficient_history", feature_rows=0, segments=[],
-                    reason="Need sufficient input history and an observed one-step origin/target pair")
+                    reason="Need sufficient input history and an observed one-step target")
 
     # The impulse detector is explicitly causal: the current change is scored
     # against prior changes only. Computing it once over the source is therefore
@@ -250,6 +250,14 @@ def _prepare_series(
     if not segments:
         return dict(audit, status="insufficient_history", feature_rows=len(y), segments=[],
                     reason="No complete forecast segment after warm-up")
+    from collector_v4.grid import feature_grid
+    value_by_timestamp = {int(t): float(v) for t, v in zip(own_ts, own_values)}
+    if gap_seconds:
+        grid_slots, grid_indices = feature_grid(own_ts, gap_seconds, breaks)
+        value_by_timestamp = {
+            int(slot): float(own_values[int(index)])
+            for slot, index in zip(grid_slots, grid_indices)
+        }
     legacy_X = build_feature_rows(own_ts, own_values, legacy=True, max_gap_seconds=gap_seconds, breaks=breaks)[0]
     guard_X = build_feature_rows(own_ts, own_values, legacy=True, context=context, max_gap_seconds=gap_seconds, breaks=breaks)[0]
     return {
@@ -258,7 +266,7 @@ def _prepare_series(
         "legacy_guard": legacy_context(own_ts, own_values)[1],
         "feature_rows": len(y), "X": X, "y": y, "target_ts": target_ts,
         "target_actual": target_actual, "own_rows": own_rows, "peer_rows": peer_rows,
-        "own_value_by_timestamp": {int(t): float(v) for t, v in zip(own_ts, own_values)},
+        "own_value_by_timestamp": value_by_timestamp,
         "impulse_by_timestamp": impulse_by_timestamp,
         "segments": segments,
     }
