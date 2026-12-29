@@ -15,7 +15,6 @@ from ai_engine.durable import replace as durable_replace
 from ai_engine.normal_context import WEIGHT, REFERENCE_TTL, CONFIRM_SLOTS, DEFER_SLOTS, DRIFT_STEPS
 from ai_engine.contracts import ALL_MODELS as MODELS, FOUNDATION_MODELS, LOG_SCHEMA_VERSION, REFERENCE_POLICY
 import platform
-import statistics
 import threading
 import time
 from pathlib import Path
@@ -514,10 +513,11 @@ class DiagnosticLog:
             if not band.get("published"):
                 models[key] = None
                 continue
-            result = _pick(band,"lower","upper","mid","normal","lo","hi","l","u","side","n","returned",
+            result = _pick(band,"lower","upper","mid","normal","lo","hi","l","u","side","n","returned","archived_bounds",
                            "issued_ms","received_ms","classification","anomaly_reason")
             origin = band.get("origin_context") or {}
-            result.update(_pick(origin, "reference_policy", "reference_source", "weekly_source"))
+            result.update(_pick(origin, "reference_policy", "reference_source", "reference_reason", "weekly_source",
+                                "guard_state", "guard_age_slots", "guard_reason", "guard_release_reason"))
             for name in ("weekly_expected", "persistence", "shadow_mid", "residual_shadow"):
                 comparator = _number(origin.get(name))
                 if comparator is not None:
@@ -535,6 +535,7 @@ class DiagnosticLog:
         diagnostics = row.get("impulse_diagnostics") or {}
         eligibility = diagnostics.get("river_eligibility")
         continuity = _pick(diagnostics, "one_step", "missing_forecast_reason")
+        continuity.update(_pick(row, "missing_recent_slots", "latest_missing_slot_ms"))
         signature = (t, actual, models, point.get("change"), point.get("gap"), live.get("guard"),
                      live.get("input_value"), eligibility, continuity, row.get("status"))
         if self._slots.get(sid) == signature:

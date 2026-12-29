@@ -71,14 +71,14 @@ class Context:
         anchor = d.start-STEP if d.protected and d.start is not None else observed
         target = target or origin+STEP
         if d.protected and d.start is not None and target-d.start >= REFERENCE_TTL*STEP:
-            return historical_pattern(self.raw, origin, target, anchor)
+            return historical_pattern(self.raw, origin, target, anchor, match_prefix=True)
         # A later confirmation can release samples for subsequent estimates.
         # Reconstructing an earlier forecast must not see the later label.
         excluded = {t for t in range(anchor-15*STEP, anchor+STEP, STEP)
                     if t in self.blocked and self.label(t, observed) != "EXPECTED_TREND"}
         p = pattern(self.raw, origin, target, anchor=anchor, excluded=excluded)
         if p.matches < 2:
-            fallback = historical_pattern(self.raw, origin, target, anchor)
+            fallback = historical_pattern(self.raw, origin, target, anchor, match_prefix=d.protected)
             if fallback.matches >= 3 and fallback.confidence >= .4:
                 return fallback
         return p
@@ -98,13 +98,10 @@ class Context:
         if d.protected:
             source = "provisional"
             minimum = 3 if d.age+1 >= REFERENCE_TTL else 2
-            if p.source == "historical_median" and d.start is not None:
-                # Only the independent event baseline needs this check.
-                # Forecast features and recovery labels retain their own evidence.
-                p = historical_pattern(self.raw, t, t+STEP, d.start-STEP, match_prefix=True)
+            if p.source == "historical_median":
                 minimum = 3
-                if p.matches < minimum or p.confidence < .4:
-                    reference_reason = "incompatible_weekly_prefix"
+            if d.age+1 >= REFERENCE_TTL and (p.matches < minimum or p.confidence < .4):
+                reference_reason = "incompatible_weekly_prefix"
             if (state not in ("REFERENCE_UNCERTAIN", "DATA_GAP")
                     and p.matches >= minimum and p.confidence >= .4 and isfinite(p.expected)):
                 source, reference = p.source, p.expected
@@ -118,6 +115,7 @@ class Context:
                    for stamp in range(max(d.start or t, t-DEFER_SLOTS*STEP), t, STEP)
                    if stamp in self.labels and self.labels[stamp][0] == t]
         return dict(guard_state=state, guard_start_ms=d.start, guard_age_slots=d.age,
+                    guard_revision="confirmed-reversal-v1",
                     historical_support=d.support, confirmation_required=CONFIRM_SLOTS,
                     protected_current=d.protected,
                     event_reference_available=source != "provisional",
@@ -152,6 +150,8 @@ class Shock:
     support_mask: int = 0
     quiet: int = 0
     historical_seen: bool = False
+    crossed_base: bool = False
+    return_count: int = 0
 
 
 def _detect(t, x, history):
@@ -183,6 +183,16 @@ def _advance(ctx, shock, t, x):
         shock.historical_seen = True
         reference = p.expected
     short = age <= 5 and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
+    # A rise followed by a trough can have a severe peak-to-trough change
+    # even when both are close to the pre-event level. Require a confirmed
+    # return on the original side, not just a rebound from the trough.
+    if 0 < age <= 5:
+        shock.crossed_base |= delta*shock.jump < 0
+        near = (shock.crossed_base and delta*shock.jump > 0 and x > 0
+                and abs(delta) <= .05 and p.source == "scaled_shape"
+                and p.matches >= 3 and p.confidence >= .6 and abs(x-p.expected) <= .055)
+        shock.return_count = shock.return_count+1 if near else 0
+        short = short or (shock.return_count >= 2 and abs(x-ctx.raw[t-STEP]) <= .02)
     if age and x > 0 and (short or (age < REFERENCE_TTL and abs(delta) <= tol) or
                 (5 < age < REFERENCE_TTL and not shock.severe and reliable
                  and abs(x-reference) <= tol and p.confidence >= .6)):
@@ -201,8 +211,10 @@ def _advance(ctx, shock, t, x):
     # Check absolute levels as well as trajectory. A flat outage can look
     # identical to a normal curve after scaling it to today's reduced level.
     if age >= 15:
-        absolute = (p if p.source == "historical_median" else
-                    historical_pattern(ctx.raw, t-STEP, t, shock.start-STEP))
+        # Returning to a recurring absolute level can end protection even
+        # when those weeks were unsuitable as a pre-incident alarm baseline.
+        # Never publish this independent recovery check as an event reference.
+        absolute = historical_pattern(ctx.raw, t-STEP, t, shock.start-STEP)
         supported = (quiet and x > 0 and absolute.matches >= 3 and absolute.confidence >= .4
                      and absolute.spread <= .12
                      and abs(x-absolute.expected) <= min(.10, max(.04, 2*absolute.spread)))
@@ -220,12 +232,12 @@ def _advance(ctx, shock, t, x):
         if shock.quiet >= 2 and recurring_level(ctx.raw, t, shock.start-STEP):
             return Decision("RECOVERY", shock.start, age, reason="recurring_level",
                             release="independent_weekly_confirmation"), x, None
-        if reliable and absolute.matches >= 3 and absolute.spread <= .12:
+        if reliable and p.matches >= 3 and p.spread <= .12:
             return Decision("POSSIBLE_INCIDENT", shock.start, age, reference,
                             "confirming_recovery" if supported else "historical_deviation",
                             support=votes), x, shock
         return Decision("REFERENCE_UNCERTAIN", shock.start, age,
-                        reason="expired_without_consensus", support=votes), x, shock
+                        reason="incompatible_weekly_prefix", support=votes), x, shock
     close = max(.025, min(.085, 2*p.spread+tol))
     matches = sum(move*delta > 0 and abs(move-delta) <= close for move in p.moves)
     compatible = (not shock.severe and p.confidence >= .4 and matches >= 2
@@ -258,7 +270,7 @@ def _advance(ctx, shock, t, x):
                     support=shock.support_mask.bit_count(), local_reference=local), live, shock
 
 
-def build_context(times, values):
+def build_context(times, values, *, breaks=None):
     ctx = Context()
     history = deque(maxlen=30)
     shock = previous = None
@@ -268,7 +280,15 @@ def build_context(times, values):
             raise ValueError("Expected strictly ordered, unique observations")
         gap = previous is not None and t-previous != STEP
         previous = t
-        if gap or not isfinite(value) or value < 0:
+        if gap and breaks is not None and t not in breaks and isfinite(value) and value >= 0:
+            # No adjacent measured step: restart the step detector without
+            # declaring a source outage or accepting an unconfirmed recovery.
+            history.clear()
+            if shock is not None:
+                ctx.decisions[t] = Decision("REFERENCE_UNCERTAIN", reason="no_adjacent_observation")
+                ctx.blocked.add(t)
+                shock = None
+        elif gap or not isfinite(value) or value < 0:
             history.clear()
             shock = None
             ctx.decisions[t] = Decision("DATA_GAP", reason="missing_or_invalid")

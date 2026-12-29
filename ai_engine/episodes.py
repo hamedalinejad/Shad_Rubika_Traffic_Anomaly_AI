@@ -6,7 +6,7 @@ from ai_engine import band_evidence
 from ai_engine.graph_config import config
 from collector_v4.observed_events import detect
 from ai_engine.weekly import WEEKS, weekly_values
-from collector_v4.grid import DAY_MS as DAY, STEP_MS as STEP  # noqa: F401 - API exports
+from collector_v4.grid import DAY_MS as DAY, STEP_MS as STEP, source_breaks  # noqa: F401 - API exports
 
 LOOKBACK = WEEKS * 7
 WARM = 180 * STEP
@@ -48,6 +48,8 @@ def analyze(rows, start, end, *, root, sid):
             if int(r['timestamp_ms']) <= end and isfinite(float(r['value'])) and float(r['value']) >= 0}
     evidence, failures, pending = band_evidence.load(root, sid, rows, start-WARM, end)
     changes = detect(data, start, end)
+    tolerance = config.profile(sid).max_sample_gap_seconds
+    breaks = source_breaks(rows, tolerance)
     points, events, active = [], [], {}
     previous = None
 
@@ -57,7 +59,7 @@ def analyze(rows, start, end, *, root, sid):
             event.update(status=reason, end=at)
 
     for t in sorted(k for k in data if k >= start-WARM):
-        gap = previous is not None and t-previous != STEP
+        gap = previous is not None and (t in breaks if tolerance else t-previous != STEP)
         if gap:
             for name in list(active):
                 close(name, 'gap', previous)

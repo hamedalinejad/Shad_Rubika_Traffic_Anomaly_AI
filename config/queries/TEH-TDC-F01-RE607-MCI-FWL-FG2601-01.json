@@ -1,0 +1,20 @@
+{
+  "from": "now-15m",
+  "to": "now",
+  "queries": [
+    {
+      "refId": "D",
+      "dataset": "zabbix",
+      "editorMode": "code",
+      "datasource": {
+        "type": "mysql",
+        "uid": "32DK0lc4z"
+      },
+      "rawSql": "SELECT clock*1000 ,value as 'TEH-TDC-F01-RE607-MCI-FWL-FG2601-01' FROM zabbix.history_uint WHERE itemid = '832472' ",
+      "format": "table",
+      "rawQuery": true,
+      "maxDataPoints": 2000,
+      "intervalMs": 1000
+    }
+  ]
+}

@@ -47,7 +47,7 @@ def reconcile(store, cfg, now):
     return low,high,full
 
 
-def _choose(rows, needed):
+def _choose(rows, needed, *, native=False):
     closest, ambiguous = {}, set()
     for ts, raw in rows:
         try:
@@ -56,6 +56,8 @@ def _choose(rows, needed):
             val = Decimal(str(raw))
             if slot not in needed or not val.is_finite() or not 0 <= val <= Decimal('1e30'):
                 continue
+            if native:
+                slot, distance = ts, 0
             if slot not in closest or distance < closest[slot][0]:
                 closest[slot] = (distance,ts,val)
                 ambiguous.discard(slot)
@@ -93,16 +95,22 @@ def run(store, cfg, graph, client, query_hash, semaphore, now, fetch):
         if needed:
             # Exact inverse of canonical_slot, including the older +60s tie.
             left,right=min(needed)-TOLERANCE_MS+1,max(needed)+TOLERANCE_MS+1
+            native = bool(graph.get("max_sample_gap_seconds"))
+            if native:
+                left = min(needed)-graph["max_sample_gap_seconds"]*1000-STEP_MS+1
+                right = min(high, max(needed)+STEP_MS)+1
             try:
                 rows,_,_,errors=fetch(client,graph,left,right,2000,0,request_semaphore=semaphore)
-                candidates=_choose(rows,needed)
+                requested = range(canonical_slot(left)[0], canonical_slot(right-1)[0]+STEP_MS, STEP_MS) if native else needed
+                candidates=_choose(rows,requested,native=native)
                 if errors:
                     error=str(errors[0].get('message','query failed'))[:180]
             except Exception as exc:
                 error=f'{type(exc).__name__}: {exc}'[:180]
         with store.data_snapshot_lock(wait_seconds=30):
             have,_=_existing_slots_unlocked(store,first,last+STEP_MS)
-            keep=[p for p in candidates if canonical_slot(p[0])[0] not in have]
+            keep=candidates if graph.get("max_sample_gap_seconds") else [
+                p for p in candidates if canonical_slot(p[0])[0] not in have]
             if keep:
                 store._insert_points_unlocked(keep,query_hash,historical_backfill=True)
             have,unusable=_existing_slots_unlocked(store,first,last+STEP_MS)

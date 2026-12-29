@@ -63,6 +63,7 @@ type Report = {
   trained_at_ms?: number; model_version?: number; feature_version?: number;
 };
 type Signal = {
+  missing_recent_slots?:number; latest_missing_slot_ms?:number|null;
   status?: string; candidate_forecasts_settled?: number; river_updates_this_cycle?: number;
   impulse_samples_excluded?: number; forecast_horizon_points?: number;
   active_model?: string; river_model_cards?: Record<string, Fields>; adaptation?: Fields;
@@ -72,6 +73,7 @@ type Signal = {
   live_behavior?: {clock?: {state:string; checked_ms:number; due_ms:number}; guard?: {
     guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string;
     protected_current?:boolean; event_reference_available?:boolean; reference_expired?:boolean;
+    event_reference_reason?:string|null;
     historical_support?:number; confirmation_required?:number; guard_deviation_pct?:number|null;
     raw_guard_difference_pct?:number|null; guard_release_reason?:string|null;
   }};

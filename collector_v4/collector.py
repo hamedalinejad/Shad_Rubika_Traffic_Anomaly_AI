@@ -51,9 +51,17 @@ def load_registry():
         graph_id = str(graph.get("graph_id") or "")
         series_id = str(graph.get("series_id") or "")
         itemid = str(graph.get("itemid") or "")
-        if graph_id in seen_graphs or not re.fullmatch(r"[A-Za-z0-9_-]+", graph_id):
+        legacy = graph.get("legacy_store_id")
+        if legacy:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", legacy) or legacy.casefold() in seen_graphs:
+                raise ValueError(f"Duplicate or unsafe legacy store: {legacy}")
+            seen_graphs.add(legacy.casefold())
+        gap = graph.get("max_sample_gap_seconds", 0)
+        if type(gap) is not int or (gap and not 120 <= gap <= 3600):
+            raise ValueError(f"{graph_id}: invalid max_sample_gap_seconds")
+        if graph_id.casefold() in seen_graphs or not re.fullmatch(r"[A-Za-z0-9_-]+", graph_id):
             raise ValueError(f"Duplicate or unsafe graph id: {graph_id}")
-        if series_id in seen_series or not re.fullmatch(r"[A-Za-z0-9_-]+", series_id):
+        if series_id.casefold() in seen_series or not re.fullmatch(r"[A-Za-z0-9_-]+", series_id):
             raise ValueError(f"Duplicate or unsafe series id: {series_id}")
         if not re.fullmatch(r"[0-9]+", itemid):
             raise ValueError(f"{graph_id}: itemid must contain digits only.")
@@ -64,8 +72,8 @@ def load_registry():
         if root not in query_path.parents or not query_path.is_file():
             raise ValueError(f"{graph_id}: query_file is missing or outside the project root.")
         graph["itemid"] = itemid
-        seen_graphs.add(graph_id)
-        seen_series.add(series_id)
+        seen_graphs.add(graph_id.casefold())
+        seen_series.add(series_id.casefold())
     return cfg
 
 
@@ -450,6 +458,12 @@ def _fetch(client, graph, ranges, cfg, store, query_hash, *, historical_ranges=N
                         source_lag_seconds=float(cfg.get("expected_source_lag_seconds", LAG_SECONDS)),
                         grace_seconds=float(cfg.get("arrival_grace_seconds", 60)),
                     )
+                    if graph.get("max_sample_gap_seconds"):
+                        # The persisted native interval audit in repair.run
+                        # owns coverage; a two-minute phase is not required.
+                        timing_stats.update(expected_points=0, missing_points=0, off_grid_points=0,
+                                            audit_mature=False, missing_ranges=[], coverage_ratio=None,
+                                            timestamp_phase_assessment="irregular_native")
                     stats.update(timing_stats)
                     stats["request_attempts"] = int(request_count)
                     rolling = (start,end) in rolling_ranges
@@ -761,10 +775,16 @@ def _early_probe(cfg, graph, store, semaphore):
     latest = latest_eligible_timestamp_ms(graph, now_ms=now, before_ms=now+1)
     if latest is None:
         return True
-    target = canonical_slot(latest)[0] + STEP_MS
-    if target > due_slot(now, int(graph["early_probe_lag_seconds"])):
-        return True
-    left, right = target-TOLERANCE_MS+1, min(now, target+TOLERANCE_MS+1)
+    if graph.get("max_sample_gap_seconds"):
+        # A later measurement may arrive in the same model interval.
+        left, right = max(latest+1, now-graph["max_sample_gap_seconds"]*1000), now+1
+        if left >= right:
+            return True
+    else:
+        target = canonical_slot(latest)[0] + STEP_MS
+        if target > due_slot(now, int(graph["early_probe_lag_seconds"])):
+            return True
+        left, right = target-TOLERANCE_MS+1, min(now, target+TOLERANCE_MS+1)
     points, _, _, errors = _fetch_chunk(_client(cfg), graph, left, right, 2000, 0,
                                         request_semaphore=semaphore)
     if errors:
@@ -886,7 +906,10 @@ def main():
                     except (OSError, RuntimeError):
                         latest = None
                     due = due_slot(now, int(graph.get("expected_source_lag_seconds", lag)))
-                    if not latest or canonical_slot(latest)[0] < due:
+                    if latest and graph.get("max_sample_gap_seconds") and graph.get("early_probe_lag_seconds") is not None:
+                        needed.append(graph["graph_id"])
+                        early_ids.add(graph["graph_id"])
+                    elif not latest or canonical_slot(latest)[0] < due:
                         needed.append(graph["graph_id"])
                     elif (graph.get("early_probe_lag_seconds") is not None
                           and canonical_slot(latest)[0] < due_slot(now, int(graph["early_probe_lag_seconds"]))):

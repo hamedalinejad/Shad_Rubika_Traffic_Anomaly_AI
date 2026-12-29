@@ -548,7 +548,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                      peer_timestamps_ms: list[int], peer_values: list[float],
                      output: Path,
                      progress_callback: Callable[..., None] | None = None,
-                     model_generation_id: str | None = None) -> dict[str, Any]:
+                     model_generation_id: str | None = None, *, breaks=()) -> dict[str, Any]:
     profile = config.profile(series_id)
     generation_id = str(model_generation_id or uuid.uuid4().hex)
     training_started = time.perf_counter()
@@ -556,17 +556,17 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     if progress_callback:
         progress_callback("preparing", "started", 0, 1)
     from ai_engine.normal_context import build_context
-    context = build_context(timestamps_ms, values)
+    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None)
     X, y, target_ts, _actual_values = build_feature_rows(
         timestamps_ms, values, peer_timestamps_ms, peer_values,
-        context=context,
+        context=context, max_gap_seconds=profile.max_sample_gap_seconds, breaks=breaks,
         progress_callback=(lambda current, total: progress_callback("preparing", "progress", current, total))
         if progress_callback else None,
     )
     feature_elapsed_seconds = time.perf_counter() - feature_started
     if progress_callback:
         progress_callback("preparing", "completed", len(y), len(timestamps_ms))
-    possible_targets = max(0, len(timestamps_ms) - 61)
+    possible_targets = max(0, len(timestamps_ms) - (1 if profile.max_sample_gap_seconds else 61))
     skipped = possible_targets - len(y)
 
     # Strict chronological split shared by both algorithms: train -> validation ->
@@ -577,7 +577,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         raise ValueError(
             f"{series_id}: need {profile.min_train_rows + 300 + 500} eligible targets including validation, "
             f"calibration and holdout; got {len(y)} of {possible_targets} observed targets "
-            f"({skipped} lack 61 consecutive inputs)"
+            f"({skipped} lack an observed one-step pair or enough input history)"
         )
 
     train_X, train_y = X[:calibration_start], y[:calibration_start]
@@ -968,18 +968,27 @@ def fit_walkforward_snapshot(
 
 def live_feature_dict(timestamps_ms: list[int], values: list[float],
                       peer_timestamps_ms: list[int], peer_values: list[float], *,
-                      context=None, legacy=False) -> dict[str, float]:
+                      context=None, legacy=False, max_gap_seconds=0) -> dict[str, float]:
     # Avoid copying 51 days of telemetry ten times per model and cycle.
     from bisect import bisect_left
     from ai_engine.weekly import WEEKS, WEEK
-    ts = np.asarray(timestamps_ms[-61:],dtype=np.int64)
-    if len(timestamps_ms)!=len(values) or len(ts)<61 or np.any(np.diff(ts)!=STEP_MS):
+    if len(timestamps_ms) != len(values):
+        raise ValueError("Mismatched timestamp/value counts")
+    if not legacy and context is None:
+        from ai_engine.normal_context import build_context
+        context = build_context(timestamps_ms, values)
+        values = context.clean
+    if max_gap_seconds and not legacy:
+        from collector_v4.grid import feature_grid
+        tail, indices = feature_grid(timestamps_ms[-61:], max_gap_seconds)
+        recent = values[-61:]
+        values = [recent[i] for i in indices[-61:]]
+        ts = np.asarray(tail[-61:], dtype=np.int64)
+    else:
+        ts = np.asarray(timestamps_ms[-61:],dtype=np.int64)
+    if len(ts)<61 or np.any(np.diff(ts)!=STEP_MS):
         raise ValueError("Need 61 contiguous two-minute points for live prediction")
     if not legacy:
-        if context is None:
-            from ai_engine.normal_context import build_context
-            context = build_context(timestamps_ms, values)
-            values = context.clean
         log = np.log1p(np.asarray(values[-61:], dtype=float))
         vector = _feature_vector(ts, log, len(ts)-1, None, context.raw, context)
         return {f"f{i}": float(v) for i, v in enumerate(vector)}

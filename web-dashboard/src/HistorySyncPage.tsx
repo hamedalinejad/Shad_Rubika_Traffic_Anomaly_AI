@@ -5,6 +5,7 @@ import "./HistorySyncPage.css";
 
 type Query = { graph_id: string; series_id: string; display_name: string };
 type SyncReport = {
+  max_sample_gap_seconds?: number | null;
   status?: string; phase?: string; percent?: number; message?: string;
   graph_id?: string; mode?: string; days?: number; task_count?: number;
   completed_tasks?: number; missing_before?: number; missing_after?: number;
@@ -17,6 +18,7 @@ type SyncReport = {
 type SyncResponse = { queries: Query[]; running: boolean; progress: SyncReport; started_at_ms?: number };
 type GapRange = { start_ms: number; end_ms: number; missing_slots: number; unusable_slots: number; repair_method: string };
 type SyncPreview = {
+  max_sample_gap_seconds?: number | null;
   ok: boolean; read_only: boolean; graph_id: string; series_id: string; display_name: string;
   days: number; window_from_ms: number; first_expected_slot_ms: number; window_to_exclusive_ms: number;
   last_expected_slot_ms: number; maturity_lag_seconds: number;
@@ -75,9 +77,13 @@ export function HistorySyncPage() {
   useEffect(() => {
     alive.current = true;
     const first = window.setTimeout(() => void load(), 0);
-    const timer = window.setInterval(() => void load(), 3_000);
+    // Only poll frequently while a sync is actually running; otherwise check
+    // rarely so an idle open tab does not hammer the backend or the CPU.
+    const timer = window.setInterval(() => {
+      if (snapshot?.running) void load();
+    }, 30_000);
     return () => { alive.current = false; window.clearTimeout(first); window.clearInterval(timer); };
-  }, [load]);
+  }, [load, snapshot?.running]);
 
   const begin = async () => {
     if (!graphId || busy || snapshot?.running) return;
@@ -157,14 +163,14 @@ export function HistorySyncPage() {
   return <section className="history-sync-page" aria-label="Collector V4 History Sync">
     <div className="history-sync-heading">
       <div className="history-sync-icon"><Database size={22} /></div>
-      <div><small>COLLECTOR V4 · HOT / COLD RECONCILIATION</small><h2>History Sync</h2><p>Scan the selected query's full two-minute history; keep valid observations immutable and repair missing slots safely.</p></div>
+      <div><small>COLLECTOR V4 · HOT / COLD RECONCILIATION</small><h2>History Sync</h2><p>Check source history and recover missing measurements for the selected graph.</p></div>
     </div>
     <div className="history-sync-layout">
       <section className="history-sync-card">
         <h3><Waves size={16}/> Source and window</h3>
         <label>Collector V4 query
           <select value={graphId} onChange={event => setGraphId(event.target.value)} disabled={working || busy}>
-            {(snapshot?.queries || []).map(query => <option key={query.graph_id} value={query.graph_id}>{query.display_name} · {query.graph_id}</option>)}
+            {(snapshot?.queries || []).map(query => <option key={query.graph_id} value={query.graph_id}>{query.display_name}{query.display_name !== query.graph_id && ` · ${query.graph_id}`}</option>)}
           </select>
         </label>
         <label>Sync history (days)
@@ -177,12 +183,12 @@ export function HistorySyncPage() {
         {mode === "csv" && <label>CSV with timestamp_ms and value columns
           <span className="history-sync-file"><FileUp size={16} /><input type="file" accept=".csv,text/csv" disabled={working || busy} onChange={event => setCsvFile(event.target.files?.[0] || null)} />{csvFile && <small>{csvFile.name} · {(csvFile.size / 1024).toFixed(0)} KiB</small>}</span>
         </label>}
-        <div className="history-sync-safety"><ShieldCheck size={18}/><span>Gap-only insert · raw timestamps preserved · no overwrite · Hot/Cold verification · missing data never fabricated.</span></div>
+        <div className="history-sync-safety"><ShieldCheck size={18}/><span>Raw timestamps preserved · no overwrite · Hot/Cold verification · missing data never fabricated.</span></div>
         <button className="history-sync-start" type="button" disabled={working || busy || !graphId || (mode === "csv" && !csvFile)} onClick={() => void begin()}>
           <RefreshCw size={17} className={working ? "history-sync-spin" : ""}/>{working ? "Sync running…" : busy ? "Starting…" : "Start history sync"}
         </button>
         {working && <button className="history-sync-stop" type="button" onClick={() => void stop()} disabled={busy}>Stop sync safely</button>}
-        <small className="history-sync-hint">CSV supports Unix seconds, milliseconds, or timezone-aware ISO 8601. Samples up to 60 seconds late are accepted. An exact midpoint belongs to the earlier odd minute. The CSV must use the selected query’s original units (Traffic bps / Sessions count). Source data must genuinely exist; an unreachable or empty source cannot produce missing measurements.</small>
+        <small className="history-sync-hint">CSV supports Unix seconds, milliseconds, or timezone-aware ISO 8601. Use the original measurement units. {preview?.max_sample_gap_seconds ? "Sync checks the entire window for distinct source timestamps." : "An exact midpoint belongs to the earlier odd minute."}</small>
       </section>
       <section className="history-sync-card" aria-live="polite">
         <div className="history-sync-progress-header"><h3>Sync progress</h3><span className={successful ? "history-sync-ready" : ""}>{(p.status || "idle").toUpperCase()}</span></div>
@@ -205,15 +211,15 @@ export function HistorySyncPage() {
         {error && <div className="history-sync-alert" role="alert"><AlertCircle size={16}/>{error}</div>}
         {p.error && <div className="history-sync-alert" role="alert"><AlertCircle size={16}/>{p.error}</div>}
         {notice && <p className="history-sync-notice"><CheckCircle2 size={16}/>{notice}</p>}
-        {successful && <p className="history-sync-notice"><CheckCircle2 size={16}/>All expected mature two-minute slots in the selected window have usable observations.</p>}
-        {p.status === "partial" && <p className="history-sync-alert"><AlertCircle size={16}/>Some slots remain missing. This is not a successful 100% recovery; check source availability and retry.</p>}
+        {successful && <p className="history-sync-notice"><CheckCircle2 size={16}/>{p.graph_id} · No uncovered intervals under the configured sampling policy.</p>}
+        {p.status === "partial" && <p className="history-sync-alert"><AlertCircle size={16}/>Review remaining gaps, conflicting values and failed requests.</p>}
       </section>
     </div>
     <section className="history-sync-card history-sync-audit-card" aria-live="polite" aria-label="Selected query history audit">
       <div className="history-sync-audit-heading">
         <div>
           <h3><Waves size={17}/> Selected query · read-only history audit</h3>
-          <p>Automatic inventory of valid two-minute slots in both Hot and Cold. Selecting a query or changing the history window refreshes this report without modifying stored data.</p>
+          <p>{preview?.max_sample_gap_seconds ? `Audit checkpoints are two minutes apart. Intervals up to ${preview.max_sample_gap_seconds} seconds between samples are normal. Coverage counts checkpoints, not raw samples.` : "Automatic inventory of valid two-minute slots in both Hot and Cold."}</p>
         </div>
         <span className="history-sync-audit-readonly"><ShieldCheck size={14}/> READ ONLY</span>
       </div>
@@ -221,7 +227,7 @@ export function HistorySyncPage() {
       {previewError && <div className="history-sync-alert" role="alert"><AlertCircle size={16}/>{previewError}</div>}
       {preview && <>
         <div className="history-sync-audit-range">
-          <div><span>QUERY</span><strong>{preview.display_name} · {preview.series_id}</strong></div>
+          <div><span>QUERY</span><strong>{preview.display_name}{preview.display_name!==preview.series_id && ` · ${preview.series_id}`}</strong></div>
           <div><span>REQUESTED WINDOW</span><strong>{preview.days} days</strong></div>
           <div><span>FIRST EXPECTED SLOT</span><strong>{formatIranTime(preview.first_expected_slot_ms)}</strong></div>
           <div><span>LAST EXPECTED SLOT</span><strong>{formatIranTime(preview.last_expected_slot_ms)}</strong></div>
@@ -229,7 +235,7 @@ export function HistorySyncPage() {
         </div>
         <div className="history-sync-audit-stats">
           <div><span>Expected slots</span><strong>{fmt(preview.expected_slots)}</strong></div>
-          <div><span>Valid / present</span><strong>{fmt(preview.eligible_slots)}</strong></div>
+          <div><span>Covered slots</span><strong>{fmt(preview.eligible_slots)}</strong></div>
           <div className={preview.missing_slots ? "is-warning" : "is-good"}><span>Missing slots</span><strong>{fmt(preview.missing_slots)} <small>({preview.missing_pct.toFixed(2)}%)</small></strong></div>
           <div className={preview.unusable_slots ? "is-warning" : ""}><span>Unusable / conflicted</span><strong>{fmt(preview.unusable_slots)}</strong></div>
           <div><span>Coverage</span><strong>{preview.coverage_pct.toFixed(2)}%</strong></div>
@@ -257,11 +263,13 @@ export function HistorySyncPage() {
           {preview.has_more_gaps && <button className="history-sync-more" type="button" disabled={loadingMoreGaps} onClick={() => void loadMoreGaps()}>
             {loadingMoreGaps ? "Loading…" : `Load next ${preview.gap_limit} gap ranges`}
           </button>}
-        </div> : <div className="history-sync-audit-empty"><CheckCircle2 size={18}/> All expected mature slots have valid observations in Hot/Cold.</div>}
+        </div> : <div className="history-sync-audit-empty"><CheckCircle2 size={18}/> No uncovered intervals found.</div>}
         <div className="history-sync-audit-how">
           <strong>How will these gaps be repaired?</strong>
           <p>Only mature source data is audited; the newest {Math.ceil(preview.maturity_lag_seconds / 60)} minutes are excluded to avoid flagging source-delay slots as missing. The first and last expected timestamps above are the exact canonical two-minute slots in the selected window.</p>
-          {mode === "grafana"
+          {preview.max_sample_gap_seconds
+            ? <p>Sync checks all timestamps in the selected window, including intervals with existing measurements. It preserves distinct native timestamps and rejects ambiguous values.</p>
+            : mode === "grafana"
             ? <p>Grafana mode fetches only the listed missing intervals in chunks of at most 90 consecutive two-minute slots (3 hours). Immediately before every insert, Hot and Cold are scanned again; a point that arrived from the live collector meanwhile is skipped. Existing valid observations are never overwritten.</p>
             : <p>CSV mode accepts only rows whose timestamps map to these missing canonical slots. Existing valid points are skipped, ambiguous equal-distance values are rejected, and any gap without a matching valid CSV row remains explicitly missing for a later retry.</p>}
           <p>Slots already marked unusable or conflicted are never silently overwritten or counted as valid. They are highlighted for review; a source re-fetch alone does not automatically erase an existing conflict record.</p>

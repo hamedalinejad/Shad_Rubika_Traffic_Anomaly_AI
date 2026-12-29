@@ -27,7 +27,7 @@ import {
 import type { CanvasRenderingTarget2D } from "fancy-canvas";
 import "./FormulaV3AnalysisChart.css";
 
-type ActualPoint = { timestamp_ms: number; baseline_slot_timestamp_ms?: number; value: number };
+type ActualPoint = { timestamp_ms: number; baseline_slot_timestamp_ms?: number; value: number; model_interval_closed?: boolean };
 type ModelPoint = {
   timestamp_ms: number;
   baseline_slot_timestamp_ms?: number;
@@ -73,6 +73,7 @@ type ModelPoint = {
   status: string;
 };
 type SeriesInput = {
+  max_sample_gap_seconds?: number | null;
   series_id?: string | null;
   label: string;
   unit?: string;
@@ -121,10 +122,11 @@ function withWindowWhitespace<T extends { time: UTCTimestamp }>(
   fromTime: UTCTimestamp | null,
   toTime: UTCTimestamp | null,
   breakGaps=true,
+  maxGapSeconds=120,
 ): Array<T | { time: UTCTimestamp }> {
   const sorted = [...new Map(points.map(p=>[p.time,p] as const)).values()].sort((a,b)=>a.time-b.time);
   const result: Array<T | { time: UTCTimestamp }> = sorted.map((p,i)=>
-    breakGaps && sorted[i+1] && sorted[i+1].time-p.time>120 && "value" in p
+    breakGaps && sorted[i+1] && sorted[i+1].time-p.time>maxGapSeconds && "value" in p
       ? {...p, color:"transparent"} : p);
   const present = new Set(points.map((point) => Number(point.time)));
   if (fromTime !== null && !present.has(Number(fromTime))) result.push({ time: fromTime });
@@ -253,7 +255,7 @@ function treeCurve(points:ModelPoint[]|undefined,key:"lightgbm"|"catboost",rows:
   if (source==="replay") return (points??[]).flatMap(p=>p.source_kind==="walkforward_replay" ? [p] :
     p.walkforward_point ? [p.walkforward_point] : []);
   if (source==="issued") points=points?.filter(p=>p.source_kind==="live_candidate" &&
-    p.status==="FORECAST_PENDING" && p.forecast_horizon_steps===1);
+    p.status==="FORECAST_PENDING");
   const values=new Map((points??[]).filter(p=>Number.isFinite(p.timestamp_ms)).map(p=>[p.timestamp_ms,p]));
   for (const row of rows) {
     const b=row.bands[key];
@@ -694,10 +696,15 @@ export function FormulaV3AnalysisChart({
     const values = new Map<number, number>();
     for (const point of [...(series.points??[])].sort((a,b)=>a.timestamp_ms-b.timestamp_ms)) {
       if (!Number.isFinite(point.timestamp_ms) || !Number.isFinite(point.value)) continue;
-      values.set(monitored ? actualChartTimestamp(point) : point.timestamp_ms, point.value);
+      if (point.model_interval_closed !== false)
+        values.set(monitored ? actualChartTimestamp(point) : point.timestamp_ms, point.value);
     }
     return values;
   }, [series.points,monitored]);
+  // Keep the full source trace independent of one-value-per-target scoring.
+  const native = useMemo(() => !frozenMode && series.max_sample_gap_seconds
+    ? new Map(series.points.map(p=>[p.timestamp_ms,p.value] as const)) : null,
+    [frozenMode,series.max_sample_gap_seconds,series.points]);
   const sid = monitored && !frozenMode ? (series.series_id ?? null) : null;
   const episodeData=useEpisodeData(sid,!!historical,liveByTime);
   const [treeSource,setTreeSource]=useState("auto");
@@ -783,8 +790,10 @@ export function FormulaV3AnalysisChart({
       })),
       expected: withWindowWhitespace(chartRows.filter(({ point }) => finite(point.expected))
         .map(({ point, time }) => ({ time, value: point.expected as number })), fromTime, toTime),
-      observed: withWindowWhitespace(chartRows.filter((row) => finite(row.actual))
-        .map((row) => ({ time: row.time, value: row.actual as number })), fromTime, toTime),
+      observed: withWindowWhitespace(native
+        ? Array.from(native, ([stamp,value])=>({time:toChartTime(stamp),value}))
+        : chartRows.filter((row) => finite(row.actual)).map((row) => ({ time: row.time, value: row.actual as number })),
+        fromTime, toTime, true, series.max_sample_gap_seconds || 120),
       aiLightgbmExpected: withWindowWhitespace(chartRows.filter((row) => row.aiLightgbm && row.aiLightgbm.status !== "FORECAST_PENDING" && finite(row.aiLightgbm.expected))
         .map((row) => ({ time: row.time, value: row.aiLightgbm?.expected as number })), fromTime, toTime),
       aiLightgbmFuture: withWindowWhitespace((() => {
@@ -841,7 +850,7 @@ export function FormulaV3AnalysisChart({
       firstTime,
       lastTime,
     };
-  }, [future, chartRows, monitored, windowFromMs, windowToMs]);
+  }, [future, chartRows, monitored, windowFromMs, windowToMs, native, series.max_sample_gap_seconds]);
   const canUseLogScale = useMemo(() => {
     const chartYValues = [
       // withWindowWhitespace intentionally adds time-only points at the
@@ -1399,7 +1408,9 @@ export function FormulaV3AnalysisChart({
       : [];
     zUpper.setData(guideData);
     zLower.setData(guideData.map((item) => ({ time: item.time, value: -3 })));
-    zZero.setData(guideData.map((item) => ({ time: item.time, value: 0 })));
+    const guideTimes = native ? [...new Set([...chartInput.observed.map(p=>p.time),...chartRows.map(p=>p.time)])]
+      .sort((a,b)=>a-b) : guideData.map(p=>p.time);
+    zZero.setData(guideTimes.map(time => ({ time, value: 0 })));
     zM50Upper.setData(chartInput.zM50Upper);
     zM50Lower.setData(chartInput.zM50Lower);
     zM80Upper.setData(chartInput.zM80Upper);
@@ -1432,9 +1443,9 @@ export function FormulaV3AnalysisChart({
         main.timeScale().fitContent();
       }
     }
-    chartDataLengthRef.current = chartRows.length;
+    chartDataLengthRef.current = native ? guideTimes.length : chartRows.length;
     chartLastTimestampRef.current = chartRows.length ? Number(chartRows[chartRows.length - 1].time) : null;
-  }, [chartInput, chartRows, series.unit]);
+  }, [chartInput, chartRows, series.unit, native]);
 
   useEffect(() => {
     mainChartRef.current?.priceScale("right").applyOptions({
@@ -1901,7 +1912,9 @@ export function FormulaV3AnalysisChart({
       } finally { busy = false; }
     };
     void refresh();
-    const timer = window.setInterval(refresh, 20000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") refresh();
+    }, 20000);
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [sid, historical, foundationWindowKey, windowFromMs, windowToMs]);
 
@@ -1943,6 +1956,7 @@ export function FormulaV3AnalysisChart({
   const foundationIndex = useMemo(()=>new Map(families.map(({id})=>
     [id,new Map((activeData[id]?.points ?? []).map(row=>[row[0], row] as const))] as const)),[activeData]);
   const hovered = cursor == null ? undefined : selectedRow;
+  const displayedActual = native && cursor != null ? native.get(cursor) : hovered?.actual;
   const sample = cursor == null ? undefined : episodeData.index.get(cursor);
   const pendingBands = !historical && !episodeData.report?.stale && cursor===episodeData.end+120000
     ? episodeData.report?.pending : undefined;
@@ -1950,7 +1964,7 @@ export function FormulaV3AnalysisChart({
   const focusedBand = cursorBands?.[layers.model];
   const modelName = modelNames[layers.model];
   const legend = [
-    {label:"واقعی",color:"#2563eb",visible:eventFocus || showObserved,value:hovered?.actual},
+    {label:"واقعی",color:"#2563eb",visible:eventFocus || showObserved,value:displayedActual},
     {label:"Formula V3",color:"#7c3aed",visible:!eventFocus && showExpected,value:hovered?.point.expected},
     {label:"LightGBM",color:"#0891b2",visible:!eventFocus && showAiLightgbm,value:hovered?.aiLightgbm?.status==="FORECAST_PENDING" && !future ? null : hovered?.aiLightgbm?.expected},
     {label:"CatBoost",color:"#d97706",visible:!eventFocus && showAiCatboost,value:hovered?.aiCatboost?.status==="FORECAST_PENDING" && !future ? null : hovered?.aiCatboost?.expected},
@@ -1968,12 +1982,14 @@ export function FormulaV3AnalysisChart({
     })))
   ].filter(entry=>entry.visible);
 
-  const actual = hovered?.actual ?? sample?.value;
+  const actual = native ? displayedActual : displayedActual ?? sample?.value;
   const details: DetailRow[] = [];
   if (cursor != null) {
-    const prior = rowsByTime.get(cursor - 120000)?.actual;
+    const prior = native ? native.get(cursor-120000) : rowsByTime.get(cursor - 120000)?.actual;
     details.push({label:"واقعی",color:"#2563eb",value:formatMetric(actual,series.unit),
       note:finite(actual) && finite(prior) && prior !== 0 ? changeLabel(actual,prior)+" / 2m" : undefined});
+    if (native && !finite(actual) && finite(hovered?.actual))
+      details.push({label:"آخرین مشاهدهٔ بازهٔ مدل", value:formatMetric(hovered.actual,series.unit)});
     for (const entry of legend) {
       if (entry.label === "واقعی" || ("dash" in entry && entry.dash === "dotted") || !finite(entry.value)) continue;
       details.push({label:entry.label,color:entry.color,value:formatMetric(entry.value,series.unit),
@@ -2026,7 +2042,7 @@ export function FormulaV3AnalysisChart({
         <button type="button" onClick={()=>layout("off")}>خاموش کردن همه</button>
         {!eventFocus && <label>تاریخچهٔ درخت‌ها <select value={treeSource} onChange={e=>setTreeSource(e.target.value)}>
           <option value="auto">زنده، سپس بازپخش و Holdout</option>
-          <option value="issued">فقط پیش‌بینی ثبت‌شدهٔ یک‌گام</option>
+          <option value="issued">تاریخچهٔ یک‌گام ثبت‌شده + افق زنده</option>
           <option value="replay">فقط Walk-Forward</option>
         </select></label>}
         <span>باند رخداد هر مدل</span>

@@ -32,6 +32,7 @@ from ai_engine.state import AIStateStore
 from ai_engine.contracts import SERIES
 from ai_engine.graph_config import config
 from ai_engine.generation_state import series_generation
+from collector_v4.grid import feature_grid, feature_window_ready, source_breaks
 from collector_v4.grid import freshness, is_current, timing, due_slot
 from ai_engine.dual_train import train_all
 from src.session_spike import compute_short_term_impulse_signal
@@ -199,6 +200,8 @@ class DualAIWorker:
             retry = set(report.get("unavailable", {})) | set(report.get("refresh_failures", {}))
             deadlines, due = [], {}
             for sid in SERIES:
+                if sid in getattr(self, "_recovering", ()):
+                    continue
                 item = profiles.get(sid)
                 if sid in retry:
                     if now - report["trained_at_ms"] >= self.TRAINING_RETRY_COOLDOWN_MS:
@@ -491,7 +494,8 @@ class DualAIWorker:
         # previous predicted median. A fixed offset would compound recursively.
         for step in range(1, max(1, int(horizon)) + 1):
             origin = int(own_ts[-1])
-            model_features = live_feature_dict(own_ts, own_values, [], [], context=context)
+            model_features = live_feature_dict(own_ts, own_values, [], [], context=context,
+                                               max_gap_seconds=config.profile(sid).max_sample_gap_seconds)
             river_features = river_feature_dict(model_features, config.profile(sid).feature_names)
             correction = gain * predict_correction(river_model, river_features) if gain else 0.
             prediction = predict_live_payload(
@@ -571,8 +575,6 @@ class DualAIWorker:
         forecast_timings: dict[str, float] = {}
         training_reason = self._training_reason()
         refresh_reasons = ("detected_model_drift", "scheduled_refresh", "restore_missing_signal", "profile_changed")
-        if getattr(self,"_recovering",()) and training_reason in refresh_reasons:
-            training_reason = None
         previous_status = self._read_worker_status()
         previous_auto = previous_status.get("auto_training") or {}
         retry_after = int(previous_auto.get("retry_after_ms") or 0)
@@ -706,13 +708,17 @@ class DualAIWorker:
                 if sid in report.get("unavailable", {}):
                     summary["series"][sid] = {"status":"waiting_for_history","reason":report["unavailable"][sid]}
                     continue
-                if len(own) < 61:
+                gap_seconds = config.profile(sid).max_sample_gap_seconds
+                if not own or (len(own) < 61 and (not gap_seconds or
+                        own[-1]["timestamp_ms"] - own[0]["timestamp_ms"] < 60*STEP_MS)):
                     summary["series"][sid] = {"status": "insufficient_history", "rows": len(own)}
                     continue
                 settlement_started = time.perf_counter()
                 impulse_map, impulse_diagnostics = self._impulses_with_diagnostics(own)
                 from ai_engine.normal_context import build_context
-                context = build_context((r["timestamp_ms"] for r in own), (r["value"] for r in own))
+                breaks = source_breaks(own, gap_seconds)
+                context = build_context((r["timestamp_ms"] for r in own), (r["value"] for r in own),
+                                        breaks=breaks if gap_seconds else None)
                 until = int(own[-1]["timestamp_ms"])
                 impulse_map.update(dict.fromkeys(context.blocked, True))
                 impulse_map.update({("pending", t): True for t in context.pending})
@@ -769,7 +775,7 @@ class DualAIWorker:
                         reasons[key] = reason
                         continue
                     if until-STEP_MS not in context.raw:
-                        reason = "source_gap"
+                        reason = ("no_adjacent_observation" if gap_seconds and until not in breaks else "source_gap")
                     elif prior.get("latest_timestamp_ms") == until-STEP_MS:
                         if key in (prior.get("model_errors") or {}):
                             reason = "prior_model_error"
@@ -816,8 +822,12 @@ class DualAIWorker:
                 # A missing source slot must not take down predictions for the OTHER
                 # series. Settlement and River updates above remain durable; resume
                 # forecasting this series once a complete 61-point window returns.
-                if any(own_ts[i + 1] - own_ts[i] != STEP_MS
-                       for i in range(len(own_ts) - 61, len(own_ts) - 1)):
+                if gap_seconds:
+                    live_behavior.update(gap_count=len(breaks), max_sample_gap_seconds=gap_seconds,
+                                         empty_model_slots=live_behavior.pop("missing_slots_estimate", None))
+                if not feature_window_ready(own_ts, gap_seconds, breaks):
+                    recent = set(feature_grid(own_ts[-61:], gap_seconds, breaks)[0])
+                    missing = [latest-i*STEP_MS for i in range(60, 0, -1) if latest-i*STEP_MS not in recent]
                     forecast_timings[sid] = 0.0
                     summary["series"][sid] = {
                         "status": "waiting_for_contiguous_source",
@@ -827,9 +837,11 @@ class DualAIWorker:
                         "impulse_samples_excluded": impulse_excluded,
                         "forecast_horizon_points": 0,
                         "source_gap_in_recent_61_points": True,
+                        "missing_recent_slots": len(missing),
+                        "latest_missing_slot_ms": missing[-1] if missing else None,
                         "impulse_diagnostics": impulse_diagnostics,
                         "live_behavior": live_behavior,
-                        "message": "Recent 61 two-minute samples contain a gap; other series continues normally",
+                        "message": "Recent input window contains a gap beyond the configured sample interval",
                     }
                     continue
                 forecast_started = time.perf_counter()
@@ -1187,7 +1199,7 @@ def _watch(worker, args, diagnostics):
                 last_signature = None
             recovering = worker._recovering
             if (signature != last_signature or expired or recovering != last_recovering or
-                    (worker._fit.done() if worker._fit is not None else not recovering and worker._training_reason() is not None)
+                    (worker._fit.done() if worker._fit is not None else worker._training_reason() is not None)
                     or worker.report_path.exists() and worker.report_path.stat().st_mtime_ns != getattr(worker, "_seen_report", None)):
                 if signature == failed_signature and time.monotonic() < retry_after_monotonic:
                     _publish_watch_heartbeat(worker, signature, state="retry_wait")

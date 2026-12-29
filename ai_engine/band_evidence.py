@@ -183,6 +183,11 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
                 bounds = _limits(db, origin, int(time.time()*1000), band, observations, sid,
                                  context=context, regime=regime, normal=normal)
             db.execute('BEGIN IMMEDIATE')
+            # A restart or a second inference pass for the same origin
+            # cannot replace an already issued forecast or its event evidence.
+            if db.execute("SELECT 1 FROM bands WHERE target=? AND origin=? LIMIT 1",
+                          (origin+STEP, origin)).fetchone():
+                return
             for table in ('bands', 'limits', 'monitoring'):
                 db.execute(f'DELETE FROM {table} WHERE target<?', (origin-106*DAY,))
             issued = int(time.time()*1000)
@@ -255,7 +260,9 @@ def load(root, sid, rows, start, end):
                 info = json.loads(metadata) if metadata else {}
                 # Preserve the original forecast and bounds for inspection. Do
                 # not let a legacy stuck reference drive new alarms or scoring.
-                expired = (not info.get("reference_policy") and
+                unverified_level = (info.get("reference_source") == "historical_median"
+                                    and (info.get("reference_policy") or 0) < 5)
+                expired = unverified_level or (not info.get("reference_policy") and
                            info.get("guard_age_slots", 0) + 1 >= REFERENCE_TTL and
                            info.get("guard_state") in ("POSSIBLE_INCIDENT", "SUSTAINED_CHANGE"))
                 provisional = info.get("reference_source") == "provisional"
@@ -277,13 +284,13 @@ def load(root, sid, rows, start, end):
                 elif valid:
                     item.update(normal=normal, lower=lower, upper=upper, n=n)
                 if future:
-                    pending[name] = dict(item, t=t, pending=True)
+                    pending.setdefault(name, dict(item, t=t, pending=True))
                     continue
                 item["received_ms"] = received[t]
                 if "lower" in item:
                     value = float(actual[t]['value'])
                     item["side"] = 1 if value > upper else -1 if value < lower else 0
-                points[t][name] = item
+                points[t].setdefault(name, item)
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
             errors.append(name)
     return points, errors, pending

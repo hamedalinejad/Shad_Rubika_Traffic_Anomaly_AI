@@ -63,7 +63,7 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
   const left = 12 + ((selectedStart - start) / Math.max(1, end - start)) * 936;
   const right = 12 + ((clampEnd(draftEnd) - start) / Math.max(1, end - start)) * 936;
   const sessions = useMemo(() => overview.series.find((item) => item.series_id === "SHAD_RUBIKA_SESSIONS"), [overview.series]);
-  const traffic = useMemo(() => overview.series.find((item) => item.series_id.endsWith("_TRAFFIC")), [overview.series]);
+  const traffic = useMemo(() => overview.series.find((item) => item.series_id !== "SHAD_RUBIKA_SESSIONS"), [overview.series]);
   const commit = () => {
     onSelectWindowEnd(clampEnd(draftEnd));
     setDraftEnd(null);
@@ -89,7 +89,7 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
       </svg>
       <div className="shad-history-navigator-legend">
         {sessions && <span><i className="sessions" /> Sessions</span>}
-        {traffic && <span><i className="traffic" /> {traffic.series_id === "NETWORK_WAN_TRAFFIC" ? "Network WAN" : "Traffic"}</span>}
+        {traffic && <span><i className="traffic" /> {traffic.series_id === "SHAD_RUBIKA_TRAFFIC" ? "Traffic" : traffic.label}</span>}
         <small>{iranTime(start)} — {iranTime(end)} Iran</small>
       </div>
       <div className="shad-history-navigator-slider">

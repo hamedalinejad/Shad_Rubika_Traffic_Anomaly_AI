@@ -153,13 +153,13 @@ def build_feature_rows(
     peer_timestamps_ms: list[int] | np.ndarray | None = None,
     peer_values: list[float] | np.ndarray | None = None,
     progress_callback=None,
-    *, context=None, legacy=False,
+    *, context=None, legacy=False, max_gap_seconds=0, breaks=(),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     ts = np.asarray(timestamps_ms, dtype=np.int64)
     val = np.asarray(values, dtype=np.float64)
     if ts.ndim != 1 or val.ndim != 1 or ts.size != val.size:
         raise ValueError("timestamps and values must be one-dimensional arrays of equal length")
-    if ts.size < 62:
+    if ts.size < 62 and not max_gap_seconds:
         return np.empty((0, 0), np.float32), np.empty(0, np.float32), np.empty(0, np.int64), np.empty(0, np.float64)
     order = np.argsort(ts, kind="stable")
     ts, val = ts[order], val[order]
@@ -176,6 +176,14 @@ def build_feature_rows(
         context = context or build_context(ts, val)
         logv = np.log1p(context.clean)
         own_map = context.raw
+    observed = None
+    if max_gap_seconds:
+        from collector_v4.grid import feature_grid
+        slots, indices = feature_grid(ts, max_gap_seconds, breaks)
+        indices = np.asarray(indices, dtype=np.int64)
+        observed = np.asarray(slots, dtype=np.int64) == ts[indices]
+        ts = np.asarray(slots, dtype=np.int64)
+        logv, val = logv[indices], val[indices]
     peer_map = None
 
     # Preallocate numeric arrays instead of accumulating hundreds of thousands
@@ -187,9 +195,14 @@ def build_feature_rows(
     target_ts = np.empty(max_rows, dtype=np.int64)
     target_actual = np.empty(max_rows, dtype=np.float64)
     contiguous = np.diff(ts) == STEP_MS
+    if breaks:
+        contiguous &= ~np.isin(ts[1:], list(breaks))
     count = 0
     total_steps = max(1, int(ts.size) - 61)
     for i in range(60, ts.size - 1):
+        if observed is not None and not (observed[i] and observed[i+1]):
+            # The forecast origin and training/scoring target must be real.
+            continue
         # 61 consecutive 2-minute intervals are required for the 60-lag window
         # and the next-step target. No interpolation across source gaps.
         if not bool(np.all(contiguous[i - 60:i + 1])):

@@ -27,7 +27,9 @@ def canonical_rows(graph: dict, days: int, root: Path, *, bounded_read: bool = F
     if rows and not bounded_read:
         cutoff = max(int(r["timestamp_ms"]) for r in rows) - days * 86_400_000
         rows = [r for r in rows if int(r["timestamp_ms"]) >= cutoff]
-    from collector_v4.grid import canonical_rows_by_time
+    from collector_v4.grid import canonical_rows_by_time, live_rows
+    if graph.get("max_sample_gap_seconds"):
+        return live_rows(rows, int(time.time()*1000))
     return canonical_rows_by_time(rows, model_time=True)
 
 

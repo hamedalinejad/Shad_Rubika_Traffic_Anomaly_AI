@@ -295,10 +295,17 @@ def _train_all(days, root, progress_file, scope=SERIES):
                                      f"{state.title()} {model_key} for {sid}"))
         try:
             source_diagnostics[sid] = _source_diagnostics(own)
+            from collector_v4.grid import source_breaks
+            gap = config.profile(sid).max_sample_gap_seconds
+            breaks = source_breaks(own, gap)
+            if gap:
+                source_diagnostics[sid].update(gap_count=len(breaks), max_sample_gap_seconds=gap,
+                    empty_model_slots=source_diagnostics[sid].pop("missing_slots_estimate", None))
             result = train_one_series(
                 sid, [int(r["timestamp_ms"]) for r in own], [float(r["value"]) for r in own],
                 [], [], staging,
                 progress_callback=model_progress,
+                breaks=breaks,
                 model_generation_id=generation_id,
             )
         except Exception as exc:

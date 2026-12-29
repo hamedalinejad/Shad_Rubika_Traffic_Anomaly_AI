@@ -99,7 +99,8 @@ def backfill(worker, scope=None, *, retry=False):
         try:
             if not graph:
                 continue
-            summary = sync_history(graph['graph_id'], 1 if retry else days, root=worker.root)
+            summary = sync_history(graph['graph_id'], 1 if retry else days, root=worker.root,
+                                   recovery_only=True)
             from collector_v4.storage import write_json_atomic
             write_json_atomic(worker.output/('sync_'+graph['series_id']+'.json'),summary)
         except Exception as exc:
@@ -134,7 +135,7 @@ def quality(root):
                 item = {}
             if not isinstance(item,dict) or not isinstance(item.get('origin'),int):
                 item = {}
-            item.update(model=key,signal=sid.split('_')[-1],stale=bool(item.get('origin') and not is_current(item['origin'],now,*clock)))
+            item.update(model=key,signal=sid.removeprefix('SHAD_RUBIKA_'),stale=bool(item.get('origin') and not is_current(item['origin'],now,*clock)))
             if key in FOUNDATION_MODELS:
                 state=read_head(root/'data/foundation'/sid/key)
                 item['error']=state.get('status') not in ('ready','Stale') or bool(state.get('training_failed'))

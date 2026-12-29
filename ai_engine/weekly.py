@@ -10,7 +10,7 @@ from ai_engine.feature_schema import WEEKLY_LOOKBACK as WEEKS
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 WEEK = 7 * DAY_MS
-REVISION = "weekly-scaled-shape-v4"
+REVISION = "weekly-scaled-shape-v5"
 WEIGHTS = (.30, .24, .18, .13, .09, .06)
 
 

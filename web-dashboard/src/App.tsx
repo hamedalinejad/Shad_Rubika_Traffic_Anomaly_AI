@@ -47,7 +47,7 @@ export default function App() {
           </button>
           <button type="button" className={"nav-item" + (activePage === "network-wan" ? " active" : "")} aria-current={activePage === "network-wan" ? "page" : undefined} onClick={() => setActivePage("network-wan")}>
             <span className="nav-icon"><Activity size={18} strokeWidth={1.9} /></span>
-            <span className="nav-copy"><strong>Network Wan</strong><small>WAN telemetry · source dashboard</small></span>
+            <span className="nav-copy"><strong>Network WAN</strong><small>WAN telemetry · source dashboard</small></span>
             <span className="nav-index">03</span>
           </button>
           <button type="button" className={"nav-item" + (activePage === "history" ? " active" : "")} aria-current={activePage === "history" ? "page" : undefined} onClick={() => setActivePage("history")}>
@@ -66,7 +66,7 @@ export default function App() {
       </aside>
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb"><span>NETWORK INTELLIGENCE</span><span className="breadcrumb-separator">/</span><strong>{activePage === "history" ? "HISTORY SYNC" : "SHAD / RUBIKA"}</strong></div>
+          <div className="breadcrumb"><span>NETWORK INTELLIGENCE</span><span className="breadcrumb-separator">/</span><strong>{activePage === "history" ? "HISTORY SYNC" : activePage === "network-wan" ? "Network WAN" : "SHAD / RUBIKA"}</strong></div>
           <div className="topbar-right">
             <span className="topbar-product"><Gauge size={15} /> COLLECTOR V4 + AI</span>
             <button type="button" className="topbar-shutdown" onClick={() => void requestShutdown()} disabled={shutdownPending} title="Stop Collector V4, AI worker and Dashboard"><span className="topbar-shutdown-icon">Ⅱ</span>{shutdownPending ? "STOPPING…" : "SHUT DOWN"}</button>
@@ -89,11 +89,6 @@ export default function App() {
           {activePage === "dashboard" && <section className="page-heading">
             <div className="page-heading-icon"><Waves size={22} /></div>
             <div className="page-heading-copy"><div className="eyebrow">SHAD / RUBIKA · TRAFFIC OPERATIONS</div><h1>Shad / Rubika Dashboard</h1><p>Live traffic, sessions, historical baseline and AI prediction comparison.</p></div>
-            <div className="page-heading-meta"><span className="meta-label">ENGINE</span><strong>V4 + AI</strong></div>
-          </section>}
-          {activePage === "network-wan" && <section className="page-heading">
-            <div className="page-heading-icon"><Activity size={22} /></div>
-            <div className="page-heading-copy"><div className="eyebrow">NETWORK WAN · TRAFFIC OPERATIONS</div><h1>Network WAN Dashboard</h1><p>Live WAN traffic, historical baseline and AI prediction comparison.</p></div>
             <div className="page-heading-meta"><span className="meta-label">ENGINE</span><strong>V4 + AI</strong></div>
           </section>}
           <Suspense fallback={<div role="status">Loading…</div>}>

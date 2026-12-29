@@ -95,9 +95,10 @@ export async function fetchSourceDashboard(
   limit = 180,
   fromMs?: number,
   toMs?: number,
-  options: { followLatest?: boolean; windowHours?: number } = {},
+  options: { followLatest?: boolean; windowHours?: number; seriesId?: string } = {},
 ): Promise<DcnPayload> {
   const qs = new URLSearchParams({ source, limit: String(limit) });
+  if (options.seriesId) qs.set("series_id",options.seriesId);
   if (fromMs !== undefined) qs.set("from_ms", String(fromMs));
   if (toMs !== undefined) qs.set("to_ms", String(toMs));
   if (options.followLatest) {
@@ -108,8 +109,9 @@ export async function fetchSourceDashboard(
   return fetchJson(path + "?" + qs.toString());
 }
 
-export async function fetchSourceDashboardOverview(days = 90, source = "shad-rubika"): Promise<HistoryOverview & {error?: string}> {
+export async function fetchSourceDashboardOverview(days = 90, source = "shad-rubika", seriesId?:string): Promise<HistoryOverview & {error?: string}> {
   const qs = new URLSearchParams({ source, days: String(days) });
+  if (seriesId) qs.set("series_id",seriesId);
   const path = source === "network-wan" ? "/api/network-wan-dashboard-overview" : "/api/source-dashboard-overview";
   return fetchJson(path + "?" + qs.toString());
 }

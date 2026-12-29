@@ -111,9 +111,11 @@ def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_h
         graph = registry[sid]
         try:
             rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=from_ms, upper_ms=to_ms, now_ms=now_ms)
-            canonical = _canonical(rows)
+            canonical = rows if graph.get("max_sample_gap_seconds") else _canonical(rows)
             points = [{
                 "timestamp_ms": int(r["timestamp_ms"]),
+                "model_interval_closed": not graph.get("max_sample_gap_seconds") or
+                                         r["baseline_slot_timestamp_ms"] <= now_ms,
                 "baseline_slot_timestamp_ms": int(r.get("baseline_slot_timestamp_ms") or r["timestamp_ms"]),
                 "baseline_slot_offset_ms": int(r.get("baseline_slot_offset_ms") or 0),
                 "value": float(r["value"]),
@@ -123,6 +125,7 @@ def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_h
             series_results[sid] = {
                 "series_id": sid, "itemid": str(graph.get("itemid") or ""),
                 "label": str(graph.get("display_name") or sid), "enabled": True,
+                "max_sample_gap_seconds": graph.get("max_sample_gap_seconds"),
                 "status": "ready" if points else "no_data",
                 "reason": None if points else "No eligible Collector V4 points in the selected window.",
                 "source": "collector_v4_hot_cold_sqlite", "semantic": graph.get("semantic"),
@@ -200,7 +203,7 @@ def _overview(series_ids, days, maximum_points):
             continue
         try:
             rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=lower_ms, upper_ms=now_ms, now_ms=now_ms)
-            canonical = _canonical(rows)
+            canonical = rows if graph.get("max_sample_gap_seconds") else _canonical(rows)
             exact = [{"timestamp_ms": int(r["timestamp_ms"]), "value": float(r["value"])} for r in canonical if math.isfinite(float(r["value"]))]
             sampled = _downsample(exact, maximum_points)
             output.append({"series_id": sid, "label": str(graph.get("display_name") or sid),

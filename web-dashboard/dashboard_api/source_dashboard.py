@@ -47,6 +47,10 @@ def handle_source_dashboard_get(handler, path: str, parsed, services: dict) -> b
         except Exception as exc:
             handler.send_json(503, {"status": "error", "error": f"{type(exc).__name__}: {exc}", "panels": []})
         return True
+    if path == "/api/network-wan-series":
+        from dashboard_api.network_wan import WAN_SERIES
+        handler.send_json(200, {"series": list(WAN_SERIES)})
+        return True
     if path == "/api/network-wan-dashboard":
         from dashboard_api.network_wan import api_network_wan_dashboard
         query = parse_qs(parsed.query)
@@ -58,6 +62,7 @@ def handle_source_dashboard_get(handler, path: str, parsed, services: dict) -> b
             follow = str((query.get("follow_latest") or ["0"])[0]).casefold() in {"1", "true", "yes"}
             hours = float((query.get("window_hours") or ["24"])[0])
             handler.send_json(200, api_network_wan_dashboard(source, limit, from_ms, to_ms,
+                                                             series_id=query.get("series_id", [None])[0],
                                                              follow_latest=follow, window_hours=hours))
         except (TypeError, ValueError, OverflowError) as exc:
             handler.send_json(400, {"status": "error", "error": f"{exc}", "panels": []})
@@ -71,7 +76,8 @@ def handle_source_dashboard_get(handler, path: str, parsed, services: dict) -> b
         try:
             days = int((query.get("days") or ["90"])[0])
             maximum = int((query.get("maximum_points") or ["1800"])[0])
-            handler.send_json(200, api_network_wan_dashboard_overview(source, days, maximum))
+            handler.send_json(200, api_network_wan_dashboard_overview(source, days, maximum,
+                              series_id=query.get("series_id", [None])[0]))
         except (TypeError, ValueError, OverflowError) as exc:
             handler.send_json(400, {"status": "error", "error": f"{exc}", "series": []})
         except Exception as exc:

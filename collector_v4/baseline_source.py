@@ -25,7 +25,7 @@ import pandas as pd
 from collector_v4.storage import GraphStore
 from sqlite_support import connect_sqlite
 
-from collector_v4.grid import STEP_MS as GRID_MS, PHASE_MS as GRID_PHASE_MS, canonical_slot as _slot
+from collector_v4.grid import STEP_MS as GRID_MS, PHASE_MS as GRID_PHASE_MS, model_slot
 
 ROOT = Path(__file__).resolve().parents[1]
 FUTURE_TOLERANCE_MS = 120_000
@@ -222,11 +222,12 @@ def read_graph_revision_token(
                     # A previously future native point may become usable without a write.
                     # Probe the timestamp index inside this snapshot, not under a second lock.
                     grid = live_now_ms - (live_now_ms - GRID_PHASE_MS) % GRID_MS
-                    ceiling = min(live_now_ms, grid + GRID_MS//2)
+                    ceiling = grid if graph.get("max_sample_gap_seconds") else min(live_now_ms, grid + GRID_MS//2)
                     revisions[path.name + ":head"] = int(conn.execute(
                         "SELECT MAX(timestamp_ms) FROM raw_points WHERE timestamp_ms<=?", (ceiling,)
                     ).fetchone()[0] or 0)
-    identity = {"graph_id": graph.get("graph_id"), "series_id": graph.get("series_id"), "revisions": revisions}
+    identity = {"graph_id": graph.get("graph_id"), "series_id": graph.get("series_id"), "revisions": revisions,
+                "max_sample_gap_seconds": graph.get("max_sample_gap_seconds")}
     return hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -263,7 +264,7 @@ def latest_eligible_timestamp_ms(
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conflicts'").fetchone():
                 conflict_dbs.append(conn)
             raw = "COALESCE(value_raw, value)" if "value_raw" in cols else "value"
-            ceiling = now_ms + FUTURE_TOLERANCE_MS
+            ceiling = now_ms if graph.get("max_sample_gap_seconds") else now_ms + FUTURE_TOLERANCE_MS
             if before_ms is not None:
                 ceiling = min(ceiling, int(before_ms) - 1)
             cursors[path] = conn.execute(
@@ -424,10 +425,11 @@ def read_graph_points(
         if quality in EXCLUDED_QUALITY:
             excluded[quality] += 1
             continue
-        if ts > now_ms + FUTURE_TOLERANCE_MS:
+        if ts > now_ms + (0 if graph.get("max_sample_gap_seconds") else FUTURE_TOLERANCE_MS):
             excluded["future_timestamp"] += 1
             continue
-        slot_ts, offset_ms = _slot(ts)
+        slot_ts = model_slot(ts, graph)
+        offset_ms = abs(slot_ts-ts)
         offset_values.append(offset_ms)
         slot_values.add(slot_ts)
         all_valid_timestamps.append(ts)
@@ -442,12 +444,13 @@ def read_graph_points(
             "collected_at_utc": row["collected_at_utc"],
             "baseline_slot_timestamp_ms": slot_ts,
             "baseline_slot_offset_ms": offset_ms,
+            "max_sample_gap_seconds": graph.get("max_sample_gap_seconds", 0),
         })
 
     if all_valid_timestamps:
         first_ts, last_ts = min(all_valid_timestamps), max(all_valid_timestamps)
-        first_slot, _ = _slot(first_ts)
-        last_slot, _ = _slot(last_ts)
+        first_slot = model_slot(first_ts, graph)
+        last_slot = model_slot(last_ts, graph)
         expected_slots = max(1, ((last_slot - first_slot) // GRID_MS) + 1)
         coverage_ratio = min(1.0, len(slot_values) / expected_slots)
     else:
@@ -480,8 +483,8 @@ def read_graph_points(
     requested_first_slot: int | None = None
     requested_last_slot: int | None = None
     if lower_ms is not None and upper_ms is not None and int(upper_ms) >= int(lower_ms):
-        requested_first_slot, _ = _slot(int(lower_ms))
-        requested_last_slot, _ = _slot(int(upper_ms))
+        requested_first_slot = model_slot(int(lower_ms), graph)
+        requested_last_slot = model_slot(int(upper_ms), graph)
         if requested_last_slot >= requested_first_slot:
             requested_window_expected_slots = (
                 (requested_last_slot - requested_first_slot) // GRID_MS
@@ -521,6 +524,9 @@ def read_graph_points(
         "cross_store_value_mismatches": cross_store_mismatch,
         "conflict_timestamps": len(conflicts),
         "rows_included": len(accepted),
+        "native_gap_count": sum(b-a > graph["max_sample_gap_seconds"]*1000
+                                for a,b in zip(all_valid_timestamps, all_valid_timestamps[1:])
+                                ) if graph.get("max_sample_gap_seconds") else None,
         "rows_included_by_quality": dict(sorted(included_quality.items())),
         "rows_excluded_by_reason": dict(sorted(excluded.items())),
         "source_timestamp_min_ms": first_ts,
@@ -565,7 +571,9 @@ def read_graph_points(
         },
         "rows_sha256": digest.hexdigest(),
         "snapshot_created_at_utc": _utc_now(),
-        "timestamp_policy": "preserve_exact_source_timestamp; map nearest 120s slot with 60000ms phase only for model features; never reject for offset",
+        "timestamp_policy": ("preserve native timestamps; latest value at each closed 120s interval"
+                             if graph.get("max_sample_gap_seconds") else
+                             "preserve_exact_source_timestamp; map nearest 120s slot with 60000ms phase only for model features; never reject for offset"),
         "quality_policy": "exclude conflict/stale/future/invalid; include historical_backfill, accepted, unknown and repaired",
     }
     # Do not let collector ledger writes or file mtimes invalidate Live cache.
@@ -618,13 +626,14 @@ def create_graph_snapshot(
     finally:
         temporary.unlink(missing_ok=True)
     manifest_path = parquet_path.with_suffix(".manifest.json")
+    store = GraphStore(graph, root=Path(project_root) / "data" / "graphs", initialize=False)
     manifest = {
         "schema_version": 1,
         "artifact_type": "collector_v4_read_only_snapshot",
         **audit,
         "database_paths": {
-            "hot": str((Path(project_root) / "data" / "graphs" / graph["graph_id"] / "hot" / f"{graph['graph_id']}_hot.sqlite").resolve()),
-            "cold": str((Path(project_root) / "data" / "graphs" / graph["graph_id"] / "cold" / f"{graph['graph_id']}_cold.sqlite").resolve()),
+            "hot": str(store.hot_path.resolve()),
+            "cold": str(store.cold_path.resolve()),
         },
         "snapshot_parquet": str(parquet_path),
         "snapshot_parquet_sha256": hashlib.sha256(parquet_path.read_bytes()).hexdigest(),

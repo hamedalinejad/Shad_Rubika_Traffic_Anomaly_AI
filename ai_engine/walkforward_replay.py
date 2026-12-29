@@ -107,6 +107,9 @@ def _source_fingerprint(
         digest.update(label.encode("ascii"))
         digest.update(np.asarray([int(row["timestamp_ms"]) for row in selected], dtype=np.int64).tobytes())
         digest.update(np.asarray([float(row["value"]) for row in selected], dtype=np.float64).tobytes())
+        if config.profile(series_id).max_sample_gap_seconds:
+            for row in selected:
+                digest.update(f"{row.get('first_source_timestamp_ms')}:{row.get('source_timestamp_ms')}:{_receipt(row)};".encode())
     return digest.hexdigest()
 
 
@@ -132,7 +135,8 @@ def _prepare_series(
         for row in own_rows:
             stamp = int(row["timestamp_ms"])
             received = _receipt(row)
-            if received is None or received < stamp:
+            native = int(row.get("source_timestamp_ms", stamp)) if row.get("max_sample_gap_seconds") else stamp
+            if received is None or received < native:
                 rejected["unknown"] += 1
             elif received > max(stamp, warm_until)+deadline:
                 rejected["late"] += 1
@@ -140,7 +144,8 @@ def _prepare_series(
                 rejected["unordered"] += 1
             else:
                 accepted.append(row)
-                watermark = max(watermark, received)
+                # Until the interval closes a later native observation can replace the origin.
+                watermark = max(watermark, received, stamp)
         own_rows = accepted
     audit = dict(series_id=sid, rows=len(own_rows), source_rows=original_count, warm_until_ms=warm_until or None,
                  late_or_unknown_receipts=original_count-len(own_rows), rejected_receipts=rejected,
@@ -148,14 +153,17 @@ def _prepare_series(
     own_ts = np.asarray([int(row["timestamp_ms"]) for row in own_rows], dtype=np.int64)
     own_values = np.asarray([float(row["value"]) for row in own_rows], dtype=np.float64)
     peer_ts, peer_values = [], []
-    context = build_context(own_ts, own_values)
+    gap_seconds = config.profile(sid).max_sample_gap_seconds
+    from collector_v4.grid import source_breaks
+    breaks = source_breaks(own_rows, gap_seconds)
+    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None)
     X, y, target_ts, target_actual = build_feature_rows(
         own_ts, own_values, peer_ts, peer_values,
-        progress_callback=progress_callback, context=context,
+        progress_callback=progress_callback, context=context, max_gap_seconds=gap_seconds, breaks=breaks,
     )
     if not len(y):
         return dict(audit, status="insufficient_history", feature_rows=0, segments=[],
-                    reason="Need 62 consecutive eligible observations to build a single forecast")
+                    reason="Need sufficient input history and an observed one-step origin/target pair")
 
     # The impulse detector is explicitly causal: the current change is scored
     # against prior changes only. Computing it once over the source is therefore
@@ -242,8 +250,8 @@ def _prepare_series(
     if not segments:
         return dict(audit, status="insufficient_history", feature_rows=len(y), segments=[],
                     reason="No complete forecast segment after warm-up")
-    legacy_X = build_feature_rows(own_ts, own_values, legacy=True)[0]
-    guard_X = build_feature_rows(own_ts, own_values, legacy=True, context=context)[0]
+    legacy_X = build_feature_rows(own_ts, own_values, legacy=True, max_gap_seconds=gap_seconds, breaks=breaks)[0]
+    guard_X = build_feature_rows(own_ts, own_values, legacy=True, context=context, max_gap_seconds=gap_seconds, breaks=breaks)[0]
     return {
         **audit, "status": "ready", "evaluation_after": split,
         "context": context, "legacy_X": legacy_X, "guard_X": guard_X,

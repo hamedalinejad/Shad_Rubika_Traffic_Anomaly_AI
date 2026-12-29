@@ -1,4 +1,4 @@
-"""Gap-only, idempotent Collector V4 History Sync (Grafana or CSV).
+"""Idempotent Collector V4 History Sync (Grafana or CSV).
 
 No existing valid canonical slot is overwritten. Native source timestamps and
 raw numeric values are preserved. All mutations reuse GraphStore's guarded
@@ -13,10 +13,9 @@ import hashlib
 import io
 import json
 import math
-import os
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
@@ -25,7 +24,8 @@ from collector_v4 import collector
 from collector_v4.baseline_source import EXCLUDED_QUALITY, _numeric_equal
 from collector_v4.storage import GraphStore, ROOT, write_json_atomic
 
-from collector_v4.grid import STEP_MS, PHASE_MS, TOLERANCE_MS, DAY_MS, LAG_SECONDS, canonical_slot, due_slot
+from collector_v4.grid import (STEP_MS, PHASE_MS, TOLERANCE_MS, DAY_MS, LAG_SECONDS,
+                               canonical_slot, due_slot, interval_end, model_slot)
 MAX_DAYS = 365
 MAX_CSV_BYTES = 16 * 1024 * 1024
 MAX_CSV_ROWS = 500_000
@@ -55,8 +55,9 @@ def _existing_slots(store: GraphStore, start_ms: int, end_ms: int) -> tuple[set[
 def _existing_slots_unlocked(store: GraphStore, start_ms: int, end_ms: int, snapshots=None):
     eligible: set[int] = set()
     unusable: set[int] = set()
-    lower = max(0, int(start_ms) - TOLERANCE_MS)
-    upper = int(end_ms) + TOLERANCE_MS
+    gap_ms = int(store.graph.get("max_sample_gap_seconds", 0))*1000
+    lower = max(0, int(start_ms) - (gap_ms+STEP_MS if gap_ms else TOLERANCE_MS))
+    upper = int(end_ms) if gap_ms else int(end_ms) + TOLERANCE_MS
     # Conflicts can be recorded in Hot even when the authoritative raw row
     # lives in Cold; merge exclusions from both stores before counting slots.
     conflicted: set[int] = set()
@@ -78,8 +79,8 @@ def _existing_slots_unlocked(store: GraphStore, start_ms: int, end_ms: int, snap
                 (lower, upper),
             ):
                 ts = int(ts)
-                slot, distance = canonical_slot(ts)
-                if not (start_ms <= slot < end_ms and distance <= TOLERANCE_MS):
+                slot = model_slot(ts, store.graph)
+                if not gap_ms and not start_ms <= slot < end_ms:
                     continue
                 if path == store.hot_path:
                     hot[ts] = raw
@@ -93,9 +94,26 @@ def _existing_slots_unlocked(store: GraphStore, start_ms: int, end_ms: int, snap
                 if valid:
                     valid_times.add(ts)
                 else:
-                    unusable.add(slot)
-    for ts in valid_times:
-        (unusable if ts in conflicted else eligible).add(canonical_slot(ts)[0])
+                    if start_ms <= slot < end_ms:
+                        unusable.add(slot)
+    previous = None
+    for ts in (sorted(valid_times) if gap_ms else valid_times):
+        slot = model_slot(ts, store.graph)
+        if ts in conflicted:
+            if start_ms <= slot < end_ms:
+                unusable.add(slot)
+            continue
+        if start_ms <= slot < end_ms:
+            eligible.add(slot)
+        if gap_ms:
+            # Coverage only: silence within the configured maximum interval
+            # is normal. Never write a generated observation into storage.
+            eligible.update(expected_slots(max(start_ms, ts), min(end_ms, ts+gap_ms+1)))
+            # A long silence can fall between two audit checkpoints.
+            # Mark the final empty interval even if it is still within tolerance.
+            if previous is not None and ts-previous > gap_ms and slot-STEP_MS > interval_end(previous):
+                eligible.discard(slot-STEP_MS)
+            previous = ts
     return eligible, unusable - eligible
 
 
@@ -161,6 +179,7 @@ def preview_history(
         "graph_id": graph_id,
         "series_id": graph["series_id"],
         "display_name": graph.get("display_name", graph_id),
+        "max_sample_gap_seconds": graph.get("max_sample_gap_seconds"),
         "days": int(days),
         "window_from_ms": int(start),
         "first_expected_slot_ms": int(next(iter(expected_slots(start, end)))),
@@ -204,8 +223,8 @@ def _timestamp(value: str) -> int:
 
 
 def parse_csv(content: bytes, start_ms: int, end_ms: int,
-              value_aliases: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Select the closest native sample per slot; reject ambiguous equal-distance values."""
+              value_aliases: tuple[str, ...] = (), *, native=False) -> dict[str, Any]:
+    """Keep distinct source times for irregular graphs; otherwise select the nearest sample."""
     if len(content) > MAX_CSV_BYTES:
         raise ValueError("CSV exceeds the 16-MiB maximum")
     text = content.decode("utf-8-sig", errors="strict")
@@ -239,7 +258,7 @@ def parse_csv(content: bytes, start_ms: int, end_ms: int,
         except (ValueError, InvalidOperation, OverflowError, TypeError):
             counts["invalid_csv_rows"] += 1
             continue
-        slot, delta = canonical_slot(ts)
+        slot, delta = (interval_end(ts), 0) if native else canonical_slot(ts)
         if not (start_ms <= slot < end_ms):
             counts["outside_window"] += 1
             continue
@@ -248,6 +267,8 @@ def parse_csv(content: bytes, start_ms: int, end_ms: int,
             counts["off_grid_csv_rows"] += 1
             counts["delayed_csv_rows"] += 1
         canonical_raw = format(val, "f")
+        if native:
+            slot, delta = ts, 0
         current = candidates.get(slot)
         if current is None or delta < current[1]:
             candidates[slot] = (ts, delta, canonical_raw)
@@ -271,10 +292,10 @@ def _progress(path: Path | None, **fields: Any) -> None:
 def sync_history(
     graph_id: str, days: int, *, mode: str = "grafana", root: Path = ROOT,
     csv_content: bytes | None = None, now_ms: int | None = None,
-    progress_file: Path | None = None,
+    progress_file: Path | None = None, recovery_only: bool = False,
     remote_fetcher: Callable[[dict, int, int], list[tuple[int, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Fill only missing *mature* two-minute slots in a configured V4 query."""
+    """Repair mature history. Explicit native sync also checks populated intervals."""
     if mode not in {"grafana", "csv"}:
         raise ValueError("mode must be grafana or csv")
     if not 1 <= int(days) <= MAX_DAYS:
@@ -295,16 +316,23 @@ def sync_history(
               message="Scanning canonical two-minute slots across Hot and Cold")
     eligible, unusable = _existing_slots(store, start, end)
     missing = [ts for ts in expected_slots(start, end) if ts not in eligible]
-    csv_data = parse_csv(csv_content, start, end, value_aliases=(str(graph.get("value_alias", "")),)) if mode == "csv" else None
+    native = bool(graph.get("max_sample_gap_seconds"))
+    csv_data = parse_csv(csv_content, start, end, value_aliases=(str(graph.get("value_alias", "")),),
+                         native=native) if mode == "csv" else None
     if mode == "csv":
         candidates = csv_data["points"]
-        tasks = [missing[i:i + 2_000] for i in range(0, len(missing), 2_000)]
+        if native:
+            missing_csv = sorted(candidates)
+            tasks = [missing_csv[i:i + 2_000] for i in range(0, len(missing_csv), 2_000)]
+        else:
+            tasks = [missing[i:i + 2_000] for i in range(0, len(missing), 2_000)]
     else:
-        tasks = _gaps(missing, max_slots=90)
+        # A populated slot can still contain additional native samples.
+        tasks = _gaps(list(expected_slots(start, end)) if native and not recovery_only else missing, max_slots=90)
     _progress(progress_file, status="running", phase="syncing", percent=3,
               graph_id=graph_id, days=days, mode=mode, expected_slots=len(expected_slots(start, end)),
               already_complete=len(eligible), missing_before=len(missing),
-              task_count=len(tasks), message="Filling missing slots; valid existing slots are immutable")
+              task_count=len(tasks), message="Checking native timestamps" if native else "Filling missing slots")
 
     client = None
     query_hash = "csv:" + hashlib.sha256(csv_content).hexdigest() if csv_content is not None else "grafana:" + hashlib.sha256((Path(root) / graph["query_file"]).read_bytes()).hexdigest()
@@ -319,12 +347,19 @@ def sync_history(
             counters["csv_missing_candidates"] += len(rows)
         else:
             low, high = task
+            if native and recovery_only:
+                # Recover the leading part of an outage even when tolerance
+                # covered those first empty intervals in the inventory.
+                padding = math.ceil(graph["max_sample_gap_seconds"]*1000/STEP_MS)*STEP_MS
+                low = max(start, low-padding)
+                high = min(end-STEP_MS, high+STEP_MS)
             needed = list(range(low, high + STEP_MS, STEP_MS))
-            left, right = low - TOLERANCE_MS, high + TOLERANCE_MS + 1
+            left, right = ((low - STEP_MS + 1, high + 1) if native else
+                           (low - TOLERANCE_MS, high + TOLERANCE_MS + 1))
             if remote_fetcher is not None:
                 rows = remote_fetcher(graph, left, right)
             else:
-                points, retries, requests, errors = collector._fetch_chunk(
+                rows, retries, requests, errors = collector._fetch_chunk(
                     client, graph, left, right,
                     collector._max_points_for_range(cfg, graph, store, [(left, right)]),
                     max(0, min(5, int(cfg.get("chunk_retries", 3)))),
@@ -336,22 +371,24 @@ def sync_history(
                     counters["failed_requests"] += len(errors)
                     failed_ranges.append({"start_ms": low, "end_ms": high,
                                           "error": str(errors[0].get("message", "Fetch error"))[:240]})
-            # In a dense source there may be many native 10-s samples; keep
-            # the nearest to the expected canonical phase, not the first row.
+            # Fixed feeds select the nearest sample. Irregular feeds group
+            # only identical native timestamps, preserving every distinct time.
             candidates: dict[int, tuple[int, int, str]] = {}
             ambiguous: set[int] = set()
             needed_set = set(needed)
             for raw_ts, raw_value in rows:
                 try:
                     ts = int(raw_ts)
-                    slot, distance = canonical_slot(ts)
-                    if slot not in needed_set or distance > TOLERANCE_MS:
+                    slot, distance = (model_slot(ts, graph), 0) if native else canonical_slot(ts)
+                    if slot not in needed_set:
                         continue
                     value = Decimal(str(raw_value))
                     if not value.is_finite() or value < 0 or value > Decimal("1e30"):
                         counters["invalid_source_rows"] += 1
                         continue
                     raw = format(value, "f")
+                    if native:
+                        slot, distance = ts, 0
                     cur = candidates.get(slot)
                     if cur is None or distance < cur[1]:
                         candidates[slot] = (ts, distance, raw)
@@ -368,8 +405,12 @@ def sync_history(
         # Re-evaluate the exact needed slots immediately before insertion,
         # so a concurrent collector or another migration cannot be overwritten.
         with store.data_snapshot_lock(wait_seconds=30):
-            latest_eligible, _ = _existing_slots_unlocked(store, min(needed), max(needed) + STEP_MS) if needed else (set(), set())
-            keep = [(int(ts), val) for ts, val in rows if canonical_slot(int(ts))[0] not in latest_eligible]
+            if native:
+                # GraphStore deduplicates by native timestamp and records conflicts.
+                keep = rows
+            else:
+                latest_eligible, _ = _existing_slots_unlocked(store, min(needed), max(needed) + STEP_MS)
+                keep = [(int(ts), val) for ts, val in rows if canonical_slot(int(ts))[0] not in latest_eligible]
             if keep:
                 stats = store._insert_points_unlocked(keep, query_hash, historical_backfill=True,
                                            max_source_lag_seconds=float(cfg.get("max_source_lag_seconds", 1800)))
@@ -384,7 +425,7 @@ def sync_history(
                       completed_tasks=i + 1, task_count=len(tasks),
                       inserted_raw_points=counters["inserted_raw_points"],
                       failed_requests=counters["failed_requests"],
-                      message=f"Processed {i + 1}/{len(tasks)} missing-range tasks")
+                      message=f"Processed {i + 1}/{len(tasks)} ranges")
 
     # Move after sync, under GraphStore's snapshot lock; Hot->Cold verification
     # commits Cold first and deletes from Hot only after a full-row comparison.
@@ -394,8 +435,11 @@ def sync_history(
     store.refresh_metadata()
     eligible_after, unusable_after = _existing_slots(store, start, end)
     outstanding = [slot for slot in expected_slots(start, end) if slot not in eligible_after]
+    ambiguous = counters["ambiguous_source_slots"] + (csv_data["audit"]["ambiguous_slots"] if csv_data else 0)
     result = {
-        "status": "completed" if not outstanding else "partial",
+        "status": "partial" if outstanding or failed_ranges or counters["conflicts"] or ambiguous else "completed",
+        "max_sample_gap_seconds": graph.get("max_sample_gap_seconds"),
+        "conflicts": counters["conflicts"],
         "graph_id": graph_id, "series_id": graph["series_id"], "days": int(days),
         "source": mode, "window_from_ms": start, "window_to_ms": end,
         "expected_slots": len(expected_slots(start, end)),
@@ -404,13 +448,13 @@ def sync_history(
         "unusable_before": len(unusable), "unusable_after": len(unusable_after),
         "inserted_raw_points": counters["inserted_raw_points"], "moved_to_cold": moved,
         "failed_requests": counters["failed_requests"], "failed_ranges": failed_ranges[:30],
-        "ambiguous_source_slots": counters["ambiguous_source_slots"],
+        "ambiguous_source_slots": ambiguous,
         "remaining_gaps_preview": _gaps(outstanding)[:30],
         "csv_audit": csv_data["audit"] if csv_data is not None else None,
         "completed_at_ms": int(time.time() * 1000),
     }
     _progress(progress_file, **result, phase="complete", percent=100,
-              message="History sync complete" if not outstanding else "History sync partial: some slots remain missing")
+              message="History sync complete" if result["status"] == "completed" else "History sync partial")
     return result
 
 

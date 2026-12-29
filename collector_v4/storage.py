@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import os
-import sqlite3
 import tempfile
 import threading
 import time
@@ -77,9 +76,23 @@ def _same_numeric_value(left, right) -> bool:
 class GraphStore:
     def __init__(self, graph: dict, root: Path | None = None, hot_days: int = 100, *, initialize: bool = True):
         self.graph = graph
-        self.root = Path(root or ROOT / "data" / "graphs") / graph["graph_id"]
-        self.hot_path = self.root / "hot" / f"{graph['graph_id']}_hot.sqlite"
-        self.cold_path = self.root / "cold" / f"{graph['graph_id']}_cold.sqlite"
+        base = Path(root or ROOT / "data" / "graphs")
+        store_id = graph["graph_id"]
+        legacy = graph.get("legacy_store_id")
+        # Reuse an existing raw archive only for its original item. Never
+        # move an open SQLite/WAL pair or reuse old AI state under a new ID.
+        if legacy and not (base / store_id / "metadata.json").exists():
+            if Path(legacy).name != legacy or legacy in (".", ".."):
+                raise ValueError("Invalid legacy store id")
+            metadata = base / legacy / "metadata.json"
+            if metadata.is_file():
+                saved = json.loads(metadata.read_text(encoding="utf-8-sig"))
+                if str(saved.get("itemid")) != str(graph["itemid"]):
+                    raise ValueError(f"{legacy}: itemid mismatch")
+                store_id = legacy
+        self.root = base / store_id
+        self.hot_path = self.root / "hot" / f"{store_id}_hot.sqlite"
+        self.cold_path = self.root / "cold" / f"{store_id}_cold.sqlite"
         self.metadata_path = self.root / "metadata.json"
         self.hot_days = int(hot_days)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -932,6 +945,7 @@ class GraphStore:
         )
         coverage_ratio = min(1.0, total / expected) if expected > 0 else 0.0
         meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        meta.update({key: self.graph[key] for key in ("graph_id", "series_id", "display_name", "query_file")})
         meta["coverage"] = {
             "first_timestamp_ms": first,
             "last_timestamp_ms": last,

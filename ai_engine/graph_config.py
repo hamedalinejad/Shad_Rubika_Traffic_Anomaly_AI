@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from pathlib import Path
 
@@ -36,6 +36,7 @@ class Profile:
     holdout_slots: int = 2520
     calibration_slots: int = 1440
     online_calibration_samples: int = 60
+    max_sample_gap_seconds: int = 0
     lightgbm: tuple = ()
     catboost: tuple = ()
 
@@ -47,6 +48,8 @@ class Profile:
     def fingerprint(self):
         settings = asdict(self)
         settings.pop("foundation_models")
+        if not self.max_sample_gap_seconds:
+            settings.pop("max_sample_gap_seconds")
         for key in Profile().tree_models:
             if key not in self.tree_models:
                 settings.pop(key)
@@ -125,20 +128,29 @@ class GraphConfig:
         self._ids = {}
         self._graphs = {}
         self._profiles = {}
+        self._registry = {}
         for graph in _read(registry_path)["graphs"]:
             gid, sid = graph["graph_id"], graph["series_id"]
-            if gid in self._ids or sid in self._graphs or not re.fullmatch(r"[A-Z0-9_]+", sid):
+            if gid in self._ids or sid in self._graphs or not re.fullmatch(r"[A-Z0-9_][A-Z0-9_-]*", sid):
                 raise ValueError(f"Duplicate or invalid registry identity: {gid}/{sid}")
             self._ids[gid] = sid
             self._graphs[sid] = gid
+            self._registry[sid] = graph
         for gid, values in data["graphs"].items():
             if gid not in self._ids:
                 raise ValueError(f"Unregistered graph: {gid}")
-            self._profiles[self._ids[gid]] = _profile(gid, data["default"], values)
+            sid = self._ids[gid]
+            gap = self._registry[sid].get("max_sample_gap_seconds", 0)
+            if type(gap) is not int or (gap != 0 and not 120 <= gap <= 3600):
+                raise ValueError(f"{gid}: invalid max_sample_gap_seconds")
+            self._profiles[sid] = replace(_profile(gid, data["default"], values), max_sample_gap_seconds=gap)
         self.series = tuple(self._profiles)
 
     def series_id(self, gid):
         return self._ids.get(gid)
+
+    def dashboard_series(self, dashboard):
+        return tuple(sid for sid in self.series if self._registry[sid].get("dashboard") == dashboard)
 
     def graph_for_series(self, sid):
         return self._graphs.get(sid)

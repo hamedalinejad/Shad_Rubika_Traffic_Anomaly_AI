@@ -103,7 +103,9 @@ export function useEpisodeData(sid:string|null,historical:boolean,actual:Map<num
       } finally {busy=false;}
     };
     void load();
-    const timer=historical ? undefined : window.setInterval(load,60000);
+    const timer=historical ? undefined : window.setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    },60000);
     return ()=>{controller.abort();window.clearInterval(timer);};
   },[key,sid,start,end,historical]);
   const rows = useMemo(()=>report?.points.filter(p=>{
@@ -235,7 +237,8 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
       format={v=>format(v,unit)} selection={bands} onSelect={setBands} active={model}
       onFocus={k=>{setModel(k);setBands(selectModels(k));setMarks(true);setAll(false);}}/>
     {chosen?.classification==="REFERENCE_UNCERTAIN" && <div role="status">
-      {chosen.anomaly_reason==="legacy_reference" ? "مرجع این باند قدیمی منقضی شده و از محاسبهٔ رخداد کنار گذاشته شده است." :
+      {chosen.anomaly_reason==="legacy_reference" ? "مرجع این باند قدیمی تأیید نشده و از محاسبهٔ رخداد کنار گذاشته شده است." :
+        chosen.anomaly_reason==="incompatible_weekly_prefix" ? reasons.incompatible_weekly_prefix :
         "شواهد کافی برای مرجع عادی وجود ندارد. برای این زمان باند معتبر صادر نشده است."}
       {chosen.archived_bounds && <span> حدود ثبت‌شده: <bdi dir="ltr">{chosen.archived_bounds.map(v=>format(v,unit)).join(" – ")}</bdi></span>}
     </div>}

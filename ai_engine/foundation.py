@@ -60,7 +60,8 @@ class Family:
         predictions = self.predict(x)
         # Balance low and high volume hours using the local level known at origin.
         scale = x[:, -30:].median(dim=1).values.clamp_min(1)
-        err = (y - predictions) / scale[:,None,None]
+        measured = torch.isfinite(y)
+        err = torch.where(measured, y - predictions, 0.) / scale[:,None,None]
         if fitting:
             # Per-target multipliers are computed at the fit partition cutoff.
             if protected is not None:
@@ -72,7 +73,8 @@ class Family:
         quantile = torch.maximum(levels*err, (levels-1)*err).mean(dim=1)
         # Keep all ten horizons and give the operational two-minute horizon
         # more weight in both fitting and model selection.
-        loss = .65*quantile.mean(dim=1) + .35*quantile[:, 0]
+        count = measured[:, 0].sum(dim=1).clamp_min(1)
+        loss = .65*quantile.sum(dim=1)/count + .35*quantile[:, 0]
         return loss, err[:, 2, 0].abs()
 
     @torch.no_grad()

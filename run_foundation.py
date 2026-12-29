@@ -25,7 +25,7 @@ from offline import WEIGHTS
 from ai_engine.durable import publish_head as publish, replace as durable_replace, head_event
 
 
-def prepare(rows, now, *, context=None, clock=None):
+def prepare(rows, now, *, context=None, clock=None, max_gap_seconds=0, breaks=()):
     points = rows if context is not None and clock is not None else live_rows(rows, now)
     if not points or not is_current(points[-1]['timestamp_ms'], now, *(clock or ())):
         raise ValueError('Waiting for current data')
@@ -35,6 +35,16 @@ def prepare(rows, now, *, context=None, clock=None):
     from ai_engine.normal_context import build_context
     guard = context or build_context(t.tolist(), (p['value'] for p in points))
     context = torch.tensor(guard.clean,dtype=y.dtype)
+    observed = None
+    if max_gap_seconds:
+        from collector_v4.grid import feature_grid
+        slots, indices = feature_grid(t.tolist(), max_gap_seconds, breaks)
+        grid_times = torch.tensor(slots, dtype=t.dtype)
+        observed = grid_times == t[indices]
+        t = grid_times
+        y, valid, context = y[indices], valid[indices], context[indices]
+        # Input holds never become target labels, even in validation.
+        y[~observed] = float("nan")
     grid = torch.full((CONTEXT,), float("nan"))
     offsets = (t[-1]-t)//STEP
     ok = valid & (offsets < CONTEXT)
@@ -45,6 +55,8 @@ def prepare(rows, now, *, context=None, clock=None):
     windows = None
     if len(y) >= size:
         good = (t[size-1:]-t[:len(y)-size+1] == STEP*(size-1))
+        if observed is not None:
+            good &= observed[CONTEXT-1:len(y)-H] & observed[CONTEXT:len(y)-H+1]
         if not valid.all():
             good &= valid.unfold(0, size, 1).all(1)
         # Reserve chronologically latest, disjoint target intervals for selection.
@@ -195,7 +207,13 @@ def archive(path, origin, now, preds, version, observations, *, context=None, sh
         db.execute('DELETE FROM horizons WHERE origin < ?', (origin-100*DAY_MS,))
     gap = None
     if first:
-        if previous is not None and previous < origin:
+        expected = previous
+        if previous is not None and previous < origin and observations and observations[-1].get("max_sample_gap_seconds"):
+            # A missing model origin only counts when its source interval had a real sample.
+            expected = next((r["timestamp_ms"] for r in observations
+                             if previous <= r["timestamp_ms"] < origin), None)
+        if expected is not None and expected < origin:
+            previous = expected
             from ai_engine.band_evidence import _receipt
             pair = {r["timestamp_ms"]: _receipt(r) for r in observations
                     if r["timestamp_ms"] in (previous, previous+STEP)}
@@ -344,9 +362,13 @@ def main():
                         raise ValueError('Waiting for current data')
                     stage = "preparation"
                     from ai_engine.normal_context import build_context
+                    from collector_v4.grid import source_breaks
+                    gap = graph_config.profile(sid).max_sample_gap_seconds
+                    breaks = source_breaks(observations, gap)
                     context = build_context((r["timestamp_ms"] for r in observations),
-                                            (r["value"] for r in observations))
-                    prepared = prepare(observations, now, context=context, clock=clock)
+                                            (r["value"] for r in observations), breaks=breaks if gap else None)
+                    prepared = prepare(observations, now, context=context, clock=clock,
+                                       max_gap_seconds=gap, breaks=breaks)
                     inputs = weekly_inputs(context, prepared[0])
                     actual = {int(r["timestamp_ms"]):float(r["value"]) for r in observations
                               if r["timestamp_ms"]<=prepared[0]}

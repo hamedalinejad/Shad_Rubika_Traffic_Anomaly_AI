@@ -258,7 +258,7 @@ def _normalise_observations(rows: list[dict[str, Any]]) -> pd.DataFrame:
         value = _finite(row.get("raw_value"))
         if value is None or value <= -1:
             continue
-        slot = _slot(timestamp)
+        slot = int(row.get("baseline_slot_timestamp_ms") or _slot(timestamp))
         if slot % _GRID_MS != _GRID_PHASE_MS:
             continue
         previous = latest_by_slot.get(slot)
@@ -562,8 +562,8 @@ def build_live_formula_v3_shadow(
     """
     baseline_cfg = _read_json(project_root / "config" / "baseline.json")
     registry = load_v4_registry(project_root)
-    formula_cfg = ((baseline_cfg.get("algorithm") or {}).get("formula_v3") or {})
-    if not isinstance(formula_cfg, dict) or formula_cfg.get("enabled") is not True:
+    defaults = ((baseline_cfg.get("algorithm") or {}).get("formula_v3") or {})
+    if not isinstance(defaults, dict) or defaults.get("enabled") is not True:
         return {
             sid: {"status": "live_disabled", "reason": "Formula v3 is disabled in baseline.json.", "points": []}
             for sid in requested
@@ -579,13 +579,22 @@ def build_live_formula_v3_shadow(
             if item.get("enabled") is False:
                 results[series_id] = {"status": "series_disabled", "reason": "Series is disabled in Collector V4 Registry.", "points": []}
                 continue
-            timestamps = sorted({int(value) for value in raw_timestamps if int(value) > 0})
+            from collector_v4.grid import model_slot
+            formula_cfg = dict(defaults)
+            gap = item.get("max_sample_gap_seconds")
+            if gap:
+                # Require the configured fraction of the minimum expected native
+                # observations. Weekly references still require distinct real weeks.
+                formula_cfg["minimum_calibration_coverage_ratio"] = (
+                    float(defaults.get("minimum_calibration_coverage_ratio", .95)) * _GRID_MS/(1000*gap))
+            timestamps = sorted({model_slot(int(value), item) if gap else int(value)
+                                 for value in raw_timestamps if int(value) > 0})
             if not timestamps:
                 results[series_id] = {"status": "no_requested_timestamps", "reason": None, "points": []}
                 continue
             # Include only the canonical slot containing the latest requested
             # source point, not the next slot; no future slot can leak in.
-            upper_ms = max(_slot(timestamp) for timestamp in timestamps) + _GRID_MS // 2
+            upper_ms = max(timestamps) if gap else max(_slot(timestamp) for timestamp in timestamps) + _GRID_MS // 2
             # Six weekly recurrences + 26h Level lookback + 14d calibration
             # require about 71.1 days. Read a full 84-day causal context from
             # Collector V4 SQLite is the only supported raw-data source.
@@ -685,6 +694,7 @@ def build_live_formula_v3_shadow(
                     {
                         "row_id": index,
                         "source_ts": row["timestamp_ms"],
+                        "baseline_slot_timestamp_ms": row["baseline_slot_timestamp_ms"],
                         "raw_value": row["value"],
                         "grid_status": row.get("source_quality") or "unknown",
                     }

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 from ai_engine.generation_state import active_state
-from collector_v4.grid import is_current, timing as graph_timing, freshness
+from collector_v4.grid import (is_current, timing as graph_timing, freshness, model_slot,
+                               source_breaks, feature_window_ready, due_slot)
+from collector_v4.storage import GraphStore
 import math
 import ctypes
 import os
@@ -562,8 +564,14 @@ def _generate_holdout_replay(
     own_ts = np.asarray([int(row["timestamp_ms"]) for row in own_rows], dtype=np.int64)
     own_values = np.asarray([float(row["value"]) for row in own_rows], dtype=np.float64)
     from ai_engine.normal_context import build_context
-    context = build_context(own_ts, own_values)
+    gap = config.profile(series_id).max_sample_gap_seconds
+    breaks = source_breaks(own_rows, gap)
+    context = build_context(own_ts, own_values, breaks=breaks if gap else None)
     own_log = np.log1p(context.clean)
+    if gap:
+        from collector_v4.grid import feature_grid
+        slots, indices = feature_grid(own_ts, gap, breaks)
+        own_ts, own_log = np.asarray(slots, dtype=np.int64), own_log[indices]
     index_by_ts = {int(timestamp): index for index, timestamp in enumerate(own_ts)}
     own_map = context.raw
     actual_by_ts = {int(row["timestamp_ms"]): float(row["value"]) for row in own_rows}
@@ -591,10 +599,10 @@ def _generate_holdout_replay(
     for target in eligible:
         origin = int(target) - STEP_MS
         index = index_by_ts.get(origin)
-        if index is None or index < 60 or int(target) not in actual_by_ts:
+        if index is None or index < 60 or int(target) not in actual_by_ts or origin not in actual_by_ts:
             continue
         history_ts = own_ts[index - 60:index + 1]
-        if len(history_ts) != 61 or not bool(np.all(np.diff(history_ts) == STEP_MS)):
+        if not feature_window_ready(history_ts, breaks=breaks) or target in breaks:
             continue
         vector = np.asarray([_feature_vector(own_ts, own_log, index, peer_by_ts, own_map, context)], dtype=np.float32)
         quantiles = predict_quantiles(model_key, model, vector)
@@ -699,7 +707,7 @@ def _build_live_preview_bundle(
     series_order = tuple(sid for sid in latest_by_series if sid in registry)
 
     source_slots = tuple(
-        _canonical_slot(int(latest_by_series[sid])) if latest_by_series.get(sid) else 0
+        model_slot(int(latest_by_series[sid]), registry[sid]) if latest_by_series.get(sid) else 0
         for sid in series_order
     )
     report = _read_json(ROOT / "data" / "ai_engine" / "dual_training_report.json") or {}
@@ -727,15 +735,9 @@ def _build_live_preview_bundle(
                 model_files.append((str(river_path), 0, 0))
     source_file_versions: list[tuple[str, int, int]] = []
     for sid in series_order:
-        graph_id = str(registry[sid].get("graph_id") or "")
-        graph_root = ROOT / "data" / "graphs" / graph_id
-        for relative in (
-            Path("hot") / f"{graph_id}_hot.sqlite",
-            Path("hot") / f"{graph_id}_hot.sqlite-wal",
-            Path("cold") / f"{graph_id}_cold.sqlite",
-            Path("cold") / f"{graph_id}_cold.sqlite-wal",
-        ):
-            path = graph_root / relative
+        store = GraphStore(registry[sid], root=ROOT/"data"/"graphs", initialize=False)
+        for path in (store.hot_path, Path(str(store.hot_path)+"-wal"),
+                     store.cold_path, Path(str(store.cold_path)+"-wal")):
             try:
                 stat = path.stat()
                 source_file_versions.append((str(path), int(stat.st_mtime_ns), int(stat.st_size)))
@@ -779,15 +781,17 @@ def _build_live_preview_bundle(
                 result["reasons"][sid] = "source_latest_unavailable"
                 continue
             own = source_rows[sid]
-            if len(own) < 61:
+            gap = config.profile(sid).max_sample_gap_seconds
+            if not own or (len(own) < 61 and not gap):
                 result["reasons"][sid] = "insufficient_history_for_61_point_live_features"
                 continue
             own_ts = [int(row["timestamp_ms"]) for row in own]
             own_values = [float(row["value"]) for row in own]
             from ai_engine.normal_context import build_context
-            context = build_context(own_ts,own_values)
+            breaks = source_breaks(own, gap)
+            context = build_context(own_ts,own_values, breaks=breaks if gap else None)
             normal_values = context.clean
-            if not np.all(np.diff(np.asarray(own_ts[-61:], dtype=np.int64)) == STEP_MS):
+            if not feature_window_ready(own_ts, gap, breaks):
                 result["reasons"][sid] = "last_61_source_slots_are_not_contiguous"
                 continue
             latest = own_ts[-1]
@@ -854,7 +858,7 @@ def _build_live_preview_bundle(
                         origin = int(working_ts[-1])
                         features = live_feature_dict(
                             working_ts, working_values,
-                            [], [], context=context,
+                            [], [], context=context, max_gap_seconds=gap,
                         )
                         river_features = river_feature_dict(features, config.profile(sid).feature_names)
                         correction = (
@@ -948,8 +952,10 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
                 if source_sid not in registry:
                     continue
                 try:
+                    now = int(time.time()*1000)
+                    cutoff = due_slot(now, 0) if registry[source_sid].get("max_sample_gap_seconds") else now
                     latest_by_series[source_sid] = latest_eligible_timestamp_ms(
-                        registry[source_sid], project_root=ROOT, before_ms=int(time.time()*1000)+1,
+                        registry[source_sid], project_root=ROOT, before_ms=cutoff+1,
                     )
                 except Exception:
                     latest_by_series[source_sid] = None
@@ -967,7 +973,8 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
 
         low, requested_high = min(slots), max(slots)
         source_latest = latest_by_series.get(sid) if include_future else None
-        chart_latest = max(requested_high, _canonical_slot(int(source_latest)) if source_latest else requested_high)
+        source_slot = model_slot(int(source_latest), registry[sid]) if source_latest else None
+        chart_latest = max(requested_high, source_slot or requested_high)
         worker_series = (worker_status.get("series") or {}).get(sid) or {}
         worker_latest_raw = worker_series.get("latest_timestamp_ms")
         worker_latest = (
@@ -975,7 +982,6 @@ def candidate_curves(payload: dict[str, Any]) -> dict[str, Any]:
             if isinstance(worker_latest_raw, (int, float)) and math.isfinite(float(worker_latest_raw))
             else None
         )
-        source_slot = _canonical_slot(int(source_latest)) if source_latest else None
         worker_slot = _canonical_slot(worker_latest) if worker_latest else None
         worker_lag_slots = (
             max(0, (source_slot - worker_slot) // GRID_MS)
