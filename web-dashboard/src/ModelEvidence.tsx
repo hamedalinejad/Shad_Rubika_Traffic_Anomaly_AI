@@ -18,7 +18,7 @@ export const guards:Record<string,string> = {
   POSSIBLE_INCIDENT:"احتمال اختلال", DATA_GAP:"وقفهٔ داده", SUSTAINED_CHANGE:"تغییر پایدار",
   REFERENCE_UNCERTAIN:"مرجع نامطمئن",
 };
-export type Guard = {guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string};
+export type Guard = {guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string; reference_source?:string};
 export type ModelBand = {
   mid:number; normal?:number; lower?:number; upper?:number; side?:number; n?:number; pending?:boolean; published?:boolean;
   classification?:string; returned?:boolean; anomaly_reason?:string; origin_context?:Guard;

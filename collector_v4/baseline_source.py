@@ -105,7 +105,7 @@ def _read_only(path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
-def _snapshots(store, *, optional=False, wait_seconds=5):
+def _snapshots(store, *, optional=False, wait_seconds=8):
     """Open outside the graph lock; pin both deferred reads together."""
     with ExitStack() as stack:
         dbs = {}
@@ -117,14 +117,20 @@ def _snapshots(store, *, optional=False, wait_seconds=5):
                     continue
                 raise
             stack.callback(db.close)
-            db.execute("PRAGMA busy_timeout=200")
             dbs[path] = db
         deadline = time.monotonic() + wait_seconds
         for attempt in range(4):
             try:
+                # First access opens the WAL and loads SQLite's schema. Do this
+                # outside the graph lock, then discard BOTH preliminary views.
+                for db in dbs.values():
+                    db.execute("PRAGMA busy_timeout=200")
+                    db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                    db.rollback()
+                    db.execute("BEGIN")
                 with store.data_snapshot_lock(wait_seconds=max(0, deadline - time.monotonic())):
                     for db in dbs.values():
-                        db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                        db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
                 break
             except sqlite3.OperationalError as exc:
                 if attempt == 3 or not any(s in str(exc).lower() for s in ("busy", "locked")):

@@ -32,7 +32,7 @@ def _review_band(band):
     info = band.get("origin_context")
     if info:
         item["origin_context"] = {key:info.get(key) for key in
-                                  ("guard_state","guard_age_slots","weekly_confidence","weekly_source")}
+                                  ("guard_state","guard_age_slots","weekly_confidence","weekly_source","reference_source")}
     return item
 
 

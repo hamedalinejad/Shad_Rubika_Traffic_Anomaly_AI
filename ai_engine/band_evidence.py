@@ -144,26 +144,13 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
             context = build_context(stamps, (data[t] for t in stamps))
         profile = context.describe(origin)
         regime = _regime(origin, context, profile)
-        d = context.decision(origin)
         normal = mid
-        reference_source = "model"
-        if not profile["event_reference_available"]:
-            reference_source = "provisional"
-        elif d.reference is not None:
-            expected = profile["weekly_expected"]
-            if expected is not None and profile["weekly_confidence"] >= .4 and profile["weekly_match_count"] >= 2:
-                ref = math.log1p(expected)
-                reference_source = profile["weekly_source"]
-            elif d.age + 1 < REFERENCE_TTL:
-                ref = d.reference
-                reference_source = "pre_shock"
-            else:
-                ref = None
-                reference_source = "provisional"
+        reference_source = profile["event_reference_source"]
+        ref = profile["event_reference_log"]
+        if ref is not None:
             # Only retain a bounded model-specific trend during a suspected incident.
             trend = math.log1p(mid)-math.log1p(context.clean[-1])
-            if ref is not None:
-                normal = math.expm1(max(0., ref+.25*max(-.02, min(.02, trend))))
+            normal = math.expm1(max(0., ref+.25*max(-.02, min(.02, trend))))
         # Full guard diagnostics are logged once per signal. Keep the four
         # parallel evidence streams compact for large dashboard queries.
         fields = ("guard_state", "guard_age_slots", "guard_reason", "guard_release_reason",
@@ -280,7 +267,9 @@ def load(root, sid, rows, start, end):
                     item["origin_context"] = info
                 if expired or provisional:
                     item.update(classification="REFERENCE_UNCERTAIN",
-                                anomaly_reason="legacy_reference" if expired else "expired_without_consensus")
+                                anomaly_reason="legacy_reference" if expired else
+                                "insufficient_reference" if info.get("reference_policy", 0) >= 4
+                                else "expired_without_consensus")
                     if expired and valid:
                         item["archived_bounds"] = [lower, upper]
                 elif valid:

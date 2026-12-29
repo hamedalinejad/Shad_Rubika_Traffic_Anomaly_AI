@@ -12,7 +12,8 @@ import json
 import math
 import os
 from ai_engine.durable import replace as durable_replace
-from ai_engine.normal_context import WEIGHT, REFERENCE_TTL, CONFIRM_SLOTS, DEFER_SLOTS
+from ai_engine.normal_context import WEIGHT, REFERENCE_TTL, CONFIRM_SLOTS, DEFER_SLOTS, DRIFT_STEPS
+from ai_engine.contracts import ALL_MODELS as MODELS, FOUNDATION_MODELS, LOG_SCHEMA_VERSION, REFERENCE_POLICY
 import platform
 import statistics
 import threading
@@ -23,8 +24,6 @@ from typing import Any
 INTERVAL_MS = 60 * 60_000
 MAX_BYTES = 32 * 1024 * 1024
 FILE_NAME = "ai_diagnostics.jsonl"
-LOG_SCHEMA_VERSION = 9
-from ai_engine.contracts import ALL_MODELS as MODELS, FOUNDATION_MODELS
 
 
 def _pick(data, *fields):
@@ -187,7 +186,8 @@ def _formula_config() -> dict[str, Any]:
             "shape_alignment_minutes":[-10,-4,0,4,10],"scale_samples":10,
             "confidence_weights":{"shape":.35,"direction":.25,"consistency":.20,"quality":.20},
             "model_interval_target":.99, "method":"as_issued_normal_center_regime_shrinkage_v4",
-            "frozen_reference_slots":REFERENCE_TTL, "recovery_confirmation_slots":CONFIRM_SLOTS,
+            "reference_policy":REFERENCE_POLICY, "local_projection_steps":DRIFT_STEPS,
+            "independent_history_after_slots":REFERENCE_TTL, "recovery_confirmation_slots":CONFIRM_SLOTS,
             "max_deferred_slots":DEFER_SLOTS, "fallback":"independent absolute weekly levels before shock",
             "calibration_days":28, "warm_samples":360, "timezone":"Asia/Tehran","delivery":"display_only"},
         "impulse_detection": {
@@ -368,6 +368,8 @@ class DiagnosticLog:
             if config_hash != self._last_config_hash:
                 self._append({"v": LOG_SCHEMA_VERSION, "kind": "formula_config", "timestamp_ms": int(time.time() * 1000),
                               "config_id": config_hash, "config": config})
+                if self.write_failures:
+                    return None
                 self._last_config_hash = config_hash
             return config_hash
         except Exception as exc:
@@ -530,9 +532,11 @@ class DiagnosticLog:
         live = row.get("live_behavior") or {}
         if row.get("latest_timestamp_ms") != t:
             live = {}
-        eligibility = (row.get("impulse_diagnostics") or {}).get("river_eligibility")
+        diagnostics = row.get("impulse_diagnostics") or {}
+        eligibility = diagnostics.get("river_eligibility")
+        continuity = _pick(diagnostics, "one_step", "missing_forecast_reason")
         signature = (t, actual, models, point.get("change"), point.get("gap"), live.get("guard"),
-                     live.get("input_value"), eligibility, row.get("status"))
+                     live.get("input_value"), eligibility, continuity, row.get("status"))
         if self._slots.get(sid) == signature:
             return
         event = dict(v=LOG_SCHEMA_VERSION,kind="slot",timestamp_ms=now,signal=sid,slot_ms=t,
@@ -543,7 +547,7 @@ class DiagnosticLog:
                      missing_features=(row.get("feature_health") or {}).get("missing_count"),
                      river_updates=row.get("river_updates_by_model_this_cycle"),
                       river_eligibility=eligibility,
-                      **_pick(row.get("impulse_diagnostics"),"one_step","missing_forecast_reason"),
+                       **continuity,
                       clock=live.get("clock"),
                      change_pct_by_minutes={k:v.get("change_pct") for k,v in (live.get("exact_lag_changes") or {}).items()},
                      **_pick(live,"input_value","source_timestamp_ms","source_lag_seconds"),

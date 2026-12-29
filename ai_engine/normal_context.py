@@ -15,6 +15,9 @@ WEIGHT = dict(NORMAL=1., EXPECTED_TREND=1., RECOVERY=1., SUSTAINED_CHANGE=.70,
 # An instantaneous level cannot stand in for an hour of diurnal movement.
 # Expiring that level never by itself confirms recovery or permits learning.
 REFERENCE_TTL = 30
+# The local drift projection stops after eight steps. A flat continuation
+# beyond that point is not independent evidence of the next normal level.
+DRIFT_STEPS = 8
 CONFIRM_SLOTS = 5
 DEFER_SLOTS = 8
 
@@ -28,6 +31,7 @@ class Decision:
     reason: str = "within_noise"
     release: str | None = None
     support: int = 0
+    local_reference: float | None = None
 
     @property
     def protected(self):
@@ -89,6 +93,15 @@ class Context:
         value = expm1(self.raw[t])
         clean = self.clean[-1]
         state = d.state
+        source, reference = "model", None
+        if d.protected:
+            source = "provisional"
+            minimum = 3 if d.age+1 >= REFERENCE_TTL else 2
+            if (state not in ("REFERENCE_UNCERTAIN", "DATA_GAP")
+                    and p.matches >= minimum and p.confidence >= .4 and isfinite(p.expected)):
+                source, reference = p.source, p.expected
+            elif d.local_reference is not None:
+                source, reference = "pre_shock", d.local_reference
         if (state == "NORMAL" and slope is not None and p.confidence >= .6
                 and abs(slope) > .001 and p.growth[0]*slope > 0 and p.agreement >= .6
                 and abs(self.raw[t]-p.expected) < .06):
@@ -99,9 +112,9 @@ class Context:
         return dict(guard_state=state, guard_start_ms=d.start, guard_age_slots=d.age,
                     historical_support=d.support, confirmation_required=CONFIRM_SLOTS,
                     protected_current=d.protected,
-                    event_reference_available=(state not in ("REFERENCE_UNCERTAIN", "DATA_GAP")
-                        and (not d.protected or d.age+1 < REFERENCE_TTL
-                             or (p.matches >= 3 and p.confidence >= .4 and isfinite(p.expected)))),
+                    event_reference_available=source != "provisional",
+                    event_reference_source=source,
+                    event_reference_log=reference,
                     guard_deviation_pct=100*expm1(self.raw[t]-d.reference) if d.reference is not None else None,
                     guard_reason="weekly_match" if state == "EXPECTED_TREND" else d.reason,
                     guard_reference=expm1(d.reference) if d.reference is not None else None,
@@ -129,6 +142,7 @@ class Shock:
     compatible: int = 0
     support_mask: int = 0
     quiet: int = 0
+    historical_seen: bool = False
 
 
 def _detect(t, x, history):
@@ -154,9 +168,10 @@ def _advance(ctx, shock, t, x):
     delta = x-base
     tol = min(.05, max(.012, 2.5*shock.noise))
     p = ctx.weekly(t-STEP, t)
-    reference = max(0., base+shock.drift*min(age+1, 8))
+    reference = max(0., base+shock.drift*min(age+1, DRIFT_STEPS))
     reliable = p.matches >= 2 and p.confidence >= .4
     if reliable:
+        shock.historical_seen = True
         reference = p.expected
     short = age <= 5 and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
     if age and x > 0 and (short or (age < REFERENCE_TTL and abs(delta) <= tol) or
@@ -226,8 +241,12 @@ def _advance(ctx, shock, t, x):
     delay = 1 if compatible else max(2, min(3, wait))
     blend = min(1., max(0., (age-delay+1)/3))
     live = max(0., reference + blend*(x-reference))
+    # Never revert to the pre-shock level for a missing next-slot estimate
+    # after this episode has already switched to weekly evidence.
+    local = (max(0., base+shock.drift*(age+2))
+             if age+2 <= DRIFT_STEPS and not shock.historical_seen else None)
     return Decision(state, shock.start, age, reference, reason,
-                    support=shock.support_mask.bit_count()), live, shock
+                    support=shock.support_mask.bit_count(), local_reference=local), live, shock
 
 
 def build_context(times, values):

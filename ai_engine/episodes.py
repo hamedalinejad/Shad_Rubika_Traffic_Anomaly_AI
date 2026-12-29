@@ -69,6 +69,9 @@ def analyze(rows, start, end, *, root, sid):
                 close(name, 'unknown', t-STEP)
                 continue
             sign = band['side']
+            source = band.get("origin_context", {}).get("reference_source")
+            if name in active and active[name]["reference_source"] != source:
+                close(name, "reference_change", t-STEP)
             length = active[name]['count'] if name in active and active[name]['direction'] == sign else 0
             band["classification"], band["anomaly_reason"] = _classify(band, value, length+1, gap)
             if sign == 0:
@@ -80,7 +83,7 @@ def analyze(rows, start, end, *, root, sid):
             edge = band['upper'] if sign > 0 else band['lower']
             distance = abs(value-band['normal']) / max(1e-12, abs(edge-band['normal']))
             if name not in active:
-                event = dict(model=name, start=t, end=None, direction=sign, status='open',
+                event = dict(model=name, start=t, end=None, direction=sign, status='open', reference_source=source,
                              peak=t, peakRatio=0., count=0, last=t, warm=band['n'] < band_evidence.WARM_SAMPLES)
                 events.append(event)
                 active[name] = event

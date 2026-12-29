@@ -5,14 +5,15 @@ import { ModelEvidence, modelNames as names, modelKeys as keys, modelColors, cla
   guards, selectModels, type SeriesSelection } from "./ModelEvidence";
 
 
-const endings = {open:"باز در انتهای بازه",resolved:"بازگشت",gap:"وقفه داده",unknown:"توقف پیش‌بینی",reversal:"تغییر جهت"};
+const endings = {open:"باز در انتهای بازه",resolved:"بازگشت",gap:"وقفه داده",unknown:"باند در دسترس نیست",reversal:"تغییر جهت",reference_change:"تغییر مبنای پایش"};
 const reasons:Record<string,string> = {
+  insufficient_reference:"شواهد کافی برای مرجع اسلات بعد وجود ندارد",
   missing_previous_slot:"نمونهٔ قبلی در دسترس نبود", weekly_match:"توافق روند و دامنه با تاریخچه",
   inside_band:"داخل باند", severe_deviation:"انحراف شدید از رفتار عادی",
   weekly_match_outside_band:"خروج از باند با روند هفتگی مشابه", persistent_exit:"خروج ادامه‌دار",
   first_exit:"اولین خروج", repeated_exit:"تکرار خروج"
 };
-const referenceLabels:Record<string,string> = {
+export const referenceLabels:Record<string,string> = {
   model:"پیش‌بینی همان مدل", scaled_shape:"روند هفتگی تعدیل‌شده", historical_median:"میانهٔ مستقل هفته‌ها",
   pre_shock:"سطح پیش از شوک", provisional:"در انتظار شواهد",
 };
@@ -155,7 +156,7 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
     const palette=[...colors,...edges.map(({key})=>modelColors[key])];
     const layers=palette.map((color,i)=>chart.addSeries(LineSeries,{
       color,lineVisible:i<2 || i>=colors.length,lineWidth:i<2 ? 2 : 1,
-      lineStyle:i===0 || edges[i-colors.length]?.field==="normal" ? LineStyle.Dashed : i===1 ? LineStyle.Solid : LineStyle.Dotted,
+      lineStyle:i===0 || edges[i-colors.length]?.field==="normal" ? LineStyle.Dashed : i===1 ? LineStyle.Solid : LineStyle.SparseDotted,
       pointMarkersVisible:i>=2 && i<colors.length,pointMarkersRadius:i>=5?3:5,
       lastValueVisible:false,priceLineVisible:false,crosshairMarkerVisible:false,
       visible:false,priceFormat:{type:"custom",minMove:0.000001,formatter:(p:number)=>format(p,unit)}
@@ -172,9 +173,11 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
       const visible=edge ? !!bands[edge.key] && (edge.field!=="normal" || (centers && !(eventFocus && edge.key===model))) :
         i===0 ? weekly : i===1 ? eventFocus : (i>=5 ? raw : marks) && showObserved;
       const data:{time:UTCTimestamp;value:number;color?:string}[]=[];
-      const append=(t:number,value:number,color?:string)=>{
+      let priorSource:string|undefined;
+      const append=(t:number,value:number,color?:string,source?:string)=>{
         const before=data.at(-1);
-        if ((edge || i<2) && before && time(t)-before.time!==120) before.color="transparent";
+        if ((edge || i<2) && before && (time(t)-before.time!==120 || source!==priorSource)) before.color="transparent";
+        priorSource=source;
         data.push({time:time(t),value,...(color ? {color} : {})});
       };
       if (visible) {
@@ -182,20 +185,20 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
           const b=p.bands[edge?.key??model];
           if (edge) {
             const v=b?.[edge.field];
-            if (b?.side!=null && v!=null) append(p.t,v);
+            if (b?.side!=null && v!=null) append(p.t,v,undefined,b.origin_context?.reference_source);
           } else if (i>=5) {
             if (p.change?.side===(i===5?1:-1)) append(p.t,p.value);
           } else if (i>=2) {
             if (status(b)===["up","down","resolved"][i-2]) append(p.t,p.value,i===4 ? undefined : classes[b?.classification??""]?.[1]);
           } else {
             const v=i===0 ? p.lastWeek : b?.side!=null ? b.normal??b.mid : null;
-            if (v!=null) append(p.t,v);
+            if (v!=null) append(p.t,v,undefined,i===1 ? b?.origin_context?.reference_source : undefined);
           }
         }
         const next=pending?.[edge?.key??model];
         if ((edge || i===1) && next?.t===end+120000) {
           const v=next[edge?.field??"normal"];
-          if (v!=null) append(next.t,v);
+          if (v!=null) append(next.t,v,undefined,next.origin_context?.reference_source);
         }
       }
       line.setData(data);

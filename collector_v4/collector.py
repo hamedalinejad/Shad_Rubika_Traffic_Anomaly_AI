@@ -756,8 +756,9 @@ def _prepare_store(store):
 def _early_probe(cfg, graph, store, semaphore):
     """Fetch only the next missing live slot. Never run repair or backfill on an early poll."""
     from collector_v4.grid import STEP_MS, TOLERANCE_MS
-    latest = store.latest_timestamp()
+    from collector_v4.baseline_source import latest_eligible_timestamp_ms
     now = int(time.time()*1000)
+    latest = latest_eligible_timestamp_ms(graph, now_ms=now, before_ms=now+1)
     if latest is None:
         return True
     target = canonical_slot(latest)[0] + STEP_MS
@@ -881,13 +882,13 @@ def main():
                     if selected and graph["graph_id"] not in selected:
                         continue
                     try:
-                        latest = latest_eligible_timestamp_ms(graph)
+                        latest = latest_eligible_timestamp_ms(graph, now_ms=now, before_ms=now+1)
                     except (OSError, RuntimeError):
                         latest = None
                     due = due_slot(now, int(graph.get("expected_source_lag_seconds", lag)))
                     if not latest or canonical_slot(latest)[0] < due:
                         needed.append(graph["graph_id"])
-                    elif (retry == len(offsets)-1 and graph.get("early_probe_lag_seconds") is not None
+                    elif (graph.get("early_probe_lag_seconds") is not None
                           and canonical_slot(latest)[0] < due_slot(now, int(graph["early_probe_lag_seconds"]))):
                         needed.append(graph["graph_id"])
                         early_ids.add(graph["graph_id"])

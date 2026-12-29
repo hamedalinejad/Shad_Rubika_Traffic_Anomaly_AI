@@ -44,6 +44,8 @@ class DualStateStore:
                 PRIMARY KEY(series_id, model_key, target_timestamp_ms)
             );
             CREATE INDEX IF NOT EXISTS idx_candidate_settle ON candidate_forecasts(series_id,target_timestamp_ms,actual);
+            CREATE INDEX IF NOT EXISTS idx_pending_river ON candidate_forecasts(series_id,target_timestamp_ms,model_key)
+                WHERE actual IS NOT NULL AND river_updated=0;
             CREATE INDEX IF NOT EXISTS idx_candidate_chart ON candidate_forecasts(series_id,model_key,target_timestamp_ms,model_version);
             CREATE TABLE IF NOT EXISTS candidate_replay (
                 series_id TEXT NOT NULL, model_key TEXT NOT NULL,
@@ -148,6 +150,7 @@ class DualStateStore:
         if not rows:
             return 0
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             issued = int(time.time()*1000)
             forecast_cursor = conn.executemany("""INSERT INTO candidate_forecasts
                 (series_id,model_key,target_timestamp_ms,forecast_origin_ms,expected_log,

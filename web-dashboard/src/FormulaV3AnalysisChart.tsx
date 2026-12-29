@@ -1,5 +1,5 @@
 import "./compare.css";
-import { useReviewLayers, useEpisodeReview, useEpisodeData, type Sample } from "./EpisodeReview";
+import { useReviewLayers, useEpisodeReview, useEpisodeData, referenceLabels, type Sample } from "./EpisodeReview";
 import { modelKeys, modelColors, modelNames, selectModels } from "./ModelEvidence";
 import { fetchJson } from "./api/client";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
@@ -1846,16 +1846,20 @@ export function FormulaV3AnalysisChart({
       chart.timeScale().setVisibleRange({from:toChartTime(from),to:toChartTime(to)});
     });
   function layout(mode:string, focusModel=layers.model){
-    const compare=mode==="compare", solo=mode==="solo";
+    const predictionBands=mode==="forecast80";
+    const compare=mode==="compare" || predictionBands, solo=mode==="solo";
     setFocusRequested(solo);
     setShowObserved(mode!=="off");
     setShowExpected(false);setShowImpulses(false);setShow50(false);setShow80(false);setShowZ(false);
     setShowAiLightgbm(compare);setShowAiCatboost(compare);
     setShowAiLightgbmLower50(false);setShowAiLightgbmUpper50(false);
-    setShowAiLightgbmLower80(false);setShowAiLightgbmUpper80(false);
+    setShowAiLightgbmLower80(predictionBands);setShowAiLightgbmUpper80(predictionBands);
     setShowAiCatboostLower50(false);setShowAiCatboostUpper50(false);
-    setShowAiCatboostLower80(false);setShowAiCatboostUpper80(false);
-    setVisibleModels({toto:compare,chronos:compare});setIntervals({});setFuture(compare);
+    setShowAiCatboostLower80(predictionBands);setShowAiCatboostUpper80(predictionBands);
+    setVisibleModels({toto:compare,chronos:compare});
+    setIntervals(predictionBands ? Object.fromEntries(families.map(({id})=>[id+"80",true])) : {});
+    if (predictionBands) setTreeSource("issued");
+    setFuture(compare);
     layers.setWeekly(false);layers.setCenters(false);layers.setRaw(solo||compare);
     layers.setMarks(solo);layers.setBands(solo ? selectModels(focusModel) : {});
   }
@@ -1864,7 +1868,11 @@ export function FormulaV3AnalysisChart({
     const data: FoundationData = foundation?.key === foundationWindowKey ? {...foundation.data} : {};
     for (const {id} of families) {
       const item = data[id];
-      const points = new Map((item?.points ?? []).map(row => [row[0], row]));
+      // Discard stale future rows for both the plotted intervals and inspector.
+      const allowFuture=!historical && item?.status==="ready";
+      const points = new Map((item?.points ?? [])
+        .filter(row=>allowFuture || row[0]<=(item?.origin??Infinity))
+        .map(row => [row[0], row]));
       // Only restore an actual archived one-step publication, never interpolate.
       for (const row of episodeData.rows) {
         const b = row.bands[id];
@@ -1872,10 +1880,10 @@ export function FormulaV3AnalysisChart({
         const values = [b.lo,b.l,b.mid,b.u,b.hi];
         if (values.every(finite)) points.set(row.t,[row.t,...values]);
       }
-      if (points.size) data[id] = {...(item ?? {status:"Archive only"}), points:[...points.values()].sort((a,b)=>a[0]-b[0])};
+      if (item || points.size) data[id] = {...(item ?? {status:"Archive only"}), points:[...points.values()].sort((a,b)=>a[0]-b[0])};
     }
     return data;
-  }, [foundation,foundationWindowKey,episodeData.rows]);
+  }, [foundation,foundationWindowKey,episodeData.rows,historical]);
   useEffect(() => {
     if (!sid) return;
     const controller = new AbortController();
@@ -1971,9 +1979,33 @@ export function FormulaV3AnalysisChart({
         note:finite(actual) && actual !== 0 ? changeLabel(entry.value,actual) : undefined});
     }
     if (showZ && finite(selected?.z)) details.push({label:"Z · Formula V3",value:formatNumber(selected.z)+"σ"});
-    if (eventFocus && finite(focusedBand?.lower) && finite(focusedBand?.upper)) {
-      details.push({label:"باند رخداد",value:`${formatMetric(focusedBand.lower,series.unit)} – ${formatMetric(focusedBand.upper,series.unit)}`});
-    } else if (show80 && finite(selected?.lower_80) && finite(selected.upper_80)) {
+    if (!eventFocus) {
+      const interval80=(key:string,low?:number|null,high?:number|null)=>{
+        if (finite(low) && finite(high)) details.push({label:`پیش‌بینی ۸۰٪ · ${modelNames[key]}`,
+          color:modelColors[key],value:`${formatMetric(low,series.unit)} – ${formatMetric(high,series.unit)}`});
+      };
+      if (showAiLightgbm && showAiLightgbmLower80 && showAiLightgbmUpper80 && (future || hovered?.aiLightgbm?.status!=="FORECAST_PENDING"))
+        interval80("lightgbm",hovered?.aiLightgbm?.lower_80,hovered?.aiLightgbm?.upper_80);
+      if (showAiCatboost && showAiCatboostLower80 && showAiCatboostUpper80 && (future || hovered?.aiCatboost?.status!=="FORECAST_PENDING"))
+        interval80("catboost",hovered?.aiCatboost?.lower_80,hovered?.aiCatboost?.upper_80);
+      for (const {id} of families) {
+        const row=foundationIndex.get(id)?.get(cursor);
+        if (visibleModels[id] && intervals[id+"80"] && (future || cursor<=(activeData[id]?.origin??Infinity)))
+          interval80(id,row?.[1],row?.[5]);
+      }
+    }
+    for (const k of modelKeys) {
+      if (!layers.bands[k] && !(eventFocus && k===layers.model)) continue;
+      const band=cursorBands?.[k];
+      const source=band?.origin_context?.reference_source;
+      const previous=episodeData.index.get(cursor-120000)?.bands[k]?.origin_context?.reference_source;
+      details.push({label:`رخداد · ${modelNames[k]}`,color:modelColors[k],
+        value:finite(band?.lower) && finite(band?.upper)
+          ? `${formatMetric(band.lower,series.unit)} – ${formatMetric(band.upper,series.unit)}`
+          : band?.classification==="REFERENCE_UNCERTAIN" ? "مرجع نامطمئن" : "بدون باند",
+        note:source ? `${previous && previous!==source ? "تغییر مبنا به " : ""}${referenceLabels[source]??source}` : undefined});
+    }
+    if (!eventFocus && show80 && finite(selected?.lower_80) && finite(selected.upper_80)) {
       details.push({label:"باند بیرونی",value:`${formatMetric(selected.lower_80,series.unit)} – ${formatMetric(selected.upper_80,series.unit)}`});
     }
   }
@@ -1987,6 +2019,7 @@ export function FormulaV3AnalysisChart({
       {sid && !frozenMode && <div className="compare-bar" dir="rtl">
         <strong>نمای نمودار</strong>
         <button type="button" onClick={()=>layout("compare")}>مقایسه چهار مدل</button>
+        <button type="button" onClick={()=>layout("forecast80")}>پیش‌بینی با باند ۸۰٪</button>
         <button type="button" onClick={()=>layout("actual")}>فقط واقعی</button>
         <button type="button" onClick={()=>layout("off")}>خاموش کردن همه</button>
         {!eventFocus && <label>تاریخچهٔ درخت‌ها <select value={treeSource} onChange={e=>setTreeSource(e.target.value)}>
@@ -1994,13 +2027,16 @@ export function FormulaV3AnalysisChart({
           <option value="issued">فقط پیش‌بینی ثبت‌شدهٔ یک‌گام</option>
           <option value="replay">فقط Walk-Forward</option>
         </select></label>}
-        <span>بررسی یک مدل</span>
+        <span>باند رخداد هر مدل</span>
         {["LightGBM","CatBoost","Toto","Chronos"].map(name=><button type="button" key={name}
           aria-pressed={eventFocus && layers.model===name.toLowerCase()}
           onClick={()=>{layers.setModel(name.toLowerCase());layout("solo",name.toLowerCase())}}>{name}</button>)}
         {!eventFocus && <label><input type="checkbox" checked={future} onChange={()=>setFuture(v=>!v)}/> ادامه پیش‌بینی مدل‌ها</label>}
         <small>{eventFocus?"مرکز و مرزهای ثبت‌شده پیش از دریافت داده · انتخاب مدل از نوار بالا":"خط آبی مقدار واقعی و خط‌چین آینده پیش‌بینی موقت است. باند رخداد همواره از آرشیو صدور خوانده می‌شود."}</small>
         {!eventFocus && <small dir="rtl">حدود ۵۰٪ و ۸۰٪ هر مدل به پیش‌بینی همان مدل مربوط‌اند. باند رخداد از آرشیو پایش خوانده می‌شود و باند Formula V3 جداست.</small>}
+        {!eventFocus && modelKeys.some(k=>layers.bands[k]) && <strong dir="rtl">
+          باند رخداد حول مرجع عادی رسم می‌شود و ممکن است از پیش‌بینی زنده فاصله بگیرد. با تغییر مبنا اتصال خط قطع می‌شود.
+        </strong>}
         {!eventFocus && treeSource==="replay" && <strong>
           {aiWalkforwardSummary?.event_time?"شبیه‌سازی تاریخچه":"زمان دریافت واقعی"} · LightGBM {aiLightgbmPoints.length} / CatBoost {aiCatboostPoints.length}
           {!aiLightgbmPoints.length && !aiCatboostPoints.length && (aiWalkforwardSummary?.point_count ?

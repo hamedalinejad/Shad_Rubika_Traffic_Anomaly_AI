@@ -125,20 +125,6 @@ class DualAIWorker:
         self._batch_model_cache[key] = (identity, payload)
         return payload
 
-    def _load(self, skip=()) -> dict[str, list[dict[str, Any]]]:
-        data = {}
-        self._read_failures = {}
-        for sid in SERIES:
-            if sid in skip:
-                continue
-            try:
-                data[sid] = read_live_rows(self.registry[sid], self.root, int(time.time()*1000))
-            except Exception as exc:
-                self._read_failures[sid] = f"{type(exc).__name__}: {exc}"[:240]
-                print(f"{sid}: source unavailable: {exc}", file=sys.stderr)
-                data[sid] = []
-        return data
-
     def _write_worker_status(self, payload: dict[str, Any]) -> bool:
         """Best-effort telemetry publication; never stop learning over a locked JSON file.
 
@@ -348,13 +334,14 @@ class DualAIWorker:
     def _settle_and_learn(self, sid: str, rows: list[dict[str, Any]],
                           impulse_map: dict[int | tuple[str, int], bool] | None = None, *,
                           evidence_by_time: dict[int, dict] | None = None,
-                          unavailable=()) -> tuple[int, int, dict[str, int], dict[str, int]]:
+                          unavailable=(), pending=None) -> tuple[int, int, dict[str, int], dict[str, int]]:
         # Settle newly arrived actuals, then drain the durable pending queue. This
         # recovers samples if a previous process stopped after settlement but before
         # the River learner and SQLite acknowledgement were both persisted.
         self._learn_errors = {}
-        self.dual_state.settle(sid, rows)
-        pending = self.dual_state.pending_river_updates(sid)
+        if pending is None:
+            self.dual_state.settle(sid, rows)
+            pending = self.dual_state.pending_river_updates(sid)
         updates_by_model = {key: 0 for key in MODEL_KEYS}
         settled_by_model = {key: 0 for key in MODEL_KEYS}
         if getattr(self,"_syncing",False) or evidence_by_time is None or impulse_map is None:
@@ -644,9 +631,8 @@ class DualAIWorker:
                         and prior.get("model_generation_id") == report["model_generation_id"]
                         and is_current(prior.get("latest_timestamp_ms"), now, *timing(self.registry[sid]))):
                     reuse[sid] = prior
-        load_started = time.perf_counter()
-        data = self._load(reuse)
-        data_load_ms = round((time.perf_counter() - load_started) * 1000, 2)
+        self._read_failures = {}
+        load_timings = {}
         comparison_before = self.dual_state.comparison(7, model_version=MODEL_VERSION)
         summary: dict[str, Any] = {
             "timestamp_ms": int(time.time() * 1000), "engine_version": ENGINE_VERSION,
@@ -671,12 +657,18 @@ class DualAIWorker:
                     if sid in (previous_status.get("episodes") or {}):
                         summary.setdefault("episodes", {})[sid] = previous_status["episodes"][sid]
                     continue
-                own = data[sid]
-                if sid in self._read_failures:
-                    error = self._read_failures[sid]
+                # Acquire each graph just before processing it. A slow sibling
+                # must not age an already-captured snapshot while it waits.
+                load_started = time.perf_counter()
+                try:
+                    own = read_live_rows(self.registry[sid], self.root, int(time.time()*1000))
+                except Exception as exc:
+                    error = self._read_failures[sid] = f"{type(exc).__name__}: {exc}"[:240]
                     summary["series"][sid] = dict(status="source_unavailable", reason=error,
                         error_stage="source", source_busy=".snapshot.lock" in error)
                     continue
+                finally:
+                    load_timings[sid] = round((time.perf_counter()-load_started)*1000, 2)
                 if sid in report.get("unavailable", {}):
                     summary["series"][sid] = {"status":"waiting_for_history","reason":report["unavailable"][sid]}
                     continue
@@ -699,11 +691,15 @@ class DualAIWorker:
                         impulse_map[t] = False
                 evidence_by_time = {}
                 unavailable = set(MODEL_KEYS)
+                self.dual_state.settle(sid, own)
+                pending = self.dual_state.pending_river_updates(sid)
                 try:
                     from ai_engine.episodes import analyze
-                    # Include downtime in the guard before the River recovery pass.
-                    since = until - (7 if (sid,report.get("model_generation_id")) not in
-                                     (getattr(self,"_recovery",None) or set()) else 1)*86400000
+                    # The durable queue, not a process-local restart flag, defines
+                    # the recovery window. Never invent evidence outside the snapshot.
+                    since = until - 86400000
+                    if pending:
+                        since = max(int(own[0]["timestamp_ms"]), min(since, int(pending[0]["target_timestamp_ms"])))
                     analysis = analyze(own,since,until,root=self.root,sid=sid)
                     unavailable = set(analysis["unavailable"])
                     for point in analysis["points"]:
@@ -725,11 +721,8 @@ class DualAIWorker:
                 live_behavior["source_lag_seconds"] = own[-1].get("source_lag_seconds")
                 live_behavior["input_value"] = float(context.clean[-1])
                 live_behavior["guard"] = context.describe(until)
-                if getattr(self,"_recovery",None) is None:
-                    self._recovery = set()
-                marker = (sid,report.get("model_generation_id"))
                 river_updates, impulse_excluded, river_updates_by_model, settled_by_model = self._settle_and_learn(
-                    sid, own, impulse_map, evidence_by_time=evidence_by_time, unavailable=unavailable)
+                    sid, own, impulse_map, evidence_by_time=evidence_by_time, unavailable=unavailable, pending=pending)
                 outcomes = self.dual_state.river_outcomes(sid, until)
                 continuity = self.dual_state.one_step_status(sid, until, MODEL_KEYS)
                 prior = (previous_status.get("series") or {}).get(sid) or {}
@@ -748,7 +741,7 @@ class DualAIWorker:
                             reason = "prior_model_error"
                         elif prior.get("status") in ("source_stale", "waiting_for_contiguous_source"):
                             reason = prior["status"]
-                        elif prior.get("model_generation_id") and prior["model_generation_id"] != marker[1]:
+                        elif prior.get("model_generation_id") and prior["model_generation_id"] != report.get("model_generation_id"):
                             reason = "generation_changed"
                     elif prior.get("latest_timestamp_ms") == until:
                         reason = ((prior.get("impulse_diagnostics") or {}).get("missing_forecast_reason") or {}).get(key, reason)
@@ -766,11 +759,6 @@ class DualAIWorker:
                           _learning_block(evidence_by_time.get(until, {}).get(key)) or outcomes[key])
                     for key in MODEL_KEYS
                 }
-                # Recovery drains only the durable issued-forecast queue above.
-                if not getattr(self,"_syncing",False) and not self._learn_errors and not unavailable.intersection(MODEL_KEYS):
-                    self._recovery.add(marker)
-                else:
-                    self._recovery.discard(marker)
                 state_after_learning = self.dual_state.series_states(sid)
                 selected_settled = self.selected_state.settle_many(sid, own)
                 for settled_row in selected_settled:
@@ -989,7 +977,8 @@ class DualAIWorker:
         summary["comparison"] = comparison
         summary["cycle_timings_ms"] = {
             "reused_series": sorted(reuse),
-            "data_load": data_load_ms,
+            "data_load": round(sum(load_timings.values()), 2),
+            "load_by_series": load_timings,
             "settlement_by_series": settlement_timings,
             "forecast_by_series": forecast_timings,
             "total": round((time.perf_counter() - cycle_started) * 1000, 2),

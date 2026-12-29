@@ -8,6 +8,7 @@ import "./NetworkMonitor.css";
 import { changeLabel, MomentCard } from "./ChartInspector";
 
 type Point = {
+  referenceSource?:string;
   review?: {change:{side:number;pct:number|null}|null;lastWeek:number|null;weekPct:number|null;models:Record<string,number>;
     bands?:Record<string,ModelBand>;unavailable?:string[]};
   t: number; raw: number | null; value: number | null; mid: number | null;
@@ -98,6 +99,8 @@ function paths(points: Point[], x: (v: number) => number, y: (v: number) => numb
       move = true;
     };
     points.forEach((p, i) => {
+      if (i && (p.t-points[i-1].t!==120000 ||
+          (field!=="value" && p.referenceSource!==points[i-1].referenceSource))) finish();
       const v = p[field];
       if (v === null || p.state === "missing" || (kind === "forecast" && !p.step && !points[i + 1]?.step) || (kind === "history" && p.step)) {
         finish();
@@ -168,7 +171,7 @@ function Plot({ s, feed, focus, onHover, onPin, locked, showBand, selection, lay
     const overlays = enabled.map(k=>{
       const curve=points.map(p=>{
         const b=p.review?.bands?.[k];
-        return {...p, step:0, hi:b?.upper??null, lo:b?.lower??null,
+        return {...p, step:0, referenceSource:b?.origin_context?.reference_source, hi:b?.upper??null, lo:b?.lower??null,
           mid:b?.normal??null, value:layers.predictions ? b?.mid??null : null};
       });
       return {k, path:paths(curve,x,y)};
