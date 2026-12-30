@@ -139,8 +139,8 @@ export async function fetchAiForecastCurves(
   });
 }
 
-export async function fetchAiStatus(): Promise<AIStatus> {
-  return fetchJson("/api/ai/status");
+export async function fetchAiStatus(signal?: AbortSignal): Promise<AIStatus> {
+  return fetchJson("/api/ai/status", signal);
 }
 
 export async function postShutdown(): Promise<unknown> {
