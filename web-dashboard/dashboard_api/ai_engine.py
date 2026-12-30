@@ -133,7 +133,7 @@ def _spawn(command: list[str], log_path: Path, *, low_resource: bool = False,
     if low_resource:
         # Use a bounded parallel budget: fast on capable servers without letting
         # OpenMP/BLAS create an unbounded pool alongside LightGBM/CatBoost.
-        threads = max(1, min(4, (os.cpu_count() or 2) - 1))
+        threads = max(1, min(2, (os.cpu_count() or 2) - 1))
         if thread_limit is not None:
             threads = max(1, min(threads, int(thread_limit)))
         child_env["SHADRUBIKA_AI_THREADS"] = str(threads)

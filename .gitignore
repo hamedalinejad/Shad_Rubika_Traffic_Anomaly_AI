@@ -1,2 +1,7 @@
 ﻿node_modules/
 .opencode/index/
+
+# Python runtime and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
