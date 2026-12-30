@@ -1784,22 +1784,36 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
   useEffect(() => {
     if (!monitored) return;
     let active = true;
+    let inFlight = false;
+    const controller = new AbortController();
     const loadAiStatus = async () => {
+      // The status endpoint reads several SQLite ledgers and model reports.
+      // Never queue another full snapshot while the previous request is pending.
+      if (!active || inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
       try {
-        const result = await fetchAiStatus();
-        if (active) {
+        const result = await fetchAiStatus(controller.signal);
+        if (active && !controller.signal.aborted) {
           setAiStatus(result);
           setAiStatusError("");
         }
       } catch (reason) {
-        if (active) setAiStatusError(errorMessage(reason));
+        if (active && !controller.signal.aborted) setAiStatusError(errorMessage(reason));
+      } finally {
+        inFlight = false;
       }
     };
     void loadAiStatus();
+    // Model health does not need a 5-second full-report poll. A 15-second
+    // cadence bounds API work while keeping operator feedback responsive.
     const aiStatusInterval = window.setInterval(() => {
-      if (document.visibilityState === "visible") loadAiStatus();
-    }, 5_000);
-    return () => { active = false; window.clearInterval(aiStatusInterval); };
+      if (document.visibilityState === "visible") void loadAiStatus();
+    }, 15_000);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(aiStatusInterval);
+    };
   }, [dashboardType]);
 
   useEffect(() => {
