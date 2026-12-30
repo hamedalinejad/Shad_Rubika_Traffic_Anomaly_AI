@@ -74,18 +74,14 @@ class Family:
         # Keep all ten horizons and give the operational two-minute horizon
         # more weight in both fitting and model selection.
         count = measured[:, 0].sum(dim=1).clamp_min(1)
-        average = quantile.sum(dim=1)/count
-        first = measured[:, 0, 0]
-        loss = torch.where(first, .65*average + .35*quantile[:, 0], average)
-        # A missing first label must not count as a perfect prediction.
-        return loss, err[first, 2, 0].abs()
+        loss = .65*quantile.sum(dim=1)/count + .35*quantile[:, 0]
+        return loss, err[:, 2, 0].abs()
 
     @torch.no_grad()
     def _quality(self, valid):
         # Keep peak CPU memory bounded when the validation window grows.
         parts = [self._losses(batch) for batch in valid.split(4)]
-        losses, errors = (torch.cat(values) for values in zip(*parts))
-        return float(losses.mean()), float(errors.mean()) if errors.numel() else None
+        return tuple(float(torch.cat(values).mean()) for values in zip(*parts))
 
     def train_head(self, windows, reserve, protected=None):
         train, valid = windows[:-reserve], windows[-reserve:]
@@ -122,7 +118,7 @@ class Family:
             scores[key] = self._quality(valid)
         old = scores["previous"]
         accepted = [k for k,pair in scores.items()
-                    if pair[0]<.995*old[0] and (old[1] is None or pair[1]<=1.01*old[1])]
+                    if pair[0]<.995*old[0] and pair[1]<=1.01*old[1]]
         chosen = min(accepted,key=lambda k:scores[k][0]) if accepted else "previous"
         self.head.load_state_dict(candidates[chosen])
         return dict(selected=chosen, candidate_loss=scores["trained"][0], previous_loss=old[0],

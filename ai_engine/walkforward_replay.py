@@ -156,11 +156,11 @@ def _prepare_series(
     gap_seconds = config.profile(sid).max_sample_gap_seconds
     from collector_v4.grid import source_breaks
     breaks = source_breaks(own_rows, gap_seconds)
-    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None,
-                            source_rows=own_rows if gap_seconds else None)
+    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None)
     X, y, target_ts, target_actual = build_feature_rows(
         own_ts, own_values, peer_ts, peer_values,
         progress_callback=progress_callback, context=context, max_gap_seconds=gap_seconds, breaks=breaks,
+        irregular=bool(gap_seconds),
     )
     if not len(y):
         return dict(audit, status="insufficient_history", feature_rows=0, segments=[],
@@ -251,23 +251,21 @@ def _prepare_series(
     if not segments:
         return dict(audit, status="insufficient_history", feature_rows=len(y), segments=[],
                     reason="No complete forecast segment after warm-up")
-    from collector_v4.grid import feature_grid
     value_by_timestamp = {int(t): float(v) for t, v in zip(own_ts, own_values)}
-    if gap_seconds:
-        grid_slots, grid_indices = feature_grid(own_ts, gap_seconds, breaks)
-        value_by_timestamp = {
-            int(slot): float(own_values[int(index)])
-            for slot, index in zip(grid_slots, grid_indices)
-        }
-    legacy_X = build_feature_rows(own_ts, own_values, legacy=True, max_gap_seconds=gap_seconds, breaks=breaks)[0]
-    guard_X = build_feature_rows(own_ts, own_values, legacy=True, context=context, max_gap_seconds=gap_seconds, breaks=breaks)[0]
+    origin_by_target = {int(target): int(previous) for previous, target in zip(own_ts, own_ts[1:])}
+    legacy_X = guard_X = legacy_guard = None
+    if not gap_seconds:
+        legacy_X = build_feature_rows(own_ts, own_values, legacy=True, max_gap_seconds=gap_seconds, breaks=breaks)[0]
+        guard_X = build_feature_rows(own_ts, own_values, legacy=True, context=context, max_gap_seconds=gap_seconds, breaks=breaks)[0]
+        legacy_guard = legacy_context(own_ts, own_values)[1]
     return {
         **audit, "status": "ready", "evaluation_after": split,
         "context": context, "legacy_X": legacy_X, "guard_X": guard_X,
-        "legacy_guard": legacy_context(own_ts, own_values)[1],
+        "legacy_guard": legacy_guard,
         "feature_rows": len(y), "X": X, "y": y, "target_ts": target_ts,
         "target_actual": target_actual, "own_rows": own_rows, "peer_rows": peer_rows,
         "own_value_by_timestamp": value_by_timestamp,
+        "origin_by_target": origin_by_target,
         "impulse_by_timestamp": impulse_by_timestamp,
         "segments": segments,
     }
@@ -284,7 +282,7 @@ def _predict_segment(
     impulse_by_timestamp: dict[int, bool],
     retrain_timestamp_ms: int,
     progress_callback: Callable[[int, int], None] | None = None,
-    *, context=None,
+    *, context=None, origin_by_target: dict[int, int] | None = None,
 ) -> list[dict[str, Any]]:
     if any(int(b) <= int(a) for a, b in zip(target_ts, target_ts[1:])):
         raise ValueError("Duplicate or unordered replay targets")
@@ -304,7 +302,7 @@ def _predict_segment(
 
     for index, target_raw in enumerate(target_ts):
         target_ms = int(target_raw)
-        origin_ms = target_ms - STEP_MS
+        origin_ms = int((origin_by_target or {}).get(target_ms, target_ms - STEP_MS))
         features = {
             f"f{feature_index}": (
                 float(value) if math.isfinite(float(value)) else float("nan")
@@ -368,10 +366,6 @@ def _predict_segment(
         while deferred:
             row, features_at_issue, truth = deferred[0]
             stamp = row["target_timestamp_ms"]
-            if context is not None and context.sample_times and row["forecast_origin_ms"] not in context.raw:
-                row.update(river_updated=False, impulse_excluded=True)
-                deferred.popleft()
-                continue
             if context is not None and stamp in context.blocked:
                 label = context.label(stamp, target_ms)
                 if label == "EXPECTED_TREND":
@@ -399,13 +393,16 @@ def _comparison(item, segment, rows_by_model):
     actual = item["target_actual"][idx]
     ctx = item["context"]
     train = slice(segment["train_start_index"], segment["train_end_index"])
-    old = fit_walkforward_snapshot(item["series_id"], item["legacy_X"][train], item["y"][train],
-                                   item["target_ts"][train], segment["checkpoint_ms"],
-                                   legacy_guard=item["legacy_guard"])
+    origin_map = item.get("origin_by_target") or {}
+    old = {}
+    if item.get("legacy_X") is not None and item.get("guard_X") is not None:
+        old = fit_walkforward_snapshot(item["series_id"], item["legacy_X"][train], item["y"][train],
+                                       item["target_ts"][train], segment["checkpoint_ms"],
+                                       legacy_guard=item["legacy_guard"])
     predictions = {
-        "persistence": np.array([item["own_value_by_timestamp"][int(t)-STEP_MS] for t in ts]),
+        "persistence": np.array([item["own_value_by_timestamp"][int(origin_map.get(int(t), int(t)-STEP_MS))] for t in ts]),
         "last_week": np.expm1(item["X"][idx, FEATURE_INDEX["lag_exact_slot_1w"]].astype(float)),
-        "scaled_week": np.expm1([ctx.weekly(int(t)-STEP_MS).scaled_last for t in ts]),
+        "scaled_week": np.expm1([ctx.weekly(int(origin_map.get(int(t), int(t)-STEP_MS))).scaled_last for t in ts]),
         "six_week": np.expm1(item["X"][idx, FEATURE_INDEX["weekly_scaled_expected"]].astype(float)),
     }
     for key in old:
@@ -631,6 +628,7 @@ def _run_locked(days, root, progress_file, *, event_time=False, scope=SERIES):
                     segment_actual, item["own_value_by_timestamp"],
                     item["impulse_by_timestamp"], checkpoint_ms,
                     progress_callback=replay_progress, context=item["context"],
+                    origin_by_target=item.get("origin_by_target"),
                 )
             comparison = _comparison(item, segment, rows_by_model)
             comparison["evaluation_after"] = item["evaluation_after"]

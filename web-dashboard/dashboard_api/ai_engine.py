@@ -23,7 +23,7 @@ from ai_engine.dual_state import DualStateStore, replay_path
 from ai_engine.dual_models import (FEATURE_VERSION, MODEL_VERSION, predict_quantiles,
                                    live_feature_dict, model_artifact_path,
                                    river_feature_dict, predict_live_payload)
-from ai_engine.model import STEP_MS, _feature_vector, sampling_features
+from ai_engine.model import STEP_MS, _feature_vector
 from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, latest_eligible_timestamp_ms
 from src.session_spike import compute_short_term_impulse_signal
 
@@ -54,6 +54,9 @@ _WALKFORWARD_PROGRESS = _OUTPUT / "walkforward_replay_progress.json"
 _WALKFORWARD_PROCESS = _OUTPUT / "walkforward_replay_process.json"
 _LIVE_PREVIEW_LOCK = threading.Lock()
 _LIVE_PREVIEW_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
+_STATUS_CACHE_SECONDS = 2.0
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -133,7 +136,7 @@ def _spawn(command: list[str], log_path: Path, *, low_resource: bool = False,
     if low_resource:
         # Use a bounded parallel budget: fast on capable servers without letting
         # OpenMP/BLAS create an unbounded pool alongside LightGBM/CatBoost.
-        threads = max(1, min(2, (os.cpu_count() or 2) - 1))
+        threads = max(1, min(4, (os.cpu_count() or 2) - 1))
         if thread_limit is not None:
             threads = max(1, min(threads, int(thread_limit)))
         child_env["SHADRUBIKA_AI_THREADS"] = str(threads)
@@ -566,12 +569,9 @@ def _generate_holdout_replay(
     from ai_engine.normal_context import build_context
     gap = config.profile(series_id).max_sample_gap_seconds
     breaks = source_breaks(own_rows, gap)
-    context = build_context(own_ts, own_values, breaks=breaks if gap else None, source_rows=own_rows if gap else None)
+    context = build_context(own_ts, own_values, breaks=breaks if gap else None)
     own_log = np.log1p(context.clean)
-    if gap:
-        from collector_v4.grid import feature_grid
-        slots, indices = feature_grid(own_ts, gap, breaks)
-        own_ts, own_log = np.asarray(slots, dtype=np.int64), own_log[indices]
+    # Native WAN replay uses real observation slots as both origins and targets.
     index_by_ts = {int(timestamp): index for index, timestamp in enumerate(own_ts)}
     own_map = context.raw
     actual_by_ts = {int(row["timestamp_ms"]): float(row["value"]) for row in own_rows}
@@ -597,17 +597,24 @@ def _generate_holdout_replay(
 
     replay_rows: list[dict[str, Any]] = []
     for target in eligible:
-        origin = int(target) - STEP_MS
-        index = index_by_ts.get(origin)
-        if index is None or index < 60 or int(target) not in actual_by_ts:
-            continue
-        history_ts = own_ts[index - 60:index + 1]
-        if not feature_window_ready(history_ts, breaks=breaks) or target in breaks:
-            continue
-        features = _feature_vector(own_ts, own_log, index, peer_by_ts, own_map, context)
         if gap:
-            features.extend(sampling_features(context, origin))
-        vector = np.asarray([features], dtype=np.float32)
+            index = index_by_ts.get(int(target))
+            if index is None or index < 1 or int(target) not in actual_by_ts or int(target) in breaks:
+                continue
+            origin = int(own_ts[index - 1])
+            from ai_engine.model import _irregular_feature_vector
+            vector = np.asarray([
+                _irregular_feature_vector(own_ts, own_log, int(target), own_map, context, gap)
+            ], dtype=np.float32)
+        else:
+            origin = int(target) - STEP_MS
+            index = index_by_ts.get(origin)
+            if index is None or index < 60 or int(target) not in actual_by_ts:
+                continue
+            history_ts = own_ts[index - 60:index + 1]
+            if not feature_window_ready(history_ts, breaks=breaks) or target in breaks:
+                continue
+            vector = np.asarray([_feature_vector(own_ts, own_log, index, peer_by_ts, own_map, context)], dtype=np.float32)
         quantiles = predict_quantiles(model_key, model, vector)
         q10 = float(quantiles[0.10][0]); q25 = float(quantiles[0.25][0])
         q50 = float(quantiles[0.50][0]); q75 = float(quantiles[0.75][0]); q90 = float(quantiles[0.90][0])
@@ -655,7 +662,6 @@ def _candidate_model_curves(series_id: str, requested_slots: list[int],
             series_id, model_key, low, high, high,
             model_version=MODEL_VERSION, include_future=include_future,
             future_limit=10, freshness_ms=10 * 60_000,
-            irregular=bool(config.profile(series_id).max_sample_gap_seconds),
         )
         for model_key in config.profile(series_id).tree_models
     }
@@ -786,16 +792,17 @@ def _build_live_preview_bundle(
                 continue
             own = source_rows[sid]
             gap = config.profile(sid).max_sample_gap_seconds
-            if not own or (len(own) < 61 and not gap):
-                result["reasons"][sid] = "insufficient_history_for_61_point_live_features"
+            if not own or (len(own) < 2 if gap else len(own) < 61):
+                result["reasons"][sid] = ("insufficient_native_history" if gap
+                                          else "insufficient_history_for_61_point_live_features")
                 continue
             own_ts = [int(row["timestamp_ms"]) for row in own]
             own_values = [float(row["value"]) for row in own]
             from ai_engine.normal_context import build_context
             breaks = source_breaks(own, gap)
-            context = build_context(own_ts,own_values, breaks=breaks if gap else None, source_rows=own if gap else None)
+            context = build_context(own_ts,own_values, breaks=breaks if gap else None)
             normal_values = context.clean
-            if not feature_window_ready(own_ts, gap, breaks):
+            if not gap and not feature_window_ready(own_ts, gap, breaks):
                 result["reasons"][sid] = "last_61_source_slots_are_not_contiguous"
                 continue
             latest = own_ts[-1]
@@ -863,6 +870,7 @@ def _build_live_preview_bundle(
                         features = live_feature_dict(
                             working_ts, working_values,
                             [], [], context=context, max_gap_seconds=gap,
+                            irregular=bool(gap),
                         )
                         river_features = river_feature_dict(features, config.profile(sid).feature_names)
                         correction = (
@@ -876,7 +884,7 @@ def _build_live_preview_bundle(
                         target = origin + STEP_MS
                         forecast_row = {
                             "target_timestamp_ms": target,
-                            "forecast_origin_ms": latest,
+                            "forecast_origin_ms": origin,
                             **prediction,
                             "actual": None,
                             "model_version": MODEL_VERSION,
@@ -1367,6 +1375,11 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
 def handle_ai_get(handler, path: str, parsed) -> bool:
     if path == "/api/ai/status":
         try:
+            with _STATUS_CACHE_LOCK:
+                cached = _STATUS_CACHE.get("payload")
+                if cached is not None and time.monotonic() - float(_STATUS_CACHE.get("at") or 0.0) < _STATUS_CACHE_SECONDS:
+                    handler.send_json(200, cached)
+                    return True
             output = ROOT / "data" / "ai_engine"
             report_path = output / "dual_training_report.json"
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
@@ -1377,7 +1390,7 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
             comparison = DualStateStore(online / "dual_comparison_v5.sqlite").comparison(7, model_version=MODEL_VERSION)
             worker_control = _worker_control()
             artifacts = _model_artifact_status(report)
-            handler.send_json(200, {
+            payload = {
                 "ok": True, "expected_contract": model_contract(),
                 "live_health": _live_health_summary(worker_control, comparison, report, artifacts),
                 "state": store.status(), "training_report": report, "worker": worker,
@@ -1388,7 +1401,11 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
                 "worker_control": worker_control,
                 "walkforward_control": _walkforward_control(),
                 "engine": "lightgbm_catboost_river_v6",
-            })
+            }
+            with _STATUS_CACHE_LOCK:
+                _STATUS_CACHE["at"] = time.monotonic()
+                _STATUS_CACHE["payload"] = payload
+            handler.send_json(200, payload)
         except Exception as exc:
             handler.send_json(503, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         return True
@@ -1416,6 +1433,9 @@ def handle_ai_post(handler, path: str, parsed) -> bool:
                                             series_ids=payload.get("series_ids"))
             else:
                 result = _stop_walkforward()
+            with _STATUS_CACHE_LOCK:
+                _STATUS_CACHE["at"] = 0.0
+                _STATUS_CACHE["payload"] = None
             handler.send_json(202, result)
         except (AIAPIError, TypeError, ValueError) as exc:
             handler.send_json(409 if "already" in str(exc).lower() or "stop the ai worker" in str(exc).lower() else 400,

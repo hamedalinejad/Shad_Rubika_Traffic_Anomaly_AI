@@ -494,8 +494,10 @@ class DualAIWorker:
         # previous predicted median. A fixed offset would compound recursively.
         for step in range(1, max(1, int(horizon)) + 1):
             origin = int(own_ts[-1])
+            profile = config.profile(sid)
             model_features = live_feature_dict(own_ts, own_values, [], [], context=context,
-                                               max_gap_seconds=config.profile(sid).max_sample_gap_seconds)
+                                               max_gap_seconds=profile.max_sample_gap_seconds,
+                                               irregular=bool(profile.max_sample_gap_seconds))
             river_features = river_feature_dict(model_features, config.profile(sid).feature_names)
             correction = gain * predict_correction(river_model, river_features) if gain else 0.
             prediction = predict_live_payload(
@@ -505,7 +507,10 @@ class DualAIWorker:
             target = origin + STEP_MS
             row = {
                 "target_timestamp_ms": target,
-                "forecast_origin_ms": int(latest),
+                # One-step schema: every horizon row is keyed to the previous
+                # 2-minute slot. Native WAN observations can be several slots
+                # apart; settlement still matches the real target timestamp.
+                "forecast_origin_ms": int(origin),
                 **prediction,
                 "features": river_features,
                 "river_applied": river_applied,
@@ -718,7 +723,7 @@ class DualAIWorker:
                 from ai_engine.normal_context import build_context
                 breaks = source_breaks(own, gap_seconds)
                 context = build_context((r["timestamp_ms"] for r in own), (r["value"] for r in own),
-                                        breaks=breaks if gap_seconds else None, source_rows=own if gap_seconds else None)
+                                        breaks=breaks if gap_seconds else None)
                 until = int(own[-1]["timestamp_ms"])
                 impulse_map.update(dict.fromkeys(context.blocked, True))
                 impulse_map.update({("pending", t): True for t in context.pending})
@@ -774,9 +779,14 @@ class DualAIWorker:
                     if reason in ("version_mismatch", "unknown_issue_time", "missing_receipt", "late_forecast"):
                         reasons[key] = reason
                         continue
-                    if until-STEP_MS not in context.raw:
+                    expected_origin = until - STEP_MS
+                    if gap_seconds:
+                        own_slots = [int(r["timestamp_ms"]) for r in own]
+                        if until in own_slots and own_slots.index(until) > 0:
+                            expected_origin = own_slots[own_slots.index(until) - 1]
+                    if expected_origin not in context.raw:
                         reason = ("no_adjacent_observation" if gap_seconds and until not in breaks else "source_gap")
-                    elif prior.get("latest_timestamp_ms") == until-STEP_MS:
+                    elif prior.get("latest_timestamp_ms") == expected_origin:
                         if key in (prior.get("model_errors") or {}):
                             reason = "prior_model_error"
                         elif prior.get("status") in ("source_stale", "waiting_for_contiguous_source"):
@@ -825,9 +835,15 @@ class DualAIWorker:
                 if gap_seconds:
                     live_behavior.update(gap_count=len(breaks), max_sample_gap_seconds=gap_seconds,
                                          empty_model_slots=live_behavior.pop("missing_slots_estimate", None))
-                if not feature_window_ready(own_ts, gap_seconds, breaks):
-                    recent = set(feature_grid(own_ts[-61:], gap_seconds, breaks)[0])
-                    missing = [latest-i*STEP_MS for i in range(60, 0, -1) if latest-i*STEP_MS not in recent]
+                # Native irregular series need only real observed history; the
+                # regular 61-slot contiguous gate stays for 2-minute series.
+                window_ready = (len(own_ts) >= 2) if gap_seconds else feature_window_ready(own_ts, gap_seconds, breaks)
+                if not window_ready:
+                    if gap_seconds:
+                        missing = []
+                    else:
+                        recent = set(feature_grid(own_ts[-61:], gap_seconds, breaks)[0])
+                        missing = [latest-i*STEP_MS for i in range(60, 0, -1) if latest-i*STEP_MS not in recent]
                     forecast_timings[sid] = 0.0
                     summary["series"][sid] = {
                         "status": "waiting_for_contiguous_source",

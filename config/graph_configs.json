@@ -16,7 +16,7 @@
     "shad_rubika_traffic": {},
     "shad_rubika_sessions": { "online_calibration_samples": 40 },
     "TEH-TDC-F01-RE607-MCI-FWL-FG2601-01": {
-      "foundation_models": ["toto", "chronos"],
+      "foundation_models": [],
       "min_train_rows": 1000,
       "holdout_slots": 500,
       "calibration_slots": 300,

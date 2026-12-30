@@ -61,9 +61,10 @@ class AIStateStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_calibration ON forecasts(series_id,calibration_eligible,target_timestamp_ms)")
 
     def connect(self) -> sqlite3.Connection:
-        conn = connect_sqlite(self.path, timeout=20)
+        conn = connect_sqlite(self.path, timeout=20, close_on_exit=True)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=20000")
         return conn

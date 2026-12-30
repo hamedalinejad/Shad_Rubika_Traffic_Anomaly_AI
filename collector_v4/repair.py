@@ -69,6 +69,22 @@ def _choose(rows, needed, *, native=False):
 
 
 def run(store, cfg, graph, client, query_hash, semaphore, now, fetch):
+    if graph.get("max_sample_gap_seconds"):
+        # Irregular native graphs have no expected 2-minute grid. Auditing
+        # missing odd-minute slots would queue thousands of impossible repair
+        # tasks and query the source forever. Their coverage is reported by
+        # the native gap audit in Collector; there is nothing to repair here.
+        lag = int(cfg.get('expected_source_lag_seconds', 300)) + int(cfg.get('arrival_grace_seconds', 60))
+        high = due_slot(now, lag)
+        low = high + STEP_MS - int(cfg.get('initial_history_days', 100)) * DAY_MS
+        with store._connect(store.hot_path) as db:
+            _schema(db)
+            db.execute('DELETE FROM repair_slots')
+            db.execute("UPDATE collection_chunks SET status='delegated',updated_at_utc=?\n                WHERE status IN ('partial','exhausted','failed','in_progress')", (utc_now(),))
+        expected = (high-low)//STEP_MS+1
+        return dict(start=low,end=high,expected=expected,full_scan=False,remaining=0,
+                    ready=0,by_reason={},requests_planned=0,recovered=0,errors=[],
+                    coverage_pct=None,native_irregular=True)
     low, high, full = reconcile(store,cfg,now)
     budget = max(1,min(4,int(cfg.get('max_recovery_chunks_per_cycle',2))))
     with store._connect(store.hot_path) as db:

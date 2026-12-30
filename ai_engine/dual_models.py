@@ -15,8 +15,9 @@ import numpy as np
 
 from ai_engine.model import (
     FEATURE_VERSION, QUANTILES, STEP_MS,
-    FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, _feature_vector, _finite_sample_quantile, sampling_features,
-    _local_calendar, _mean_pinball_loss, build_feature_rows, feature_formula_config,
+    FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, _feature_vector, _irregular_feature_vector,
+    _finite_sample_quantile, _local_calendar, _mean_pinball_loss, build_feature_rows,
+    feature_formula_config,
 )
 from ai_engine.graph_config import Profile, config
 
@@ -25,7 +26,7 @@ from ai_engine.contracts import (
     FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,  # noqa: F401
 )
 try:
-    _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "2"))
+    _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "4"))
 except (TypeError, ValueError):
     _requested_threads = 4
 TRAIN_THREADS = max(1, min(_requested_threads, max(1,(os.cpu_count() or 2)//2)))
@@ -178,7 +179,7 @@ def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
 
 
 def _anchors(X: np.ndarray) -> np.ndarray:
-    if X.shape[1] in (len(FEATURE_NAMES), len(FEATURE_INDEX)):
+    if X.shape[1] == len(FEATURE_NAMES):
         return X[:, FEATURE_INDEX["guarded_anchor"]]
     if X.shape[1] == 44:  # Frozen v11 schema.
         return X[:, -1]
@@ -548,7 +549,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                      peer_timestamps_ms: list[int], peer_values: list[float],
                      output: Path,
                      progress_callback: Callable[..., None] | None = None,
-                      model_generation_id: str | None = None, *, breaks=(), source_rows=None) -> dict[str, Any]:
+                     model_generation_id: str | None = None, *, breaks=()) -> dict[str, Any]:
     profile = config.profile(series_id)
     generation_id = str(model_generation_id or uuid.uuid4().hex)
     training_started = time.perf_counter()
@@ -556,11 +557,12 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     if progress_callback:
         progress_callback("preparing", "started", 0, 1)
     from ai_engine.normal_context import build_context
-    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None,
-                            source_rows=source_rows)
+    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None)
+    irregular = bool(profile.max_sample_gap_seconds)
     X, y, target_ts, _actual_values = build_feature_rows(
         timestamps_ms, values, peer_timestamps_ms, peer_values,
         context=context, max_gap_seconds=profile.max_sample_gap_seconds, breaks=breaks,
+        irregular=irregular,
         progress_callback=(lambda current, total: progress_callback("preparing", "progress", current, total))
         if progress_callback else None,
     )
@@ -578,7 +580,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         raise ValueError(
             f"{series_id}: need {profile.min_train_rows + 300 + 500} eligible targets including validation, "
             f"calibration and holdout; got {len(y)} of {possible_targets} observed targets "
-            f"({skipped} lack a usable history window)"
+            f"({skipped} lack an observed one-step pair or enough input history)"
         )
 
     train_X, train_y = X[:calibration_start], y[:calibration_start]
@@ -692,14 +694,18 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         }
         cal_q = predict_quantiles(key, model, calibration_X, calibration_crossing)
         test_q = predict_quantiles(key, model, test_X, quantile_crossing)
-        if profile.max_sample_gap_seconds:
-            # A closed target can follow an empty bin. Compare to the last
-            # measured value available at the cutoff, never the cleaned input.
-            times = np.asarray(timestamps_ms, dtype=np.int64)
-            prior = np.searchsorted(times, target_ts[test_start:]-STEP_MS, side="right")-1
-            if np.any(prior < 0):
-                raise ValueError("Missing historical observation for persistence")
-            persistence = np.log1p(np.asarray(values, dtype=float)[prior])
+        ordered_source_ts = np.sort(np.asarray(timestamps_ms, dtype=np.int64))
+
+        def _source_before(timestamp: int) -> int | None:
+            position = int(np.searchsorted(ordered_source_ts, int(timestamp), side="left"))
+            return int(ordered_source_ts[position - 1]) if position > 0 else None
+
+        if irregular:
+            persistence_rows = []
+            for timestamp in target_ts[test_start:]:
+                prior = _source_before(int(timestamp))
+                persistence_rows.append(float(context.raw[prior]) if prior is not None and prior in context.raw else math.nan)
+            persistence = np.asarray(persistence_rows, dtype=np.float64)
         else:
             persistence = np.array([context.raw[int(t)-STEP_MS] for t in target_ts[test_start:]])
         metrics, pad50, pad80 = _metrics(
@@ -722,9 +728,10 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         replay_rows: list[dict[str, Any]] = []
         for row_index, target_timestamp in enumerate(target_ts[test_start:]):
             actual_log = float(test_y[row_index])
+            replay_origin = (_source_before(int(target_timestamp)) if irregular else None) or (int(target_timestamp) - STEP_MS)
             replay_rows.append({
                 "target_timestamp_ms": int(target_timestamp),
-                "forecast_origin_ms": int(target_timestamp) - STEP_MS,
+                "forecast_origin_ms": int(replay_origin),
                 "expected_log": float(test_q[0.50][row_index]),
                 "lower_50_log": float(lower50[row_index]),
                 "upper_50_log": float(upper50[row_index]),
@@ -778,9 +785,6 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         seed_path = output/"online"/f"river_{series_id.lower()}_{key}_v5.joblib"
         seed_ts = target_ts[calibration_start+validation_n:test_start]
         residual = calibration_y-cal_q[.50]
-        if profile.max_sample_gap_seconds:
-            # River's live ledger only learns from real one-step origins.
-            residual[~np.isin(seed_ts-STEP_MS, timestamps_ms)] = np.nan
         residual[np.array([int(t) in context.blocked and context.label(int(t), int(seed_ts[-1])) != "EXPECTED_TREND"
                            for t in seed_ts],dtype=bool)] = np.nan
         payload["river_gain"] = seed(seed_path, _project(calibration_X, profile.feature_names), residual, seed_ts)
@@ -858,7 +862,10 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "model_fit_seconds": model_fit_seconds,
             "total_series_training_seconds": round(time.perf_counter() - training_started, 3),
             "feature_matrix": {**_feature_matrix_diagnostics(X, y, profile.feature_names),
-                               "weekly_missing": _weekly_missing(X, target_ts, timestamps_ms, profile.feature_names)},
+                               "weekly_missing": ({"mode": "tolerant_weekly",
+                                    "reason": "irregular native timestamps use nearest observations within tolerance"}
+                                   if profile.max_sample_gap_seconds else
+                                   _weekly_missing(X, target_ts, timestamps_ms, profile.feature_names))},
             "split": {
                 "train_rows": int(len(train_y)), "validation_rows": int(len(validation_y)),
                 "calibration_rows": int(len(calibration_y)), "holdout_rows": int(len(test_y)),
@@ -981,7 +988,8 @@ def fit_walkforward_snapshot(
 
 def live_feature_dict(timestamps_ms: list[int], values: list[float],
                       peer_timestamps_ms: list[int], peer_values: list[float], *,
-                      context=None, legacy=False, max_gap_seconds=0) -> dict[str, float]:
+                      context=None, legacy=False, max_gap_seconds=0,
+                      irregular: bool = False) -> dict[str, float]:
     # Avoid copying 51 days of telemetry ten times per model and cycle.
     from bisect import bisect_left
     from ai_engine.weekly import WEEKS, WEEK
@@ -991,6 +999,25 @@ def live_feature_dict(timestamps_ms: list[int], values: list[float],
         from ai_engine.normal_context import build_context
         context = build_context(timestamps_ms, values)
         values = context.clean
+    if irregular and not legacy:
+        # Native WAN path: as-of lags and tolerant weekly matching. No synthetic
+        # 61-slot 2-minute window is required and no gap is forward-filled into
+        # a fake origin observation.
+        if not timestamps_ms:
+            raise ValueError("Need at least one prior observation for native prediction")
+        ts_all = np.asarray(timestamps_ms, dtype=np.int64)
+        log_all = np.log1p(np.maximum(np.asarray(values, dtype=float), 0.0))
+        if np.any(np.diff(ts_all) <= 0):
+            order = np.argsort(ts_all, kind="stable")
+            ts_all, log_all = ts_all[order], log_all[order]
+        target = int(ts_all[-1]) + STEP_MS
+        own_map = context.raw if context is not None else {
+            int(t): float(v) for t, v in zip(ts_all.tolist(), log_all.tolist())
+        }
+        vector = _irregular_feature_vector(
+            ts_all, log_all, target, own_map, context, max_gap_seconds,
+        )
+        return {f"f{i}": float(v) for i, v in enumerate(vector)}
     if max_gap_seconds and not legacy:
         from collector_v4.grid import feature_grid
         tail, indices = feature_grid(timestamps_ms[-61:], max_gap_seconds)
@@ -1004,8 +1031,6 @@ def live_feature_dict(timestamps_ms: list[int], values: list[float],
     if not legacy:
         log = np.log1p(np.asarray(values[-61:], dtype=float))
         vector = _feature_vector(ts, log, len(ts)-1, None, context.raw, context)
-        if max_gap_seconds:
-            vector.extend(sampling_features(context, ts[-1]))
         return {f"f{i}": float(v) for i, v in enumerate(vector)}
     log = np.log1p(np.maximum(np.asarray(values[-61:],dtype=float),0.))
     own_map = {}

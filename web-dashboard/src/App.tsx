@@ -8,10 +8,9 @@ import { NetworkMonitor } from "./NetworkMonitor";
 const ShadRubikaDashboardPage = lazy(async () => ({ default: (await import("./ShadRubikaDashboardPage")).ShadRubikaDashboardPage }));
 const NetworkWanDashboardPage = lazy(async () => ({ default: (await import("./NetworkWanDashboardPage")).NetworkWanDashboardPage }));
 const HistorySyncPage = lazy(async () => ({ default: (await import("./HistorySyncPage")).HistorySyncPage }));
-const Synapse = lazy(() => import("./Synapse"));
 
 export default function App() {
-  const [activePage, setActivePage] = useState<"monitor" | "dashboard" | "network-wan" | "history" | "soha">("monitor");
+  const [activePage, setActivePage] = useState<"monitor" | "dashboard" | "network-wan" | "history">("monitor");
   const [shutdownPending, setShutdownPending] = useState(false);
   const [shutdownMessage, setShutdownMessage] = useState("");
   useEffect(() => { document.title = "Shad / Rubika Intelligence"; }, []);
@@ -29,7 +28,7 @@ export default function App() {
   };
   if (activePage === "monitor") return <NetworkMonitor navigate={setActivePage} />;
   return (
-    <div className={"app-shell phase-d-shell"+(activePage==="soha" ? " soha-shell" : "")}>
+    <div className="app-shell phase-d-shell">
       <aside className="sidebar">
         <div className="sidebar-brand">
           <div className="brand-mark"><Activity size={22} strokeWidth={2.4} /></div>
@@ -37,10 +36,6 @@ export default function App() {
         </div>
         <div className="sidebar-section-label">WORKSPACE</div>
         <nav className="sidebar-nav" aria-label="Dashboard sections">
-          <button type="button" className={"nav-item soha-link"+(activePage==="soha"?" active":"")} aria-current={activePage==="soha"?"page":undefined} onClick={()=>setActivePage("soha")}>
-            <span className="nav-icon"><Sparkles size={19}/></span>
-            <span className="nav-copy"><strong>SYNAPSE · سیناپس</strong><small>دستیار صوتی و مرکز هشدار</small></span>
-          </button>
           <button type="button" className="nav-item" onClick={() => setActivePage("monitor")}>
             <span className="nav-icon"><Activity size={18} /></span>
             <span className="nav-copy"><strong>Live monitor</strong><small>پایش زنده و خروج از باند</small></span>
@@ -71,7 +66,7 @@ export default function App() {
       </aside>
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb"><span>NETWORK INTELLIGENCE</span><span className="breadcrumb-separator">/</span><strong>{activePage === "soha" ? "SYNAPSE" : activePage === "history" ? "HISTORY SYNC" : activePage === "network-wan" ? "Network WAN" : "SHAD / RUBIKA"}</strong></div>
+          <div className="breadcrumb"><span>NETWORK INTELLIGENCE</span><span className="breadcrumb-separator">/</span><strong>{activePage === "history" ? "HISTORY SYNC" : activePage === "network-wan" ? "Network WAN" : "SHAD / RUBIKA"}</strong></div>
           <div className="topbar-right">
             <span className="topbar-product"><Gauge size={15} /> COLLECTOR V4 + AI</span>
             <button type="button" className="topbar-shutdown" onClick={() => void requestShutdown()} disabled={shutdownPending} title="Stop Collector V4, AI worker and Dashboard"><span className="topbar-shutdown-icon">Ⅱ</span>{shutdownPending ? "STOPPING…" : "SHUT DOWN"}</button>
@@ -97,9 +92,9 @@ export default function App() {
             <div className="page-heading-meta"><span className="meta-label">ENGINE</span><strong>V4 + AI</strong></div>
           </section>}
           <Suspense fallback={<div role="status">Loading…</div>}>
-            {activePage === "soha" ? <Synapse /> : activePage === "dashboard" ? <div className="page-view"><ShadRubikaDashboardPage /></div> : activePage === "network-wan" ? <div className="page-view"><NetworkWanDashboardPage /></div> : <div className="page-view"><HistorySyncPage /></div>}
+            {activePage === "dashboard" ? <div className="page-view"><ShadRubikaDashboardPage /></div> : activePage === "network-wan" ? <div className="page-view"><NetworkWanDashboardPage /></div> : <div className="page-view"><HistorySyncPage /></div>}
           </Suspense>
-          {activePage!=="soha" && <footer className="page-footer"><span>TRAFFICWATCH <i /> SHAD / RUBIKA</span><span>COLLECTOR V4 · FORMULA V3 · AI SHADOW</span></footer>}
+          <footer className="page-footer"><span>TRAFFICWATCH <i /> SHAD / RUBIKA</span><span>COLLECTOR V4 · FORMULA V3 · AI SHADOW</span></footer>
         </div>
       </main>
     </div>

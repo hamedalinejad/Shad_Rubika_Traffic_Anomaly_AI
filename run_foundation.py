@@ -56,9 +56,7 @@ def prepare(rows, now, *, context=None, clock=None, max_gap_seconds=0, breaks=()
     if len(y) >= size:
         good = (t[size-1:]-t[:len(y)-size+1] == STEP*(size-1))
         if observed is not None:
-            # An irregular feed may never have two adjacent nonempty bins.
-            # Keep genuine origins and supervise only measured future bins.
-            good &= observed[CONTEXT-1:len(y)-H] & observed[CONTEXT:].unfold(0, H, 1).any(1)
+            good &= observed[CONTEXT-1:len(y)-H] & observed[CONTEXT:len(y)-H+1]
         if not valid.all():
             good &= valid.unfold(0, size, 1).all(1)
         # Reserve chronologically latest, disjoint target intervals for selection.

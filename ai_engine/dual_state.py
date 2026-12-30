@@ -116,9 +116,10 @@ class DualStateStore:
                 )
 
     def connect(self):
-        conn = connect_sqlite(self.path, timeout=20)
+        conn = connect_sqlite(self.path, timeout=20, close_on_exit=True)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=20000")
         return conn
@@ -260,7 +261,7 @@ class DualStateStore:
     def chart_points(self, series_id: str, model_key: str, start_ms: int, end_ms: int,
                      latest_timestamp_ms: int, model_version: int = MODEL_VERSION,
                      include_future: bool = True, future_limit: int = 10,
-                     freshness_ms: int = 10 * 60_000, irregular=False) -> list[dict[str, Any]]:
+                     freshness_ms: int = 10 * 60_000) -> list[dict[str, Any]]:
         """Return causal walk-forward/holdout/live history plus fresh rolling forecasts."""
         with self.connect() as conn:
             replay_rows = conn.execute("""SELECT * FROM candidate_replay
@@ -273,10 +274,9 @@ class DualStateStore:
                 (series_id, model_key, int(model_version), int(start_ms), int(end_ms))).fetchall()
             settled_rows = conn.execute("""SELECT * FROM candidate_forecasts
                 WHERE series_id=? AND model_key=? AND model_version=? AND actual IS NOT NULL
-                  AND target_timestamp_ms-forecast_origin_ms BETWEEN ? AND ?
+                  AND target_timestamp_ms-forecast_origin_ms=?
                   AND target_timestamp_ms BETWEEN ? AND ? ORDER BY target_timestamp_ms""",
-                (series_id, model_key, int(model_version), STEP_MS, 10*STEP_MS if irregular else STEP_MS,
-                 int(start_ms), int(end_ms))).fetchall()
+                (series_id, model_key, int(model_version), STEP_MS, int(start_ms), int(end_ms))).fetchall()
             future_rows = []
             if include_future:
                 future_rows = conn.execute("""SELECT * FROM candidate_forecasts

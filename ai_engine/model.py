@@ -18,26 +18,7 @@ WEEK_SLOTS = 7 * 24 * 30
 from ai_engine.weekly import slot, weekly_values, WEEKS as WEEKLY_LOOKBACK, REVISION, WEIGHTS as WEEK_WEIGHTS
 from ai_engine.normal_context import build_context
 
-from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as BASE_INDEX, FEATURE_GROUPS, SAMPLING_FEATURES
-
-FEATURE_INDEX = {**BASE_INDEX, **{n: len(FEATURE_NAMES)+i for i,n in enumerate(SAMPLING_FEATURES)}}
-
-
-def sampling_features(context, origin):
-    """Only real bins at or before the forecast cutoff; never recursive predictions."""
-    origin = min(int(origin), next(reversed(context.raw)))
-    measured = [t for t in range(origin, origin-15*STEP_MS, -STEP_MS) if t in context.raw]
-    if not measured:
-        return [math.nan, math.nan, 0., math.nan]
-    last = measured[0]
-    stamp = context.sample_times.get(last, last)
-    age = (origin-stamp)/1000
-    if len(measured) < 2:
-        return [age, math.nan, float(len(measured)), math.nan]
-    prior = measured[1]
-    seconds = (stamp-context.sample_times.get(prior, prior))/1000
-    rate = (context.raw[last]-context.raw[prior])*60/seconds if seconds > 0 else math.nan
-    return [age, seconds, float(len(measured)), rate]
+from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as FEATURE_INDEX, FEATURE_GROUPS
 
 
 def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
@@ -60,12 +41,8 @@ def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
         "weekly_summaries": [n for n in names if n in FEATURE_NAMES[slice(*FEATURE_GROUPS["weekly_robust_summaries"])]],
         "dual_target": "log1p(value) minus guarded_anchor",
         "series_policy": "own_signal_only",
-        "feature_groups": {
-            **{name: {"indices": [i for i, n in enumerate(names) if n in FEATURE_NAMES[slice(*bounds)]]}
-               for name, bounds in FEATURE_GROUPS.items()},
-            **({"sampling": {"indices": [i for i,n in enumerate(names) if n in SAMPLING_FEATURES]}}
-               if "sample_age_seconds" in names else {}),
-        },
+        "feature_groups": {name: {"indices": [i for i, n in enumerate(names) if n in FEATURE_NAMES[slice(*bounds)]]}
+                           for name, bounds in FEATURE_GROUPS.items()},
         "feature_names": list(names),
         "contiguous_source_requirement_slots": 61,
     }
@@ -170,19 +147,212 @@ def _feature_vector(
     return features
 
 
+IRREGULAR_WEEKLY_TOLERANCE_MS = 10 * 60_000
+
+
+def _nearest_log(keys: np.ndarray, values: np.ndarray, stamp: int, tolerance_ms: int) -> float:
+    """Nearest observed log value around a past wall-clock timestamp."""
+    if keys.size == 0:
+        return math.nan
+    position = int(np.searchsorted(keys, int(stamp), side="left"))
+    best, distance = -1, tolerance_ms + 1
+    if position < keys.size:
+        gap = abs(int(keys[position]) - int(stamp))
+        if gap <= tolerance_ms:
+            best, distance = position, gap
+    if position > 0:
+        gap = abs(int(stamp) - int(keys[position - 1]))
+        if gap < distance:
+            best = position - 1
+    return float(values[best]) if best >= 0 else math.nan
+
+
+def _irregular_weekly_pattern(samples, history, last, observed_origin, keys, values, tolerance_ms):
+    """Scale each previous week to today's level; tolerate a shifted sample phase."""
+    from statistics import median
+    estimates, weights, growth = [], [], [[] for _ in range(4)]
+    for week, (sample, weight) in enumerate(zip(samples, WEEK_WEIGHTS), 1):
+        if not math.isfinite(sample):
+            continue
+        shift = week * 7 * 86_400_000
+        past_target = _nearest_log(keys, values, observed_origin - shift, tolerance_ms)
+        if math.isfinite(past_target) and math.isfinite(last):
+            estimates.append(last + (sample - past_target))
+            weights.append(weight)
+        for dest, horizon in zip(growth, (5, 10, 15, 30)):
+            start = _nearest_log(keys, values, observed_origin - shift, tolerance_ms)
+            stop = _nearest_log(keys, values, observed_origin - shift + horizon * STEP_MS, tolerance_ms)
+            if math.isfinite(start) and math.isfinite(stop):
+                dest.append(stop - start)
+    if not estimates:
+        return None
+    center = median(estimates)
+    radius = max(.012, 2.5 * median(abs(x - center) for x in estimates))
+    total = sum(weights)
+    expected = sum(w * max(center - radius, min(center + radius, x))
+                   for x, w in zip(estimates, weights)) / total
+    spread = median(abs(x - expected) for x in estimates)
+    changes = tuple(sum(g) / len(g) if g else math.nan for g in growth)
+    direction = changes[1]
+    if not math.isfinite(direction):
+        moves = [x - last for x in estimates] if math.isfinite(last) else []
+        direction = median(moves) if moves else 0.0
+    def sign(x):
+        return 0 if abs(x) < .008 else (1 if x > 0 else -1)
+    votes = [x for x in growth[1]] or [x - last for x in estimates]
+    agreement = sum(sign(x) == sign(direction) for x in votes) / max(1, len(votes))
+    similarity = math.exp(-spread / .055)
+    consistency = math.exp(-spread / .055)
+    confidence = min(1., .35 * similarity + .25 * agreement + .20 * consistency + .20 * (len(estimates) / len(WEEK_WEIGHTS)))
+    matches = sum(abs(x - expected) <= max(.035, min(.085, 2 * spread)) for x in estimates)
+    confidence = min(confidence, .35 if matches < 2 else .72 if matches == 2 else 1.)
+    return expected, changes, agreement, similarity, confidence
+
+
+def _irregular_feature_vector(
+    ts: np.ndarray, logv: np.ndarray, target_ms: int,
+    own_by_ts: dict[int, float] | None, context=None,
+    max_gap_seconds: int = 0, *, weekly_source=None,
+) -> list[float]:
+    """Time-aware feature vector for irregular WAN observations.
+
+    Every lag is an as-of lookup at the requested wall-clock time: missing
+    samples repeat the last known value instead of inventing a fake 2-minute
+    row. No forward-filled observation is ever used as a target.
+    """
+    target_ms = int(target_ms)
+    minute, dow = _local_calendar(target_ms)
+    tolerance_ms = max(IRREGULAR_WEEKLY_TOLERANCE_MS,
+                       min(30 * 60_000, int(max_gap_seconds or 0) * 2000))
+    grid = target_ms - np.arange(61, 0, -1, dtype=np.int64) * STEP_MS
+    indices = np.searchsorted(ts, grid, side="right") - 1
+    valid = indices >= 0
+    history = np.full(61, math.nan, dtype=np.float64)
+    history[valid] = logv[indices[valid]]
+    last_index = int(indices[-1]) if valid[-1] else -1
+    if last_index < 0:
+        observed_origin = target_ms - STEP_MS
+        last = math.nan
+    else:
+        observed_origin = int(ts[last_index])
+        last = float(history[-1])
+    delta = np.diff(history)
+    finite_delta = delta[np.isfinite(delta)]
+    def finite_tail(values, count):
+        tail = values[-count:]
+        return tail[np.isfinite(tail)]
+    recent7 = finite_tail(delta, 7)
+    med_delta = float(np.median(recent7)) if recent7.size else math.nan
+    mad_delta = float(np.median(np.abs(recent7 - med_delta))) if recent7.size else math.nan
+    features: list[float] = [
+        math.sin(2 * math.pi * minute / 1440), math.cos(2 * math.pi * minute / 1440),
+        math.sin(2 * math.pi * dow / 7), math.cos(2 * math.pi * dow / 7),
+    ]
+    for lag in (1, 2, 3, 5, 10, 15, 30, 60):
+        features.append(float(history[-lag]))
+    for window in (5, 15, 30, 60):
+        values = finite_tail(history, window)
+        if values.size:
+            features.extend((float(np.mean(values)), float(np.std(values))))
+        else:
+            features.extend((math.nan, math.nan))
+    mean5 = finite_tail(delta, 5); mean15 = finite_tail(delta, 15)
+    features.extend((med_delta, mad_delta,
+                     float(np.mean(mean5)) if mean5.size else math.nan,
+                     float(np.mean(mean15)) if mean15.size else math.nan,
+                     float(np.max(mean15)) if mean15.size else math.nan,
+                     float(np.min(mean15)) if mean15.size else math.nan))
+    own_map = own_by_ts if own_by_ts is not None else {
+        int(t): float(v) for t, v in zip(ts.tolist(), logv.tolist())
+    }
+    if weekly_source is not None:
+        weekly_keys, weekly_vals = weekly_source
+    else:
+        ordered = sorted(own_map.items())
+        weekly_keys = np.asarray([item[0] for item in ordered], dtype=np.int64)
+        weekly_vals = np.asarray([item[1] for item in ordered], dtype=np.float64)
+    samples = [
+        _nearest_log(weekly_keys, weekly_vals, target_ms - week * 7 * 86_400_000, tolerance_ms)
+        for week in range(1, WEEKLY_LOOKBACK + 1)
+    ]
+    features.extend(float(v) if math.isfinite(v) else math.nan for v in samples)
+    valid_pairs = [(v, w) for v, w in zip(samples, WEEK_WEIGHTS) if math.isfinite(v)]
+    if valid_pairs:
+        from statistics import median
+        center = median(v for v, _ in valid_pairs)
+        weight = sum(w for _, w in valid_pairs)
+        mean = sum(v * w for v, w in valid_pairs) / weight
+        features.extend((mean, sum(abs(v - mean) * w for v, w in valid_pairs) / weight,
+                         center, median(abs(v - center) for v, _ in valid_pairs),
+                         float(len(valid_pairs)), float(last - mean) if math.isfinite(last) else math.nan))
+    else:
+        features.extend((math.nan, math.nan, math.nan, math.nan, 0., math.nan))
+    steps, slopes = [], []
+    for week, sample in enumerate(samples, 1):
+        if not math.isfinite(sample):
+            continue
+        past = target_ms - week * 7 * 86_400_000
+        prior1 = _nearest_log(weekly_keys, weekly_vals, past - STEP_MS, tolerance_ms)
+        prior5 = _nearest_log(weekly_keys, weekly_vals, past - 5 * STEP_MS, tolerance_ms)
+        if math.isfinite(prior1):
+            steps.append(float(sample - prior1))
+        if math.isfinite(prior5):
+            slopes.append(float(sample - prior5))
+    from statistics import median
+    step = median(steps) if steps else math.nan
+    spread = median(abs(value - step) for value in steps) if steps else math.nan
+    prior_steps = finite_tail(delta[:-1], 16)
+    if prior_steps.size:
+        drift = float(np.median(prior_steps))
+        scale = max(.002, 1.4826 * float(np.median(np.abs(prior_steps - drift))))
+    else:
+        drift, scale = 0., .002
+    innovation = float(delta[-1] - drift) if math.isfinite(float(delta[-1])) else math.nan
+    anchor = last
+    features.extend((step, spread, median(slopes) if slopes else math.nan, innovation, scale))
+    from ai_engine.weekly import pattern
+    from ai_engine.normal_context import NORMAL
+    p = context.weekly(observed_origin, target_ms) if context is not None else pattern(own_map, observed_origin, target_ms)
+    if not math.isfinite(p.expected) or p.confidence < .2:
+        fallback = _irregular_weekly_pattern(samples, history, last, observed_origin,
+                                             weekly_keys, weekly_vals, tolerance_ms)
+        if fallback is not None:
+            expected, growth, agreement, similarity, confidence = fallback
+            p = type(p)(expected, growth, agreement, similarity, confidence,
+                        p.scale, p.matches, p.spread, p.moves, p.scaled_last, p.valid_weeks, "tolerant_weekly")
+    d = context.decision(min(observed_origin, max(context.raw))) if context is not None and context.raw else NORMAL
+    short = (float(history[-1] - history[-6]) / 5
+             if math.isfinite(float(history[-1])) and math.isfinite(float(history[-6])) else math.nan)
+    long = (float(history[-1] - history[-16]) / 15
+            if math.isfinite(float(history[-1])) and math.isfinite(float(history[-16])) else math.nan)
+    acceleration = (short - float(history[-6] - history[-11]) / 5
+                    if math.isfinite(short) and math.isfinite(float(history[-6])) and math.isfinite(float(history[-11])) else math.nan)
+    deviation = (float(own_by_ts.get(observed_origin, last)) - last
+                 if own_by_ts is not None and math.isfinite(last) else 0.)
+    features.extend((p.expected, *p.growth, p.agreement, p.similarity, p.confidence,
+                     short, long, acceleration, p.scale, d.age, float(d.state == "RECOVERY"), deviation))
+    if p.source in {"scaled_shape", "tolerant_weekly"} and p.confidence >= .4 and not d.protected and math.isfinite(last) and math.isfinite(p.expected):
+        shift = max(-.035, min(.035, p.expected - anchor))
+        anchor += .5 * p.confidence * shift
+    features.append(max(0., float(anchor)) if math.isfinite(anchor) else 0.)
+    if len(features) != len(FEATURE_NAMES):
+        raise ValueError(f"Irregular feature vector has {len(features)} values; expected {len(FEATURE_NAMES)}")
+    return features
+
+
 def build_feature_rows(
     timestamps_ms: list[int] | np.ndarray,
     values: list[float] | np.ndarray,
     peer_timestamps_ms: list[int] | np.ndarray | None = None,
     peer_values: list[float] | np.ndarray | None = None,
     progress_callback=None,
-    *, context=None, legacy=False, max_gap_seconds=0, breaks=(),
+    *, context=None, legacy=False, max_gap_seconds=0, breaks=(), irregular: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     ts = np.asarray(timestamps_ms, dtype=np.int64)
     val = np.asarray(values, dtype=np.float64)
     if ts.ndim != 1 or val.ndim != 1 or ts.size != val.size:
         raise ValueError("timestamps and values must be one-dimensional arrays of equal length")
-    if ts.size < 62 and not max_gap_seconds:
+    if ts.size < 62 and not max_gap_seconds and not irregular:
         return np.empty((0, 0), np.float32), np.empty(0, np.float32), np.empty(0, np.int64), np.empty(0, np.float64)
     order = np.argsort(ts, kind="stable")
     ts, val = ts[order], val[order]
@@ -199,6 +369,38 @@ def build_feature_rows(
         context = context or build_context(ts, val)
         logv = np.log1p(context.clean)
         own_map = context.raw
+    if irregular and not legacy:
+        if ts.size < 2:
+            return np.empty((0, 0), np.float32), np.empty(0, np.float32), np.empty(0, np.int64), np.empty(0, np.float64)
+        weekly_map = own_map if own_map else dict(zip(ts.tolist(), logv.tolist()))
+        ordered_weekly = sorted(weekly_map.items())
+        weekly_source = (np.asarray([item[0] for item in ordered_weekly], dtype=np.int64),
+                         np.asarray([item[1] for item in ordered_weekly], dtype=np.float64))
+        break_set = set(int(item) for item in breaks)
+        max_rows = int(ts.size) - 1
+        X = np.empty((max_rows, len(FEATURE_NAMES)), dtype=np.float32)
+        y = np.empty(max_rows, dtype=np.float32)
+        target_ts = np.empty(max_rows, dtype=np.int64)
+        target_actual = np.empty(max_rows, dtype=np.float64)
+        count = 0
+        total_steps = max(1, max_rows)
+        for i in range(0, ts.size - 1):
+            target = int(ts[i + 1])
+            if target in break_set:
+                # Never train across a long-native-outage boundary.
+                continue
+            X[count] = _irregular_feature_vector(
+                ts, logv, target, own_map, context, max_gap_seconds, weekly_source=weekly_source,
+            )
+            y[count] = math.log1p(float(val[i + 1]))
+            target_ts[count] = target
+            target_actual[count] = float(val[i + 1])
+            count += 1
+            if progress_callback and (i % 2500 == 0):
+                progress_callback(i, total_steps)
+        if progress_callback:
+            progress_callback(total_steps, total_steps)
+        return X[:count].copy(), y[:count].copy(), target_ts[:count].copy(), target_actual[:count].copy()
     observed = None
     if max_gap_seconds:
         from collector_v4.grid import feature_grid
@@ -213,8 +415,6 @@ def build_feature_rows(
     # of Python float/list objects. This materially reduces peak RAM on long windows.
     max_rows = max(0, int(ts.size) - 61)
     feature_count = 44 if legacy else len(FEATURE_NAMES)
-    if max_gap_seconds and not legacy:
-        feature_count += len(SAMPLING_FEATURES)
     X = np.empty((max_rows, feature_count), dtype=np.float32)
     y = np.empty(max_rows, dtype=np.float32)
     target_ts = np.empty(max_rows, dtype=np.int64)
@@ -235,10 +435,7 @@ def build_feature_rows(
             if progress_callback and ((i - 59) % 2500 == 0):
                 progress_callback(i - 59, total_steps)
             continue
-        vector = _feature_vector(ts, logv, i, peer_map, own_map, context, legacy=legacy)
-        if max_gap_seconds and not legacy:
-            vector.extend(sampling_features(context, ts[i]))
-        X[count] = vector
+        X[count] = _feature_vector(ts, logv, i, peer_map, own_map, context, legacy=legacy)
         y[count] = math.log1p(float(val[i + 1]))
         target_ts[count] = int(ts[i + 1])
         target_actual[count] = float(val[i + 1])

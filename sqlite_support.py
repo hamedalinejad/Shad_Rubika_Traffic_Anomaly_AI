@@ -38,12 +38,29 @@ class PathAwareConnection(sqlite3.Connection):
             self._raise_with_path(exc)
 
 
+class ClosingConnection(PathAwareConnection):
+    """Connection used with ``with connect_sqlite(...) as conn`` that also closes.
+
+    ``sqlite3.Connection.__exit__`` commits or rolls back but keeps the handle
+    open. Long-running workers and the dashboard poll status repeatedly, so
+    leaving closure to garbage collection keeps Windows file locks alive and
+    churns WAL state. Explicit close on every context exit removes that leak.
+    """
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            return super().__exit__(exc_type, exc, traceback)
+        finally:
+            self.close()
+
+
 def connect_sqlite(
     path: str | Path,
     *,
     timeout: float = 5.0,
     read_only: bool = False,
     uri: bool = False,
+    close_on_exit: bool = False,
 ) -> sqlite3.Connection:
     """Open SQLite and include its resolved path in all execute-level DB errors."""
     resolved = Path(path).expanduser().resolve()
@@ -53,9 +70,10 @@ def connect_sqlite(
     else:
         database = str(resolved)
         use_uri = bool(uri)
+    connection_type = ClosingConnection if close_on_exit else PathAwareConnection
 
     def factory(database_arg: str, **kwargs: Any) -> PathAwareConnection:
-        return PathAwareConnection(database_arg, database_path=str(resolved), **kwargs)
+        return connection_type(database_arg, database_path=str(resolved), **kwargs)
 
     try:
         return sqlite3.connect(

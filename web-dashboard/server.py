@@ -30,6 +30,11 @@ API_TOKEN = os.environ.get("DASHBOARD_API_TOKEN", "").strip()
 ALLOWED_ORIGINS = {x.strip().rstrip("/") for x in os.environ.get("DASHBOARD_ALLOWED_ORIGINS", "").split(",") if x.strip()}
 
 
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(DIST_DIR), **kwargs)
@@ -186,7 +191,7 @@ def main() -> None:
     validate_remote_security(HOST, API_TOKEN, ALLOWED_ORIGINS)
     if not (DIST_DIR / "index.html").is_file():
         raise SystemExit(f"React build not found: {DIST_DIR / 'index.html'}")
-    server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    server = DashboardServer((HOST, PORT), DashboardHandler)
     globals()["_HTTP_SERVER"] = server
     print("=" * 64)
     print("Shad / Rubika Network Intelligence")

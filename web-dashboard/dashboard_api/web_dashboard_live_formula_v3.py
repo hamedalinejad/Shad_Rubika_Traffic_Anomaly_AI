@@ -103,8 +103,9 @@ def _safe_point(row: Any) -> dict[str, Any]:
 
 def _cache_connection(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = connect_sqlite(path, timeout=15.0)
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn = connect_sqlite(path, timeout=15.0, close_on_exit=True)
+    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS formula_v3_live_cache (

@@ -993,14 +993,14 @@ function FoundationHealth({signalIds}: {signalIds: string[]}) {
       .then(data=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setSignals(data); setUnavailable(false);} })
       .catch(()=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setUnavailable(true); setSignals({});} });
   }, []);
+  refresh();
   useEffect(()=>{
     controllerRef.current = new AbortController();
-    refresh();
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
     }, 20000);
-    return ()=>{ seqRef.current++; controllerRef.current?.abort(); controllerRef.current = null; window.clearInterval(id); };
-  },[refresh]);
+    return ()=>{ controllerRef.current?.abort(); controllerRef.current = null; window.clearInterval(id); };
+  },[]);
   return <section className="ai-operations-card" aria-label="Foundation worker">
     <strong>FOUNDATION · LIVE</strong>
     {!Object.keys(signals).length && <small>{unavailable?"API unavailable":"Checking…"}</small>}
@@ -1784,36 +1784,22 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
   useEffect(() => {
     if (!monitored) return;
     let active = true;
-    let inFlight = false;
-    const controller = new AbortController();
     const loadAiStatus = async () => {
-      // The status endpoint reads several SQLite ledgers and model reports.
-      // Never queue another full snapshot while the previous request is pending.
-      if (!active || inFlight || document.visibilityState !== "visible") return;
-      inFlight = true;
       try {
-        const result = await fetchAiStatus(controller.signal);
-        if (active && !controller.signal.aborted) {
+        const result = await fetchAiStatus();
+        if (active) {
           setAiStatus(result);
           setAiStatusError("");
         }
       } catch (reason) {
-        if (active && !controller.signal.aborted) setAiStatusError(errorMessage(reason));
-      } finally {
-        inFlight = false;
+        if (active) setAiStatusError(errorMessage(reason));
       }
     };
     void loadAiStatus();
-    // Model health does not need a 5-second full-report poll. A 15-second
-    // cadence bounds API work while keeping operator feedback responsive.
     const aiStatusInterval = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadAiStatus();
-    }, 15_000);
-    return () => {
-      active = false;
-      controller.abort();
-      window.clearInterval(aiStatusInterval);
-    };
+      if (document.visibilityState === "visible") loadAiStatus();
+    }, 5_000);
+    return () => { active = false; window.clearInterval(aiStatusInterval); };
   }, [dashboardType]);
 
   useEffect(() => {
