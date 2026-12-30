@@ -993,14 +993,14 @@ function FoundationHealth({signalIds}: {signalIds: string[]}) {
       .then(data=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setSignals(data); setUnavailable(false);} })
       .catch(()=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setUnavailable(true); setSignals({});} });
   }, []);
-  refresh();
   useEffect(()=>{
     controllerRef.current = new AbortController();
+    refresh();
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
     }, 20000);
-    return ()=>{ controllerRef.current?.abort(); controllerRef.current = null; window.clearInterval(id); };
-  },[]);
+    return ()=>{ seqRef.current++; controllerRef.current?.abort(); controllerRef.current = null; window.clearInterval(id); };
+  },[refresh]);
   return <section className="ai-operations-card" aria-label="Foundation worker">
     <strong>FOUNDATION · LIVE</strong>
     {!Object.keys(signals).length && <small>{unavailable?"API unavailable":"Checking…"}</small>}

@@ -18,7 +18,26 @@ WEEK_SLOTS = 7 * 24 * 30
 from ai_engine.weekly import slot, weekly_values, WEEKS as WEEKLY_LOOKBACK, REVISION, WEIGHTS as WEEK_WEIGHTS
 from ai_engine.normal_context import build_context
 
-from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as FEATURE_INDEX, FEATURE_GROUPS
+from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as BASE_INDEX, FEATURE_GROUPS, SAMPLING_FEATURES
+
+FEATURE_INDEX = {**BASE_INDEX, **{n: len(FEATURE_NAMES)+i for i,n in enumerate(SAMPLING_FEATURES)}}
+
+
+def sampling_features(context, origin):
+    """Only real bins at or before the forecast cutoff; never recursive predictions."""
+    origin = min(int(origin), next(reversed(context.raw)))
+    measured = [t for t in range(origin, origin-15*STEP_MS, -STEP_MS) if t in context.raw]
+    if not measured:
+        return [math.nan, math.nan, 0., math.nan]
+    last = measured[0]
+    stamp = context.sample_times.get(last, last)
+    age = (origin-stamp)/1000
+    if len(measured) < 2:
+        return [age, math.nan, float(len(measured)), math.nan]
+    prior = measured[1]
+    seconds = (stamp-context.sample_times.get(prior, prior))/1000
+    rate = (context.raw[last]-context.raw[prior])*60/seconds if seconds > 0 else math.nan
+    return [age, seconds, float(len(measured)), rate]
 
 
 def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
@@ -41,8 +60,12 @@ def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
         "weekly_summaries": [n for n in names if n in FEATURE_NAMES[slice(*FEATURE_GROUPS["weekly_robust_summaries"])]],
         "dual_target": "log1p(value) minus guarded_anchor",
         "series_policy": "own_signal_only",
-        "feature_groups": {name: {"indices": [i for i, n in enumerate(names) if n in FEATURE_NAMES[slice(*bounds)]]}
-                           for name, bounds in FEATURE_GROUPS.items()},
+        "feature_groups": {
+            **{name: {"indices": [i for i, n in enumerate(names) if n in FEATURE_NAMES[slice(*bounds)]]}
+               for name, bounds in FEATURE_GROUPS.items()},
+            **({"sampling": {"indices": [i for i,n in enumerate(names) if n in SAMPLING_FEATURES]}}
+               if "sample_age_seconds" in names else {}),
+        },
         "feature_names": list(names),
         "contiguous_source_requirement_slots": 61,
     }
@@ -190,6 +213,8 @@ def build_feature_rows(
     # of Python float/list objects. This materially reduces peak RAM on long windows.
     max_rows = max(0, int(ts.size) - 61)
     feature_count = 44 if legacy else len(FEATURE_NAMES)
+    if max_gap_seconds and not legacy:
+        feature_count += len(SAMPLING_FEATURES)
     X = np.empty((max_rows, feature_count), dtype=np.float32)
     y = np.empty(max_rows, dtype=np.float32)
     target_ts = np.empty(max_rows, dtype=np.int64)
@@ -210,7 +235,10 @@ def build_feature_rows(
             if progress_callback and ((i - 59) % 2500 == 0):
                 progress_callback(i - 59, total_steps)
             continue
-        X[count] = _feature_vector(ts, logv, i, peer_map, own_map, context, legacy=legacy)
+        vector = _feature_vector(ts, logv, i, peer_map, own_map, context, legacy=legacy)
+        if max_gap_seconds and not legacy:
+            vector.extend(sampling_features(context, ts[i]))
+        X[count] = vector
         y[count] = math.log1p(float(val[i + 1]))
         target_ts[count] = int(ts[i + 1])
         target_actual[count] = float(val[i + 1])

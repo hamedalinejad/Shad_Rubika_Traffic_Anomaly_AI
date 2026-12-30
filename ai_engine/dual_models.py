@@ -15,7 +15,7 @@ import numpy as np
 
 from ai_engine.model import (
     FEATURE_VERSION, QUANTILES, STEP_MS,
-    FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, _feature_vector, _finite_sample_quantile,
+    FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, _feature_vector, _finite_sample_quantile, sampling_features,
     _local_calendar, _mean_pinball_loss, build_feature_rows, feature_formula_config,
 )
 from ai_engine.graph_config import Profile, config
@@ -178,7 +178,7 @@ def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
 
 
 def _anchors(X: np.ndarray) -> np.ndarray:
-    if X.shape[1] == len(FEATURE_NAMES):
+    if X.shape[1] in (len(FEATURE_NAMES), len(FEATURE_INDEX)):
         return X[:, FEATURE_INDEX["guarded_anchor"]]
     if X.shape[1] == 44:  # Frozen v11 schema.
         return X[:, -1]
@@ -548,7 +548,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                      peer_timestamps_ms: list[int], peer_values: list[float],
                      output: Path,
                      progress_callback: Callable[..., None] | None = None,
-                     model_generation_id: str | None = None, *, breaks=()) -> dict[str, Any]:
+                      model_generation_id: str | None = None, *, breaks=(), source_rows=None) -> dict[str, Any]:
     profile = config.profile(series_id)
     generation_id = str(model_generation_id or uuid.uuid4().hex)
     training_started = time.perf_counter()
@@ -556,7 +556,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     if progress_callback:
         progress_callback("preparing", "started", 0, 1)
     from ai_engine.normal_context import build_context
-    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None)
+    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None,
+                            source_rows=source_rows)
     X, y, target_ts, _actual_values = build_feature_rows(
         timestamps_ms, values, peer_timestamps_ms, peer_values,
         context=context, max_gap_seconds=profile.max_sample_gap_seconds, breaks=breaks,
@@ -577,7 +578,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         raise ValueError(
             f"{series_id}: need {profile.min_train_rows + 300 + 500} eligible targets including validation, "
             f"calibration and holdout; got {len(y)} of {possible_targets} observed targets "
-            f"({skipped} lack an observed one-step pair or enough input history)"
+            f"({skipped} lack a usable history window)"
         )
 
     train_X, train_y = X[:calibration_start], y[:calibration_start]
@@ -691,7 +692,16 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         }
         cal_q = predict_quantiles(key, model, calibration_X, calibration_crossing)
         test_q = predict_quantiles(key, model, test_X, quantile_crossing)
-        persistence = np.array([context.raw[int(t)-STEP_MS] for t in target_ts[test_start:]])
+        if profile.max_sample_gap_seconds:
+            # A closed target can follow an empty bin. Compare to the last
+            # measured value available at the cutoff, never the cleaned input.
+            times = np.asarray(timestamps_ms, dtype=np.int64)
+            prior = np.searchsorted(times, target_ts[test_start:]-STEP_MS, side="right")-1
+            if np.any(prior < 0):
+                raise ValueError("Missing historical observation for persistence")
+            persistence = np.log1p(np.asarray(values, dtype=float)[prior])
+        else:
+            persistence = np.array([context.raw[int(t)-STEP_MS] for t in target_ts[test_start:]])
         metrics, pad50, pad80 = _metrics(
             test_y, test_q, calibration_y, cal_q, target_ts[test_start:],
             naive_prediction_log=persistence,
@@ -768,6 +778,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         seed_path = output/"online"/f"river_{series_id.lower()}_{key}_v5.joblib"
         seed_ts = target_ts[calibration_start+validation_n:test_start]
         residual = calibration_y-cal_q[.50]
+        if profile.max_sample_gap_seconds:
+            # River's live ledger only learns from real one-step origins.
+            residual[~np.isin(seed_ts-STEP_MS, timestamps_ms)] = np.nan
         residual[np.array([int(t) in context.blocked and context.label(int(t), int(seed_ts[-1])) != "EXPECTED_TREND"
                            for t in seed_ts],dtype=bool)] = np.nan
         payload["river_gain"] = seed(seed_path, _project(calibration_X, profile.feature_names), residual, seed_ts)
@@ -991,6 +1004,8 @@ def live_feature_dict(timestamps_ms: list[int], values: list[float],
     if not legacy:
         log = np.log1p(np.asarray(values[-61:], dtype=float))
         vector = _feature_vector(ts, log, len(ts)-1, None, context.raw, context)
+        if max_gap_seconds:
+            vector.extend(sampling_features(context, ts[-1]))
         return {f"f{i}": float(v) for i, v in enumerate(vector)}
     log = np.log1p(np.maximum(np.asarray(values[-61:],dtype=float),0.))
     own_map = {}

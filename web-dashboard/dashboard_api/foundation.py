@@ -57,6 +57,20 @@ def _curves(root, params, sid, clock):
                 with closing(sqlite3.connect(dbfile.as_uri()+'?mode=ro', uri=True)) as db:
                     data['points'] = list(db.execute('SELECT * FROM forecasts WHERE t BETWEEN ? AND ? ORDER BY t',
                                                       (start, min(end, origin or end, now))))
+                    if config.profile(sid).max_sample_gap_seconds and db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='horizons'").fetchone():
+                        # Chart only. Keep the original one-step publication when present.
+                        # Otherwise show the shortest already-issued horizon at that time.
+                        history = {p[0]: p for p in data['points']}
+                        stop = min(end, origin or end, now)
+                        for point in db.execute("""
+                            SELECT target,lo,l,m,u,hi,step FROM horizons
+                            WHERE origin BETWEEN ? AND ? AND target BETWEEN ? AND ?
+                              AND generated < target AND step BETWEEN 2 AND 10
+                            ORDER BY target,step,generated""",
+                            (start-10*STEP_MS, stop, start, stop)):
+                            history.setdefault(point[0], point)
+                        data['points'] = [history[t] for t in sorted(history)]
             if params.get("future",["1"])[0]=="1" and start <= origin <= end+STEP_MS:
                 data['points'].extend([[origin+i*STEP_MS, *values] for i, values in enumerate(future[:10], 1)])
             result[name] = data

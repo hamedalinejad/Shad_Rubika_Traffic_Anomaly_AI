@@ -718,7 +718,7 @@ class DualAIWorker:
                 from ai_engine.normal_context import build_context
                 breaks = source_breaks(own, gap_seconds)
                 context = build_context((r["timestamp_ms"] for r in own), (r["value"] for r in own),
-                                        breaks=breaks if gap_seconds else None)
+                                        breaks=breaks if gap_seconds else None, source_rows=own if gap_seconds else None)
                 until = int(own[-1]["timestamp_ms"])
                 impulse_map.update(dict.fromkeys(context.blocked, True))
                 impulse_map.update({("pending", t): True for t in context.pending})

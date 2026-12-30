@@ -23,7 +23,8 @@
 .nm nav .nm-wrap, .nm-brand, .nm nav button,.nm nav strong, .nm-heading,.nm-title,.nm-controls,.nm-tabs,.nm-pager,.nm-key,.nm-key span,.nm-key button,.nm header,.nm-metrics,.nm-readout,.nm-export,.nm td span {
   display: flex; align-items: center;
 }
-.nm nav .nm-wrap { height: 58px; gap: 32px; }
+.nm nav .nm-wrap { height: 58px; gap: 32px; overflow-x:auto; white-space:nowrap; }
+.nm nav .nm-wrap > * { flex-shrink:0; }
 .nm-brand { margin-inline-end: auto; order: 5; font: 850 16px var(--number); letter-spacing: -.6px; gap: 8px; }
 .nm-brand b { color: #2669da; font-weight: 760; }
 .nm-brand svg { color: white; background: #2267dd; border-radius: 9px; padding: 5px; width: 32px; height: 32px; }

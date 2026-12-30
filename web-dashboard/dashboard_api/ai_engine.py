@@ -23,7 +23,7 @@ from ai_engine.dual_state import DualStateStore, replay_path
 from ai_engine.dual_models import (FEATURE_VERSION, MODEL_VERSION, predict_quantiles,
                                    live_feature_dict, model_artifact_path,
                                    river_feature_dict, predict_live_payload)
-from ai_engine.model import STEP_MS, _feature_vector
+from ai_engine.model import STEP_MS, _feature_vector, sampling_features
 from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, latest_eligible_timestamp_ms
 from src.session_spike import compute_short_term_impulse_signal
 
@@ -566,7 +566,7 @@ def _generate_holdout_replay(
     from ai_engine.normal_context import build_context
     gap = config.profile(series_id).max_sample_gap_seconds
     breaks = source_breaks(own_rows, gap)
-    context = build_context(own_ts, own_values, breaks=breaks if gap else None)
+    context = build_context(own_ts, own_values, breaks=breaks if gap else None, source_rows=own_rows if gap else None)
     own_log = np.log1p(context.clean)
     if gap:
         from collector_v4.grid import feature_grid
@@ -604,7 +604,10 @@ def _generate_holdout_replay(
         history_ts = own_ts[index - 60:index + 1]
         if not feature_window_ready(history_ts, breaks=breaks) or target in breaks:
             continue
-        vector = np.asarray([_feature_vector(own_ts, own_log, index, peer_by_ts, own_map, context)], dtype=np.float32)
+        features = _feature_vector(own_ts, own_log, index, peer_by_ts, own_map, context)
+        if gap:
+            features.extend(sampling_features(context, origin))
+        vector = np.asarray([features], dtype=np.float32)
         quantiles = predict_quantiles(model_key, model, vector)
         q10 = float(quantiles[0.10][0]); q25 = float(quantiles[0.25][0])
         q50 = float(quantiles[0.50][0]); q75 = float(quantiles[0.75][0]); q90 = float(quantiles[0.90][0])
@@ -652,6 +655,7 @@ def _candidate_model_curves(series_id: str, requested_slots: list[int],
             series_id, model_key, low, high, high,
             model_version=MODEL_VERSION, include_future=include_future,
             future_limit=10, freshness_ms=10 * 60_000,
+            irregular=bool(config.profile(series_id).max_sample_gap_seconds),
         )
         for model_key in config.profile(series_id).tree_models
     }
@@ -789,7 +793,7 @@ def _build_live_preview_bundle(
             own_values = [float(row["value"]) for row in own]
             from ai_engine.normal_context import build_context
             breaks = source_breaks(own, gap)
-            context = build_context(own_ts,own_values, breaks=breaks if gap else None)
+            context = build_context(own_ts,own_values, breaks=breaks if gap else None, source_rows=own if gap else None)
             normal_values = context.clean
             if not feature_window_ready(own_ts, gap, breaks):
                 result["reasons"][sid] = "last_61_source_slots_are_not_contiguous"
