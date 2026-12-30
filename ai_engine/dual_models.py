@@ -25,7 +25,7 @@ from ai_engine.contracts import (
     FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,  # noqa: F401
 )
 try:
-    _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "4"))
+    _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "2"))
 except (TypeError, ValueError):
     _requested_threads = 4
 TRAIN_THREADS = max(1, min(_requested_threads, max(1,(os.cpu_count() or 2)//2)))
