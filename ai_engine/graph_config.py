@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from pathlib import Path
 
-from ai_engine.feature_schema import FEATURE_NAMES
+from ai_engine.feature_schema import FEATURE_NAMES, SAMPLING_FEATURES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +50,8 @@ class Profile:
         settings.pop("foundation_models")
         if not self.max_sample_gap_seconds:
             settings.pop("max_sample_gap_seconds")
+        else:
+            settings["sampling_policy"] = "bounded-input-real-target-v2"
         for key in Profile().tree_models:
             if key not in self.tree_models:
                 settings.pop(key)
@@ -143,7 +145,9 @@ class GraphConfig:
             gap = self._registry[sid].get("max_sample_gap_seconds", 0)
             if type(gap) is not int or (gap != 0 and not 120 <= gap <= 3600):
                 raise ValueError(f"{gid}: invalid max_sample_gap_seconds")
-            self._profiles[sid] = replace(_profile(gid, data["default"], values), max_sample_gap_seconds=gap)
+            profile = _profile(gid, data["default"], values)
+            self._profiles[sid] = replace(profile, max_sample_gap_seconds=gap,
+                feature_names=profile.feature_names + (SAMPLING_FEATURES if gap else ()))
         self.series = tuple(self._profiles)
 
     def series_id(self, gid):

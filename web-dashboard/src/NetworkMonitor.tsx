@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowDownRight, ArrowUpRight, BrainCircuit, ChevronLeft, ChevronRight, CircleHelp, Database, Download, Pin, Radio, RefreshCw, Users, Waves, X } from "lucide-react";
+import { Activity, AudioLines, ArrowDownRight, ArrowUpRight, BrainCircuit, ChevronLeft, ChevronRight, CircleHelp, Database, Download, Pin, Radio, RefreshCw, Users, Waves, X } from "lucide-react";
 import { fetchJson, setDashboardApiToken } from "./api/client";
 import { ModelEvidence, modelKeys, modelColors, selectModels,
   type ModelBand, type SeriesSelection } from "./ModelEvidence";
@@ -25,7 +25,7 @@ type Feed = {
   metrics: { coverage: number | null; scored: number; missing: number; outside: number; paired: number;
     wape: number | null; naive_wape: number | null; width_pct: number | null };
 };
-type Snapshot = {
+export type Snapshot = {
   now: number; due: number; start: number; end: number; step: number; lag: number; grace: number;
   historical: boolean; example: boolean; items: Feed[];
   config: { history_weeks: number; minimum_weeks: number; target_coverage: number;
@@ -381,7 +381,7 @@ function EventLog({ s, focus }: { s: Snapshot; focus: (t: number) => void }) {
   </section>;
 }
 
-export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "dashboard") => void }) {
+export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "dashboard" | "soha") => void }) {
   const [hours, setHours] = useState(12);
   const [end, setEnd] = useState<number | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -410,6 +410,7 @@ export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "das
         <div className="nm-brand" dir="ltr"><Activity strokeWidth={2.6} size={24}/><span>TRAFFIC<b>WATCH</b></span></div>
         <strong><Radio size={17}/> پایش شبکه</strong>
         {!demo && <>
+          <button onClick={()=>navigate("soha")}><AudioLines size={17}/> سیناپس</button>
           <button onClick={() => navigate("dashboard")}><BrainCircuit size={17}/> تحلیل مدل‌ها</button>
           <button onClick={() => navigate("history")}><Database size={16}/> بازیابی داده</button>
         </>}

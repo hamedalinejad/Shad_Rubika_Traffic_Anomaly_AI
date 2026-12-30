@@ -306,6 +306,7 @@ def _train_all(days, root, progress_file, scope=SERIES):
                 [], [], staging,
                 progress_callback=model_progress,
                 breaks=breaks,
+                source_rows=own if gap else None,
                 model_generation_id=generation_id,
             )
         except Exception as exc:

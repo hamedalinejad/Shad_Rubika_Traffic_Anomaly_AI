@@ -50,6 +50,7 @@ class Context:
     # Labels can mature after the forecast. They are never feature inputs.
     labels: dict[int, tuple[int, str]] = field(default_factory=dict)
     pending: set[int] = field(default_factory=set)
+    sample_times: dict[int, int] = field(default_factory=dict)
 
     def decision(self, t):
         return self.decisions.get(t, NORMAL)
@@ -270,8 +271,11 @@ def _advance(ctx, shock, t, x):
                     support=shock.support_mask.bit_count(), local_reference=local), live, shock
 
 
-def build_context(times, values, *, breaks=None):
+def build_context(times, values, *, breaks=None, source_rows=None):
     ctx = Context()
+    if source_rows is not None:
+        ctx.sample_times = {int(r["timestamp_ms"]): int(r.get("source_timestamp_ms", r["timestamp_ms"]))
+                            for r in source_rows}
     history = deque(maxlen=30)
     shock = previous = None
     for stamp, value in zip(times, values, strict=True):

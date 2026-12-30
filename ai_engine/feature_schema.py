@@ -19,6 +19,8 @@ FEATURE_NAMES = (
     "guard_age", "recovery_state", "raw_guard_deviation", "guarded_anchor",
 )
 FEATURE_INDEX = {name: index for index, name in enumerate(FEATURE_NAMES)}
+SAMPLING_FEATURES = ("sample_age_seconds", "previous_sample_interval_seconds",
+                     "observed_bins_30m", "log_change_per_minute")
 _GROUP_STARTS = {
     "time_of_week_cyclic": "target_minute_sin",
     "recent_lags": "lag_1",

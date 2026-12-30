@@ -79,7 +79,8 @@ function summarize(rows:Sample[],paired:boolean) {
   });
 }
 
-export function useEpisodeData(sid:string|null,historical:boolean,actual:Map<number,number>) {
+export function useEpisodeData(sid:string|null,historical:boolean,actual:Map<number,number>,
+    modelBreak?:(a:number,b:number)=>boolean) {
   const [response,setResponse] = useState<{key:string; data:Report|null}>();
   const [start,end] = useMemo(()=>{
     let first=Infinity, last=0;
@@ -113,7 +114,7 @@ export function useEpisodeData(sid:string|null,historical:boolean,actual:Map<num
     return v!==undefined && Math.abs(v-p.value)<=Math.max(1,Math.abs(v))*1e-6;
   })??[],[report,actual]);
   const index = useMemo(()=>new Map(rows.map(p=>[p.t,p])),[rows]);
-  return {start,end,rows,index,report,historical};
+  return {start,end,rows,index,report,historical,modelBreak};
 }
 
 // The focused family owns details and markers. Every envelope is independent.
@@ -130,7 +131,7 @@ export function useReviewLayers(){
 export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chartRef:RefObject<IChartApi|null>,sid:string|null,unit:string|undefined,
     bundle:ReturnType<typeof useEpisodeData>,showObserved:boolean,eventFocus:boolean,selected:number|undefined,
     format:(value:number,unit?:string)=>string,zoom:(from:number,to:number)=>void) {
-  const {start,end,rows,index,report,historical}=bundle;
+  const {start,end,rows,index,report,historical,modelBreak}=bundle;
   const {model,setModel,weekly,setWeekly,bands,setBands,centers,setCenters,marks,setMarks,raw,setRaw}=layers;
   const [paired,setPaired] = useState(false);
   const [all,setAll] = useState(false);
@@ -179,13 +180,15 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
       let priorSource:string|undefined;
       const append=(t:number,value:number,color?:string,source?:string)=>{
         const before=data.at(-1);
-        if ((edge || i<2) && before && (time(t)-before.time!==120 || source!==priorSource)) before.color="transparent";
+        if ((edge || i<2) && before && ((modelBreak ? modelBreak(before.time,time(t)) :
+            time(t)-before.time!==120) || source!==priorSource)) before.color="transparent";
         priorSource=source;
         data.push({time:time(t),value,...(color ? {color} : {})});
       };
       if (visible) {
         for (const p of rows) {
           const b=p.bands[edge?.key??model];
+          const priorLength=data.length;
           if (edge) {
             const v=b?.[edge.field];
             if (b?.side!=null && v!=null) append(p.t,v,undefined,b.origin_context?.reference_source);
@@ -197,6 +200,9 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
             const v=i===0 ? p.lastWeek : b?.side!=null ? b.normal??b.mid : null;
             if (v!=null) append(p.t,v,undefined,i===1 ? b?.origin_context?.reference_source : undefined);
           }
+          // A real observation with unavailable limits must interrupt the band.
+          if (modelBreak && (edge || i<2) && priorLength && (p.gap || priorLength===data.length))
+            data[priorLength-1].color="transparent";
         }
         const next=pending?.[edge?.key??model];
         if ((edge || i===1) && next?.t===end+120000) {
@@ -207,7 +213,7 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
       line.setData(data);
       line.applyOptions({visible});
     });
-  },[sid,unit,rows,weekly,bands,centers,marks,raw,showObserved,eventFocus,model,pending,end,format]);
+  },[sid,unit,rows,weekly,bands,centers,marks,raw,showObserved,eventFocus,model,pending,end,format,modelBreak]);
   if (!sid) return null;
   const focus=selected ? index.get(selected) : last;
   const atNext=selected===end+120000 && !!pending;

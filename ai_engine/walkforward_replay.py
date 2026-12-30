@@ -156,7 +156,8 @@ def _prepare_series(
     gap_seconds = config.profile(sid).max_sample_gap_seconds
     from collector_v4.grid import source_breaks
     breaks = source_breaks(own_rows, gap_seconds)
-    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None)
+    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None,
+                            source_rows=own_rows if gap_seconds else None)
     X, y, target_ts, target_actual = build_feature_rows(
         own_ts, own_values, peer_ts, peer_values,
         progress_callback=progress_callback, context=context, max_gap_seconds=gap_seconds, breaks=breaks,
@@ -367,6 +368,10 @@ def _predict_segment(
         while deferred:
             row, features_at_issue, truth = deferred[0]
             stamp = row["target_timestamp_ms"]
+            if context is not None and context.sample_times and row["forecast_origin_ms"] not in context.raw:
+                row.update(river_updated=False, impulse_excluded=True)
+                deferred.popleft()
+                continue
             if context is not None and stamp in context.blocked:
                 label = context.label(stamp, target_ms)
                 if label == "EXPECTED_TREND":
