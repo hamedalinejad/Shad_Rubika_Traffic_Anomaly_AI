@@ -227,6 +227,8 @@ def _historical_artifact_rows(
                             "calibration_sample_count": _finite(row.get("calibration_sample_count")),
                         })
                 cached_rows = rows
+                while len(_ARTIFACT_CACHE) >= 4:
+                    _ARTIFACT_CACHE.pop(next(iter(_ARTIFACT_CACHE)))
                 _ARTIFACT_CACHE[cache_key] = (stat.st_mtime_ns, stat.st_size, artifact_hash, cached_rows)
             if expected_hash and artifact_hash.casefold() != expected_hash:
                 continue

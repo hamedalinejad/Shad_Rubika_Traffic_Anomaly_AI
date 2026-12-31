@@ -131,15 +131,20 @@ def run(store, cfg, graph, client, query_hash, semaphore, now, fetch):
                 store._insert_points_unlocked(keep,query_hash,historical_backfill=True)
             have,unusable=_existing_slots_unlocked(store,first,last+STEP_MS)
             remaining=slots-have
-            stamp=int(time.time()*1000)
-            with store._connect(store.hot_path) as db:
-                db.executemany('DELETE FROM repair_slots WHERE slot=?', ((t,) for t in have))
-                for t in remaining:
-                    count=by_slot[t][0]
-                    delay=(120,600,3600,21600,86400)[min(count,4)]
-                    reason='query_error' if error else 'unusable' if t in unusable else 'source_empty'
-                    db.execute('''UPDATE repair_slots SET attempts=attempts+1,reason=?,last_attempt=?,due=?
-                                  WHERE slot=?''',(reason,stamp,stamp+delay*1000,t))
+        # Scheduling metadata lives in the ledger, not the pinned raw snapshot;
+        # update it after releasing the cross-store lock.
+        stamp=int(time.time()*1000)
+        with store.ledger_write() as db:
+            db.executemany('DELETE FROM repair_slots WHERE slot=?', ((t,) for t in have))
+            updates=[]
+            for t in remaining:
+                count=by_slot[t][0]
+                delay=(120,600,3600,21600,86400)[min(count,4)]
+                reason='query_error' if error else 'unusable' if t in unusable else 'source_empty'
+                updates.append((reason,stamp,stamp+delay*1000,t))
+            if updates:
+                db.executemany('''UPDATE repair_slots SET attempts=attempts+1,reason=?,last_attempt=?,due=?
+                                  WHERE slot=?''',updates)
         return len(needed & have),error
 
     with ThreadPoolExecutor(max_workers=min(2,budget),thread_name_prefix='repair') as pool:

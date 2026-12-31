@@ -1969,7 +1969,7 @@ export function FormulaV3AnalysisChart({
     void refresh();
     const timer = historical ? undefined : window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
-    }, 20000);
+    }, 30000);
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [sid, historical, foundationWindowKey, windowFromMs, windowToMs]);
 

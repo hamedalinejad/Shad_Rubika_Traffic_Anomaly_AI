@@ -34,7 +34,9 @@ def _classify(band, value, count, gap):
         return ("EXPECTED_TREND", "weekly_match") if weekly else ("NORMAL", "inside_band")
     center = band["normal"]
     distance = abs(value-center)/max(1., center)
-    if distance >= .10 or info.get("guard_state") == "POSSIBLE_INCIDENT":
+    guard = info.get("guard_state")
+    guarded_excursion = guard in ("POSSIBLE_INCIDENT", "SUSPECTED_SHOCK", "SUSTAINED_CHANGE")
+    if distance >= .10 or guard == "POSSIBLE_INCIDENT" or (guarded_excursion and distance >= .05):
         return ("ABNORMAL_INCREASE" if side > 0 else "ABNORMAL_DROP"), "severe_deviation"
     if weekly and (info["live_slope"]*side > 0) and distance < .06:
         return "EXPECTED_TREND", "weekly_match_outside_band"

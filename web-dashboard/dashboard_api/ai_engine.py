@@ -93,7 +93,7 @@ _LIVE_PREVIEW_LOCK = threading.Lock()
 _LIVE_PREVIEW_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
-_STATUS_CACHE_SECONDS = 5.0
+_STATUS_CACHE_SECONDS = 15.0
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:

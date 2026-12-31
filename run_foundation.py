@@ -5,6 +5,11 @@ for directory in (str(Path(__file__).resolve().parent), sysconfig.get_path("pure
     if directory not in sys.path:
         sys.path.insert(0, directory)
 
+# Keep inference from starving the desktop when launched without the batch env.
+import os as _os
+for _key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+    _os.environ.setdefault(_key, "2")
+
 """Local single-signal shadow forecasts and daily head fine-tuning."""
 import argparse, os, shutil, uuid, math
 from contextlib import closing
@@ -381,6 +386,12 @@ def main():
     root = args.root.resolve()
     out = root/'data/foundation'
     torch.set_num_threads(2)
+    try:
+        if _os.name == "nt":
+            import ctypes
+            ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+    except Exception:
+        pass
     print("Toto 2.0 + Chronos-3 Mini |", sys.executable, "|", WEIGHTS, flush=True)
     try:
         log_event("foundation_started", source="foundation_runner", root=root,

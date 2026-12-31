@@ -306,12 +306,16 @@ def build_context(times, values, *, breaks=None, observations=None):
         if previous is not None and t <= previous:
             raise ValueError("Expected strictly ordered, unique observations")
         gap = previous is not None and (t-previous != STEP or (breaks is not None and t in breaks))
+        # A short missing-sample hole (not an explicit source break) must not
+        # end an active incident, for native WAN slots and for sampled
+        # Shad/Rubika series alike. Longer interruptions restart detection.
+        small_hole = previous is not None and 0 < t-previous <= 5*STEP
+        explicit_break = breaks is not None and t in breaks
         previous = t
-        if gap and breaks is not None and t not in breaks and isfinite(value) and value >= 0:
-            # Isolated missing sample inside the graph's tolerance: keep an
-            # active incident and its frozen reference across the hole so the
-            # next real observations continue the same episode. Without an
-            # active incident, restart the step detector rather than comparing
+        if gap and not explicit_break and small_hole and isfinite(value) and value >= 0:
+            # Keep an active incident and its frozen reference across the hole
+            # so the next real observations continue the same episode. Without
+            # an active incident, restart the step detector rather than compare
             # across non-adjacent slots.
             if shock is None:
                 history.clear()

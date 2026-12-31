@@ -1027,7 +1027,7 @@ function FoundationHealth({signalIds, graphNames}: {signalIds: string[]; graphNa
       } finally { busy = false; }
     };
     void refresh();
-    const id = window.setInterval(refresh, 20000);
+    const id = window.setInterval(refresh, 30000);
     document.addEventListener("visibilitychange", refresh);
     return ()=>{ controller.abort(); window.clearInterval(id); document.removeEventListener("visibilitychange", refresh); };
   },[]);
@@ -1891,7 +1891,7 @@ export function SourceDashboardPage({ dashboardType, wanSeries, wanSeriesId }: {
     void loadAiStatus();
     const aiStatusInterval = window.setInterval(() => {
       if (document.visibilityState === "visible") loadAiStatus();
-    }, 5_000);
+    }, 15_000);
     return () => { controller.abort(); window.clearInterval(aiStatusInterval); };
   }, [monitored]);
 
@@ -1980,7 +1980,7 @@ export function SourceDashboardPage({ dashboardType, wanSeries, wanSeriesId }: {
     if (rangeEndMs === null) {
       aiCurvesInterval = window.setInterval(() => {
         if (document.visibilityState === "visible") refreshOnlyAiCurves();
-      }, 10_000);
+      }, 20_000);
     }
     return () => { active = false; controller.abort(); window.clearInterval(aiCurvesInterval); };
   }, [monitored, rangeEndMs, rangeHours,eventTime]);

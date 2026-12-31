@@ -226,18 +226,23 @@ class GraphStore:
                 conn.execute("PRAGMA busy_timeout=30000")
                 if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                     conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=FULL")
+                # WAL + NORMAL keeps transactions crash-safe with far fewer
+                # disk flushes than FULL; every write here is reconstructible
+                # telemetry, so this also shortens snapshot-lock hold time.
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA wal_autocheckpoint=2000")
                 yield conn
         finally:
             conn.close()
 
     @contextmanager
     def ledger_write(self):
-        # Keep connection setup and last-handle WAL checkpoint outside the
-        # snapshot lock. Only reconstructible ledgers may use NORMAL.
+        # Ledger tables (runs, chunks, conflicts metadata) are not part of the
+        # pinned Hot/Cold raw snapshot. SQLite WAL serializes concurrent writers
+        # itself, so these writes must not block raw-data snapshot readers.
         with self._connect(self.hot_path) as db:
             db.execute("PRAGMA synchronous=NORMAL")
-            with self.data_snapshot_lock(wait_seconds=30), db:
+            with db:
                 yield db
 
     def _init(self, path: Path) -> None:
