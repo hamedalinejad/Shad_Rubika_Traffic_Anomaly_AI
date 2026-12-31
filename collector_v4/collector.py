@@ -21,10 +21,27 @@ from collector_v4.grafana_client import GrafanaClient, GrafanaClientError
 from collector_v4.extract import extract_points, EmptyResultError
 from collector_v4.storage import GraphStore, ROOT
 from collector_v4.grid import LAG_SECONDS, canonical_slot, due_slot, next_poll
+from graph_identity import graph_name_for, safe_graph_name
+from system_log import log_event
 
 CONFIG = Path(__file__).with_name("registry.json")
 # A one-hour-or-longer empty historical response is treated as incomplete, not complete history.
 _EMPTY_MULTI_HOUR_RETRY_THRESHOLD_MS = 60 * 60 * 1000
+
+
+def _graph_event(graph, kind, message, *, level="info", fields=None, **extra):
+    name = graph.get("graph_name")
+    if not name:
+        return
+    payload = dict(fields or {})
+    payload.update(extra)
+    try:
+        log_event(kind, graph_name=name, graph_id=graph.get("graph_id"),
+                  series_id=graph.get("series_id"), level=level,
+                  source="collector_v4", message=message, root=globals().get("ROOT"),
+                  **payload)
+    except Exception:
+        pass
 
 
 def load_registry():
@@ -43,7 +60,7 @@ def load_registry():
     graphs = cfg.get("graphs")
     if not isinstance(graphs, list) or not graphs:
         raise ValueError("Formula V4 registry must contain at least one graph.")
-    seen_graphs, seen_series = set(), set()
+    seen_graphs, seen_series, seen_names = set(), set(), set()
     root = ROOT.resolve()
     for graph in graphs:
         if not isinstance(graph, dict):
@@ -67,6 +84,19 @@ def load_registry():
             raise ValueError(f"{graph_id}: itemid must contain digits only.")
         if not str(graph.get("value_alias") or "").strip():
             raise ValueError(f"{graph_id}: value_alias is required.")
+        explicit_name = str(graph.get("graph_name") or "").strip()
+        if explicit_name:
+            graph_name = safe_graph_name(explicit_name)
+            if not graph_name:
+                raise ValueError(f"{graph_id}: unsafe graph_name: {explicit_name}")
+            if str(graph.get("value_alias") or "").strip() != graph_name:
+                raise ValueError(f"{graph_id}: value_alias must equal the exact canonical graph_name.")
+        else:
+            graph_name = graph_name_for(graph)
+        if graph_name.casefold() in seen_names:
+            raise ValueError(f"Duplicate or unsafe graph name: {graph_name}")
+        seen_names.add(graph_name.casefold())
+        graph["graph_name"] = graph_name
         query_file = str(graph.get("query_file") or "")
         query_path = (root / query_file).resolve()
         if root not in query_path.parents or not query_path.is_file():
@@ -84,6 +114,7 @@ def validate_registry(cfg=None):
     for graph in cfg["graphs"]:
         _body(graph, 0, 120_000, 2_000)
         validated.append({
+            "graph_name": graph_name_for(graph),
             "graph_id": graph["graph_id"],
             "series_id": graph["series_id"],
             "itemid": graph["itemid"],
@@ -118,6 +149,12 @@ def _body(graph, start_ms, end_ms, max_points):
     ):
         raise ValueError(f"{graph['graph_id']}: query must be a raw MySQL table query matching zabbix.history_uint and the registered itemid")
     alias = graph["value_alias"].replace("'", "''")
+    if "graph_name" in graph:
+        template_alias = re.search(r"\bAS\s+'((?:[^']|'')*)'", source_sql, re.I)
+        if template_alias and template_alias.group(1).replace("''", "'") != graph["value_alias"]:
+            raise ValueError(
+                f"{graph['graph_id']}: query alias must match the canonical graph_name {graph['value_alias']!r}"
+            )
     # Zabbix history_uint.clock is integer seconds. Use ceil bounds so the
     # SQL range exactly represents [start_ms, end_ms): no pre-range point is
     # accidentally included and no in-range final second is dropped.
@@ -738,6 +775,21 @@ def _collect_graph_with_store(cfg, graph, store, request_semaphore=None):
             f"cold_moved={cold_moved} status={status} coverage={coverage_text} "
             f"cadence={quality['inferred_cadence_seconds']}s latest={store.latest_timestamp()}"
         )
+        _graph_event(
+            graph, "collector_run",
+            f"{mode} {status} received={summary['received']} inserted={summary['inserted']}",
+            fields={
+                "mode": mode, "status": status, "duration_ms": round((time.monotonic() - started) * 1000, 2),
+                "received": summary["received"], "inserted": summary["inserted"],
+                "already_present": summary["already_present"], "conflicts": summary["conflicts"],
+                "invalid": summary["invalid"], "failed_chunks": summary["failed_chunks"],
+                "retried_chunks": summary["retried_chunks"], "pending_recovery": pending_after,
+                "unresolved_chunks": unresolved_after, "repair_remaining": repair["remaining"],
+                "repair_recovered": repair["recovered"], "coverage_percent": quality["coverage_percent"],
+                "latest_timestamp_ms": store.latest_timestamp(), "incomplete": bool(incomplete),
+            },
+            level="warning" if incomplete or quality_warnings else "info",
+        )
         return not incomplete
     except Exception as exc:
         if store is not None:
@@ -748,6 +800,8 @@ def _collect_graph_with_store(cfg, graph, store, request_semaphore=None):
             except Exception as record_exc:
                 print(f"ERROR {graph['graph_id']}: unable to record failed run: {record_exc}")
         print(f"ERROR {graph['graph_id']}: {type(exc).__name__}: {exc}")
+        _graph_event(graph, "collector_error", f"{type(exc).__name__}: {exc}",
+                     level="error", fields={"error_type": type(exc).__name__, "mode": mode})
         return False
 
 
@@ -806,6 +860,7 @@ def collect_graph(cfg, graph, request_semaphore=None, early=False):
             return _collect_graph_with_store(cfg, graph, store, request_semaphore=request_semaphore)
     except RuntimeError as exc:
         print(f"SKIP {graph['graph_id']}: {exc}")
+        _graph_event(graph, "collector_busy", f"SKIP {exc}", level="warning")
         return False
 
 
@@ -826,16 +881,34 @@ def run_once(graph_ids=None, *, early_ids=()):
         f"Formula V4 scheduler: {len(graphs)} graph(s), {graph_workers} graph worker(s), "
         f"{global_request_limit} global Grafana request slot(s)"
     )
+    started = time.monotonic()
+    outcome_by_graph = {}
     with ThreadPoolExecutor(max_workers=graph_workers, thread_name_prefix="v4-graph") as pool:
         futures = {pool.submit(collect_graph, cfg, graph, request_semaphore,
                                graph["graph_id"] in early_ids): graph for graph in graphs}
         for future in as_completed(futures):
             graph = futures[future]
+            display_name = graph.get("graph_name") or graph_name_for(graph)
             try:
-                outcomes.append(bool(future.result()))
+                result = bool(future.result())
+                outcomes.append(result)
+                outcome_by_graph[display_name] = result
             except Exception as exc:
                 outcomes.append(False)
+                outcome_by_graph[display_name] = False
                 print(f"ERROR {graph['graph_id']}: scheduler worker failed: {type(exc).__name__}: {exc}")
+                _graph_event(graph, "collector_error", f"scheduler worker failed: {type(exc).__name__}: {exc}",
+                             level="error")
+    for graph in graphs:
+        display_name = graph.get("graph_name") or graph_name_for(graph)
+        outcome = outcome_by_graph.get(display_name)
+        _graph_event(
+            graph, "collector_cycle", f"cycle outcome={outcome}",
+            level="info" if outcome else "warning",
+            fields={"ok": bool(outcome),
+                    "cycle_duration_ms": round((time.monotonic() - started) * 1000, 2),
+                    "graph_count": len(graphs), "early": graph["graph_id"] in early_ids},
+        )
     return all(outcomes)
 
 
@@ -921,6 +994,11 @@ def main():
         except Exception as exc:
             # Keep the service loop alive after a transient cycle-level failure.
             print(f"ERROR Formula V4 collector cycle: {type(exc).__name__}: {exc}")
+            try:
+                log_event("collector_loop_error", level="error", source="collector_v4_loop",
+                          message=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
         elapsed = time.monotonic() - cycle_started
         # The interval is measured from cycle start, but an overrun must never
         # turn into a zero-sleep, immediate restart loop.

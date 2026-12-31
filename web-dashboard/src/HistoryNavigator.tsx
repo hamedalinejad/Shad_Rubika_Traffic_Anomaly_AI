@@ -1,7 +1,14 @@
 import { useMemo, useState } from "react";
 
 type OverviewPoint = { timestamp_ms: number; value: number };
-type OverviewSeries = { series_id: string; label: string; latest_timestamp_ms?: number | null; points: OverviewPoint[] };
+type OverviewSeries = {
+  series_id: string;
+  graph_name?: string;
+  display_name?: string;
+  label: string;
+  latest_timestamp_ms?: number | null;
+  points: OverviewPoint[];
+};
 export type HistoryOverview = {
   status: string;
   window_start_ms: number;
@@ -35,6 +42,10 @@ function numberLabel(value: number): string {
   return Number(value).toLocaleString("en-US", { maximumFractionDigits: 1 });
 }
 
+function graphName(series: OverviewSeries): string {
+  return series.graph_name || series.display_name || series.label || series.series_id;
+}
+
 function linePath(points: OverviewPoint[], start: number, end: number, top: number, height: number): string {
   if (points.length < 2 || end <= start) return "";
   const values = points.map((point) => point.value).filter(Number.isFinite);
@@ -62,8 +73,9 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
   const selectedStart = clampEnd(draftEnd) - duration;
   const left = 12 + ((selectedStart - start) / Math.max(1, end - start)) * 936;
   const right = 12 + ((clampEnd(draftEnd) - start) / Math.max(1, end - start)) * 936;
-  const sessions = useMemo(() => overview.series.find((item) => item.series_id === "SHAD_RUBIKA_SESSIONS"), [overview.series]);
-  const traffic = useMemo(() => overview.series.find((item) => item.series_id !== "SHAD_RUBIKA_SESSIONS"), [overview.series]);
+  const sessions = useMemo(() => overview.series.find((item) =>
+    graphName(item) === "shad-rubika-sessions" || item.series_id === "SHAD_RUBIKA_SESSIONS"), [overview.series]);
+  const other = useMemo(() => overview.series.find((item) => item !== sessions), [overview.series, sessions]);
   const commit = () => {
     onSelectWindowEnd(clampEnd(draftEnd));
     setDraftEnd(null);
@@ -82,15 +94,15 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
         <rect x="12" y="5" width="936" height="24" rx="4" fill="var(--surface-soft)" />
         <rect x="12" y="35" width="936" height="24" rx="4" fill="var(--surface-soft)" />
         <path d={sessions ? linePath(sessions.points, start, end, 7, 20) : ""} fill="none" stroke="#2563eb" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
-        <path d={traffic ? linePath(traffic.points, start, end, sessions ? 37 : 7, sessions ? 20 : 50) : ""} fill="none" stroke="#0d9488" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+        <path d={other ? linePath(other.points, start, end, sessions ? 37 : 7, sessions ? 20 : 50) : ""} fill="none" stroke="#0d9488" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
         <rect x={left} y="4" width={Math.max(1, right - left)} height="56" fill="#64748b" fillOpacity="0.13" stroke="#64748b" strokeOpacity="0.72" strokeWidth="1" vectorEffect="non-scaling-stroke" />
         <line x1={left} x2={left} y1="3" y2="61" stroke="#64748b" strokeWidth="1" vectorEffect="non-scaling-stroke" />
         <line x1={right} x2={right} y1="3" y2="61" stroke="#64748b" strokeWidth="1" vectorEffect="non-scaling-stroke" />
       </svg>
       <div className="shad-history-navigator-legend">
-        {sessions && <span><i className="sessions" /> Sessions</span>}
-        {traffic && <span><i className="traffic" /> {traffic.series_id === "SHAD_RUBIKA_TRAFFIC" ? "Traffic" : traffic.label}</span>}
-        <small>{iranTime(start)} — {iranTime(end)} Iran</small>
+        {sessions && <span><i className="sessions" /> {graphName(sessions)}</span>}
+        {other && <span><i className="traffic" /> {graphName(other)}</span>}
+        <small>{iranTime(start)} – {iranTime(end)} Iran</small>
       </div>
       <div className="shad-history-navigator-slider">
         <span>{iranTime(selectedStart)}</span>
@@ -115,7 +127,7 @@ export function HistoryNavigator({ overview, selectedFromMs, selectedToMs, onSel
           : duration >= 3_600_000
             ? (duration / 3_600_000).toFixed(duration % 3_600_000 ? 1 : 0) + "-hour"
             : Math.max(1, Math.round(duration / 60_000)) + "-minute"} window
-        · Use the slider to move this exact interval through retained history.
+        {" · "}Use the slider to move this exact interval through retained history.
       </div>
     </section>
   );

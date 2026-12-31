@@ -71,6 +71,22 @@ def head_event(folder, kind, message):
                 signal=folder.parent.name,model=folder.name,detail=message),ensure_ascii=False)+'\n')
     except OSError:
         pass
+    try:
+        from system_log import log_event
+        sid, model = folder.parent.name, folder.name
+        severity = "warning" if str(kind) in {"training_failed", "forecast_gap"} or "unavailable" in str(kind) else "info"
+        log_root = None
+        for ancestor in Path(folder).resolve().parents:
+            if ancestor.name.casefold() == "data":
+                log_root = ancestor.parent
+                break
+        log_event(
+            f"foundation_{kind}", graph_name=sid, series_id=sid, model=model,
+            level=severity, source="foundation", message=f"{kind}: {str(message)[:500]}",
+            signal=sid, detail=message, root=log_root,
+        )
+    except Exception:
+        pass
 
 
 _last = {}

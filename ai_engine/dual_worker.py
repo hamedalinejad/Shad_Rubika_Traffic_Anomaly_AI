@@ -22,6 +22,7 @@ from ai_engine.dual_models import (
     predict_live_payload, river_feature_dict,
 )
 from ai_engine.model import FEATURE_GROUPS, FEATURE_NAMES, FEATURE_INDEX, STEP_MS
+from ai_engine.feature_schema import feature_groups
 from ai_engine.diagnostic_log import DiagnosticLog
 from ai_engine.compact_metrics import _interval_scores
 from ai_engine.dual_state import DualStateStore
@@ -29,8 +30,9 @@ from ai_engine.river_online import (
     load_model, load_model_state, learn_residual, predict_correction, save_model,
 )
 from ai_engine.state import AIStateStore
-from ai_engine.contracts import SERIES
+from ai_engine.contracts import SERIES, SHAD_SERIES, graph_name_for_series
 from ai_engine.graph_config import config
+from system_log import log_event
 from ai_engine.generation_state import series_generation
 from collector_v4.grid import feature_grid, feature_window_ready, source_breaks
 from collector_v4.grid import freshness, is_current, timing, due_slot
@@ -58,7 +60,7 @@ def _feature_diagnostic(river_features: dict[str, float], names=FEATURE_NAMES) -
         flag = river_features.get(f"missing_f{position}", 1.0)
         missing[index] = bool(float(flag if flag is not None else 1.0) >= 0.5)
     groups: dict[str, Any] = {}
-    for name, (start, stop) in FEATURE_GROUPS.items():
+    for name, (start, stop) in feature_groups(names).items():
         indices = [i for i in positions if start <= i < stop]
         count = len(indices)
         missing_count = sum(missing[i] for i in indices)
@@ -154,6 +156,12 @@ class DualAIWorker:
             if failures <= 3 or failures % 30 == 0:
                 print(f"AI status publication failed ({failures}); inference continues: "
                       f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                try:
+                    log_event("worker_status_publish_failed", level="warning",
+                              source="ai_worker", message=f"{type(exc).__name__}: {exc}",
+                              failures=failures, graph_names=list(payload.get("series") or {}))
+                except Exception:
+                    pass
             return False
         self._status_write_failures = 0
         return True
@@ -435,13 +443,93 @@ class DualAIWorker:
                 self._learn_errors[model_key] = f"settlement {type(exc).__name__}: {exc}"[:160]
         return updates, excluded, updates_by_model, settled_by_model
 
-    def _active_model(self, sid: str, report: dict[str, Any], comparison: dict[str, Any]) -> str:
+    SELECTION_MIN_PAIRED = 200
+    SELECTION_HYSTERESIS = 0.03
+
+    def _active_model_decision(self, sid: str, report: dict[str, Any], comparison: dict[str, Any],
+                               prior: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         series_report = next(r for r in report["series"] if r["series_id"] == sid)
-        metrics = {m["model_key"]: m for m in comparison["metrics"] if m["series_id"] == sid}
-        # Use paired live evidence after a minimum sample count; otherwise use identical offline holdout.
-        if all(metrics.get(k, {}).get("n", 0) >= 200 for k in config.profile(sid).tree_models):
-            return min(config.profile(sid).tree_models, key=lambda k: metrics[k]["mean_pinball_loss"])
-        return str(series_report.get("winner_by_selection_pinball") or series_report["winner_by_holdout_pinball"])
+        models = list(config.profile(sid).tree_models)
+        metrics = {m["model_key"]: m for m in comparison.get("metrics", []) if m["series_id"] == sid}
+        offline = str(series_report.get("winner_by_selection_pinball")
+                      or series_report["winner_by_holdout_pinball"])
+        if offline not in models:
+            offline = models[0]
+        prior = prior or {}
+        current_generation = str(series_generation(report, sid) or "legacy")
+        prior_active = (prior.get("model_selection_policy") or {}).get("preferred_model") or prior.get("active_model")
+        prior_generation = str(prior.get("model_generation_id") or "")
+        generation_matches = bool(
+            prior_active in models
+            and prior_generation == current_generation
+        )
+        if sid not in SHAD_SERIES and not config.profile(sid).max_sample_gap_seconds:
+            if all(metrics.get(key, {}).get("n", 0) >= 200 for key in models):
+                active = min(models, key=lambda key: metrics[key]["mean_pinball_loss"])
+                basis = "paired_live"
+            else:
+                active = offline
+                basis = "offline_validation_pinball"
+            return active, {
+                "active_model": active,
+                "live_minimum_settled_per_candidate": 200,
+                "selection_metric": "mean_pinball_loss",
+                "current_basis": basis,
+            }
+        counts = {key: int(metrics.get(key, {}).get("selection_n") or 0) for key in models}
+        losses = {key: metrics.get(key, {}).get("selection_mean_pinball_loss") for key in models}
+        live_ready = (
+            all(count >= self.SELECTION_MIN_PAIRED for count in counts.values())
+            and all(isinstance(loss, (int, float)) and math.isfinite(float(loss))
+                    for loss in losses.values())
+        )
+        live_winner = min(models, key=lambda key: float(losses[key])) if live_ready else None
+        if not live_ready:
+            if generation_matches:
+                active = str(prior_active)
+                reason = "live_evidence_insufficient_keep_incumbent"
+                basis = "incumbent_hold"
+            else:
+                active = offline
+                reason = "offline_validation_fallback"
+                basis = "offline_validation_pinball"
+        elif generation_matches:
+            incumbent = str(prior_active)
+            incumbent_loss = float(losses[incumbent])
+            best_loss = float(losses[live_winner])
+            basis = "paired_live_non_impulse"
+            if live_winner == incumbent:
+                active = incumbent
+                reason = "incumbent_leads_paired_live"
+            elif best_loss < incumbent_loss * (1.0 - self.SELECTION_HYSTERESIS):
+                active = str(live_winner)
+                reason = "challenger_exceeds_hysteresis_margin"
+            else:
+                active = incumbent
+                reason = "incumbent_within_hysteresis_margin"
+        else:
+            active = (live_winner if float(losses[live_winner]) < float(losses[offline]) *
+                      (1.0 - self.SELECTION_HYSTERESIS) else offline)
+            reason = "paired_live_selection" if active != offline else "offline_winner_within_margin"
+            basis = "paired_live_non_impulse"
+        return active, {
+            "active_model": active,
+            "live_minimum_paired_n": self.SELECTION_MIN_PAIRED,
+            "paired_n": counts,
+            "paired_losses": losses,
+            "preferred_model": active,
+            "selection_metric": "selection_mean_pinball_loss",
+            "selection_basis": "paired settled non-impulse processed one-step live forecasts",
+            "hysteresis_relative_margin": self.SELECTION_HYSTERESIS,
+            "incumbent_model": str(prior_active) if generation_matches else None,
+            "offline_winner": offline,
+            "decision_reason": reason,
+            "current_basis": basis,
+        }
+
+    def _active_model(self, sid: str, report: dict[str, Any], comparison: dict[str, Any],
+                      prior: dict[str, Any] | None = None) -> str:
+        return self._active_model_decision(sid, report, comparison, prior)[0]
 
     def _forecast_candidate_horizon(self, sid: str, model_key: str,
                                     own: list[dict[str, Any]], peer: list[dict[str, Any]],
@@ -484,7 +572,9 @@ class DualAIWorker:
         own_ts = [int(row["timestamp_ms"]) for row in own]
         if context is None:
             from ai_engine.normal_context import build_context
-            context = build_context(own_ts, (row["value"] for row in own))
+            gap = config.profile(sid).max_sample_gap_seconds
+            context = build_context(own_ts, (row["value"] for row in own),
+                                    breaks=source_breaks(own, gap) if gap else None, observations=own)
         own_values = list(context.clean)
         results: list[dict[str, Any]] = []
         from ai_engine.adaptive import river_gain
@@ -507,10 +597,8 @@ class DualAIWorker:
             target = origin + STEP_MS
             row = {
                 "target_timestamp_ms": target,
-                # One-step schema: every horizon row is keyed to the previous
-                # 2-minute slot. Native WAN observations can be several slots
-                # apart; settlement still matches the real target timestamp.
-                "forecast_origin_ms": int(origin),
+                # A recursive WAN step is not a new observed origin.
+                "forecast_origin_ms": int(latest if profile.max_sample_gap_seconds else origin),
                 **prediction,
                 "features": river_features,
                 "river_applied": river_applied,
@@ -550,6 +638,12 @@ class DualAIWorker:
                 result[key] = max(0., math.expm1(prediction["expected_log"]))
         except Exception as exc:
             print("Shadow comparison unavailable", sid, str(exc)[:120], flush=True)
+            try:
+                log_event("shadow_comparison_unavailable", graph_name=graph_name_for_series(sid),
+                          series_id=sid, level="warning", source="ai_worker",
+                          message=f"{type(exc).__name__}: {exc}"[:500])
+            except Exception:
+                pass
         return result
 
     def _bind_online(self):
@@ -602,6 +696,13 @@ class DualAIWorker:
                     auto_training.update(status="failed", failed_at_ms=now,
                                          retry_after_ms=now+self.TRAINING_RETRY_COOLDOWN_MS,
                                          error=str(exc)[:300])
+                    try:
+                        log_event("auto_training_failed", level="error", source="ai_worker",
+                                  message=f"{type(exc).__name__}: {exc}"[:500],
+                                  reason=training_reason,
+                                  graph_names=[graph_name_for_series(sid) for sid in self._training_scope])
+                    except Exception:
+                        pass
                 self._fit = None
         elif training_reason:
             progress = self.output / "dual_worker_training_progress.json"
@@ -630,6 +731,13 @@ class DualAIWorker:
                     auto_training.update(status="failed", failed_at_ms=now,
                                          retry_after_ms=now+self.TRAINING_RETRY_COOLDOWN_MS,
                                          error=str(exc)[:300])
+                    try:
+                        log_event("auto_training_failed", level="error", source="ai_worker",
+                                  message=f"{type(exc).__name__}: {exc}"[:500],
+                                  reason=training_reason, cold_start=True,
+                                  graph_names=[graph_name_for_series(sid) for sid in SERIES])
+                    except Exception:
+                        pass
                     self._write_worker_status(dict(status="retraining_failed", timestamp_ms=now,
                                                    auto_training=auto_training, series={}))
                     raise
@@ -723,7 +831,7 @@ class DualAIWorker:
                 from ai_engine.normal_context import build_context
                 breaks = source_breaks(own, gap_seconds)
                 context = build_context((r["timestamp_ms"] for r in own), (r["value"] for r in own),
-                                        breaks=breaks if gap_seconds else None)
+                                        breaks=breaks if gap_seconds else None, observations=own)
                 until = int(own[-1]["timestamp_ms"])
                 impulse_map.update(dict.fromkeys(context.blocked, True))
                 impulse_map.update({("pending", t): True for t in context.pending})
@@ -901,9 +1009,12 @@ class DualAIWorker:
                                                   live_behavior=live_behavior, impulse_diagnostics=impulse_diagnostics)
                     continue
                 forecast_timings[sid] = round((time.perf_counter() - forecast_started) * 1000, 2)
-                active = self._active_model(sid, report, comparison_before)
+                active, selection_policy = self._active_model_decision(
+                    sid, report, comparison_before, prior=prior)
                 if active not in forecasts:
                     active = next(iter(forecasts))
+                    selection_policy = {**selection_policy, "active_model": active,
+                                        "decision_reason": "selected_model_forecast_unavailable"}
                 chosen = forecasts[active][0]
                 feature_health, feature_probe = _feature_diagnostic(chosen.get("features") or {}, config.profile(sid).feature_names)
                 if fresh:
@@ -988,16 +1099,7 @@ class DualAIWorker:
                     "online_pad50_log": chosen["online_pad50_log"],
                     "online_pad80_log": chosen["online_pad80_log"],
                     "forecast_horizon_points": 10 if fresh else 0,
-                    "model_selection_policy": {
-                        "active_model": active,
-                        "live_minimum_settled_per_candidate": 200,
-                        "selection_metric": "mean_pinball_loss",
-                        "current_basis": "paired_live" if all(
-                            next((m.get("n", 0) for m in comparison_before.get("metrics", [])
-                                  if m.get("series_id") == sid and m.get("model_key") == candidate), 0) >= 200
-                            for candidate in config.profile(sid).tree_models
-                        ) else "offline_validation_pinball",
-                    },
+                    "model_selection_policy": selection_policy,
                     "candidate_forecasts": {
                         key: {
                             "points": len(rows),
@@ -1148,6 +1250,11 @@ def main():
     instance_lock = _acquire_worker_lock(root)
     if instance_lock is None:
         print("AI live worker is already running for this project; duplicate launch ignored")
+        try:
+            log_event("worker_duplicate_launch", level="warning", source="ai_worker",
+                      message="AI live worker already running; duplicate launch ignored")
+        except Exception:
+            pass
         return
     from ai_engine.generation_state import recover
     recover(root/'data'/'ai_engine')
@@ -1155,6 +1262,13 @@ def main():
     diagnostics = DiagnosticLog(worker.output)
     worker.session_id = diagnostics.run_id
     worker.started_ms = int(time.time()*1000)
+    try:
+        log_event("worker_process_started", source="ai_worker", pid=os.getpid(),
+                  message="AI live worker process started", run_id=diagnostics.run_id,
+                  days=args.days, interval_seconds=args.interval,
+                  graph_names=[graph_name_for_series(sid) for sid in SERIES])
+    except Exception:
+        pass
     reason = "error"
     try:
         startup = worker._read_worker_status()
@@ -1170,6 +1284,14 @@ def main():
         final = worker._read_worker_status()
         final.update(source_watch_status="stopped", stopped_ms=int(time.time()*1000), stop_reason=reason)
         worker._write_worker_status(final)
+        try:
+            log_event("worker_process_stopped", source="ai_worker", pid=os.getpid(),
+                      level="warning" if reason == "error" else "info",
+                      message=f"AI live worker process stopped: {reason}",
+                      run_id=diagnostics.run_id, reason=reason,
+                      graph_names=[graph_name_for_series(sid) for sid in SERIES])
+        except Exception:
+            pass
 
 
 def _start_recovery(worker, scope, *, retry=False):

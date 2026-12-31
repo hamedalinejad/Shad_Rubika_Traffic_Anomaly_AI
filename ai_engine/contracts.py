@@ -6,6 +6,7 @@ from ai_engine.graph_config import Profile, config as _graph_config
 # Series IDs are derived from the graph registry config so that adding a new
 # graph only requires editing config/graph_configs.json, not this file.
 SERIES: tuple[str, ...] = _graph_config.series
+GRAPH_NAMES: tuple[str, ...] = _graph_config.graph_names
 SHAD_SERIES = ("SHAD_RUBIKA_TRAFFIC", "SHAD_RUBIKA_SESSIONS")
 TREE_MODELS = Profile().tree_models
 FOUNDATION_MODELS = Profile().foundation_models
@@ -27,6 +28,7 @@ def model_contract() -> dict:
     model, features = FROZEN_SHADOW_SCHEMA
     return {
         "series": SERIES,
+        "graph_names": {sid: graph_name_for_series(sid) for sid in SERIES},
         "profiles": {sid: {"tree_models": _graph_config.profile(sid).tree_models,
                            "foundation_models": _graph_config.profile(sid).foundation_models,
                            "feature_names": _graph_config.profile(sid).feature_names}
@@ -50,10 +52,29 @@ def graph_for_series(series_id: str) -> str | None:
     return _graph_config.graph_for_series(series_id)
 
 
+def graph_name_for_series(series_id: str) -> str | None:
+    """Canonical unique graph name for an internal series_id."""
+    return _graph_config.graph_name(series_id)
+
+
+def graph_name_for_graph(graph_id: str) -> str | None:
+    return _graph_config.graph_name_for_graph(graph_id)
+
+
+def series_for_graph_name(graph_name: str) -> str | None:
+    return _graph_config.series_for_graph_name(graph_name)
+
+
+def resolve_series(value: str) -> str | None:
+    return _graph_config.resolve_series(value)
+
+
 __all__ = [
-    "SERIES", "TREE_MODELS", "FOUNDATION_MODELS", "ALL_MODELS",
+    "SERIES", "GRAPH_NAMES", "TREE_MODELS", "FOUNDATION_MODELS", "ALL_MODELS",
     "LEGACY_MODEL_VERSION", "DUAL_ENGINE_VERSION", "DUAL_MODEL_VERSION",
     "FEATURE_VERSION", "FROZEN_SHADOW_SCHEMA", "FOUNDATION_POLICY",
     "FOUNDATION_PREFIX", "REFERENCE_POLICY", "LOG_SCHEMA_VERSION",
     "model_contract", "series_for_graph", "graph_for_series",
+    "graph_name_for_series", "graph_name_for_graph",
+    "series_for_graph_name", "resolve_series",
 ]

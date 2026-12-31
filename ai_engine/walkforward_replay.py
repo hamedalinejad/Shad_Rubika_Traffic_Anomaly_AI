@@ -156,7 +156,7 @@ def _prepare_series(
     gap_seconds = config.profile(sid).max_sample_gap_seconds
     from collector_v4.grid import source_breaks
     breaks = source_breaks(own_rows, gap_seconds)
-    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None)
+    context = build_context(own_ts, own_values, breaks=breaks if gap_seconds else None, observations=own_rows)
     X, y, target_ts, target_actual = build_feature_rows(
         own_ts, own_values, peer_ts, peer_values,
         progress_callback=progress_callback, context=context, max_gap_seconds=gap_seconds, breaks=breaks,
@@ -362,7 +362,10 @@ def _predict_segment(
 
         # Strict prequential order: score first, then expose the actual to River
         # and conformal calibration. Impulse samples are excluded from both.
-        deferred.append((output[-1], river_features, actual_log))
+        if target_ms - origin_ms == STEP_MS:
+            deferred.append((output[-1], river_features, actual_log))
+        else:
+            output[-1]["river_updated"] = False
         while deferred:
             row, features_at_issue, truth = deferred[0]
             stamp = row["target_timestamp_ms"]

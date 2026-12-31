@@ -18,14 +18,15 @@ WEEK_SLOTS = 7 * 24 * 30
 from ai_engine.weekly import slot, weekly_values, WEEKS as WEEKLY_LOOKBACK, REVISION, WEIGHTS as WEEK_WEIGHTS
 from ai_engine.normal_context import build_context
 
-from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as FEATURE_INDEX, FEATURE_GROUPS
+from ai_engine.feature_schema import FEATURE_NAMES, FEATURE_INDEX as FEATURE_INDEX, FEATURE_GROUPS, NATIVE_NAMES, feature_groups
 
 
-def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
+def feature_formula_config(names=FEATURE_NAMES, *, irregular=False) -> dict[str, object]:
     return {
         "feature_version": FEATURE_VERSION, "feature_count": len(names),
         "step_ms": STEP_MS, "step_minutes": STEP_MS // 60_000,
-        "timezone": "Asia/Tehran", "target_alignment": "next_slot_after_forecast_origin",
+        "timezone": "Asia/Tehran", "target_alignment": (
+            "next_observed_closed_bin" if irregular else "next_slot_after_forecast_origin"),
         "target_transform": "log1p(max(value,0))",
         "recent_lags_slots": [1, 2, 3, 5, 10, 15, 30, 60],
         "recent_lags_minutes": [2, 4, 6, 10, 20, 30, 60, 120],
@@ -37,14 +38,15 @@ def feature_formula_config(names=FEATURE_NAMES) -> dict[str, object]:
         "exact_historical_lags_slots": [WEEK_SLOTS*i for i in range(1,WEEKLY_LOOKBACK+1)],
         "weekly_slots": WEEK_SLOTS, "weekly_lookback": WEEKLY_LOOKBACK,
         "weekly_recency_weights": list(WEEK_WEIGHTS), "slot_revision": REVISION,
-        "weekly_matching": "exact Tehran lags; scale from 10 past slots, shape alignment up to 10 minutes",
+        "weekly_matching": ("nearest historical observation within weekly tolerance" if irregular else
+                            "exact Tehran lags; scale from 10 past slots, shape alignment up to 10 minutes"),
         "weekly_summaries": [n for n in names if n in FEATURE_NAMES[slice(*FEATURE_GROUPS["weekly_robust_summaries"])]],
         "dual_target": "log1p(value) minus guarded_anchor",
         "series_policy": "own_signal_only",
-        "feature_groups": {name: {"indices": [i for i, n in enumerate(names) if n in FEATURE_NAMES[slice(*bounds)]]}
-                           for name, bounds in FEATURE_GROUPS.items()},
+        "feature_groups": {name: {"indices": [i for i, n in enumerate(names) if n in NATIVE_NAMES[slice(*bounds)]]}
+                           for name, bounds in feature_groups(names).items()},
         "feature_names": list(names),
-        "contiguous_source_requirement_slots": 61,
+        "contiguous_source_requirement_slots": None if irregular else 61,
     }
 
 
@@ -227,6 +229,21 @@ def _irregular_feature_vector(
     grid = target_ms - np.arange(61, 0, -1, dtype=np.int64) * STEP_MS
     indices = np.searchsorted(ts, grid, side="right") - 1
     valid = indices >= 0
+    from bisect import bisect_right
+    source_times = context.source_times if context is not None else {}
+    breaks = context.interruptions if context is not None else ()
+    origin = int(grid[-1])
+    boundary = bisect_right(breaks, origin)
+    segment = breaks[boundary-1] if boundary else 0
+    selected = ts[indices.clip(min=0)]
+    valid &= selected >= segment
+    if max_gap_seconds:
+        # Expire held inputs by the actual acquisition time, not the rounded
+        # closing time. Recursive inputs are never counted as observations.
+        held = np.flatnonzero(valid & (selected != grid))
+        for k in held:
+            if grid[k] - source_times.get(int(selected[k]), selected[k]) > max_gap_seconds * 1000:
+                valid[k] = False
     history = np.full(61, math.nan, dtype=np.float64)
     history[valid] = logv[indices[valid]]
     last_index = int(indices[-1]) if valid[-1] else -1
@@ -237,7 +254,6 @@ def _irregular_feature_vector(
         observed_origin = int(ts[last_index])
         last = float(history[-1])
     delta = np.diff(history)
-    finite_delta = delta[np.isfinite(delta)]
     def finite_tail(values, count):
         tail = values[-count:]
         return tail[np.isfinite(tail)]
@@ -265,6 +281,8 @@ def _irregular_feature_vector(
     own_map = own_by_ts if own_by_ts is not None else {
         int(t): float(v) for t, v in zip(ts.tolist(), logv.tolist())
     }
+    if weekly_source is None and context is not None and own_map is context.raw:
+        weekly_source = context.weekly_arrays
     if weekly_source is not None:
         weekly_keys, weekly_vals = weekly_source
     else:
@@ -320,7 +338,7 @@ def _irregular_feature_vector(
             expected, growth, agreement, similarity, confidence = fallback
             p = type(p)(expected, growth, agreement, similarity, confidence,
                         p.scale, p.matches, p.spread, p.moves, p.scaled_last, p.valid_weeks, "tolerant_weekly")
-    d = context.decision(min(observed_origin, max(context.raw))) if context is not None and context.raw else NORMAL
+    d = context.decision(min(observed_origin, next(reversed(context.raw)))) if context is not None and context.raw else NORMAL
     short = (float(history[-1] - history[-6]) / 5
              if math.isfinite(float(history[-1])) and math.isfinite(float(history[-6])) else math.nan)
     long = (float(history[-1] - history[-16]) / 15
@@ -335,8 +353,24 @@ def _irregular_feature_vector(
         shift = max(-.035, min(.035, p.expected - anchor))
         anchor += .5 * p.confidence * shift
     features.append(max(0., float(anchor)) if math.isfinite(anchor) else 0.)
-    if len(features) != len(FEATURE_NAMES):
-        raise ValueError(f"Irregular feature vector has {len(features)} values; expected {len(FEATURE_NAMES)}")
+    # Restrict timing features to observations available at the forecast cutoff,
+    # even when training with the full history or recursively predicting.
+    end = int(np.searchsorted(weekly_keys, origin, side="right"))
+    start = int(np.searchsorted(weekly_keys, max(segment, origin - 15 * STEP_MS + 1)))
+    age = interval = rate = math.nan
+    if end > start:
+        stamp = int(weekly_keys[end-1])
+        acquired = source_times.get(stamp, stamp)
+        age = (origin - acquired) / 1000
+        if end >= 2 and weekly_keys[end-2] >= segment:
+            prior = int(weekly_keys[end-2])
+            interval = (acquired - source_times.get(prior, prior)) / 1000
+            pos = int(np.searchsorted(ts, stamp))
+            if interval > 0 and 0 < pos < len(ts) and ts[pos] == stamp and ts[pos-1] == prior:
+                rate = float(logv[pos] - logv[pos-1]) * 60 / interval
+    features.extend((age, interval, float(max(0, end-start)), rate))
+    if len(features) != len(NATIVE_NAMES):
+        raise ValueError(f"Irregular feature vector has {len(features)} values; expected {len(NATIVE_NAMES)}")
     return features
 
 
@@ -366,19 +400,16 @@ def build_feature_rows(
         logv = np.log1p(normal)
         own_map = dict(zip(ts.tolist(), logv.tolist()))
     else:
-        context = context or build_context(ts, val)
+        context = context or build_context(ts, val, breaks=breaks if irregular else None)
         logv = np.log1p(context.clean)
         own_map = context.raw
     if irregular and not legacy:
         if ts.size < 2:
             return np.empty((0, 0), np.float32), np.empty(0, np.float32), np.empty(0, np.int64), np.empty(0, np.float64)
-        weekly_map = own_map if own_map else dict(zip(ts.tolist(), logv.tolist()))
-        ordered_weekly = sorted(weekly_map.items())
-        weekly_source = (np.asarray([item[0] for item in ordered_weekly], dtype=np.int64),
-                         np.asarray([item[1] for item in ordered_weekly], dtype=np.float64))
+        weekly_source = context.weekly_arrays
         break_set = set(int(item) for item in breaks)
         max_rows = int(ts.size) - 1
-        X = np.empty((max_rows, len(FEATURE_NAMES)), dtype=np.float32)
+        X = np.empty((max_rows, len(NATIVE_NAMES)), dtype=np.float32)
         y = np.empty(max_rows, dtype=np.float32)
         target_ts = np.empty(max_rows, dtype=np.int64)
         target_actual = np.empty(max_rows, dtype=np.float64)
@@ -386,7 +417,10 @@ def build_feature_rows(
         total_steps = max(1, max_rows)
         for i in range(0, ts.size - 1):
             target = int(ts[i + 1])
-            if target in break_set:
+            origin = int(ts[i])
+            if (target in break_set or target - origin < STEP_MS or
+                    (max_gap_seconds and target - STEP_MS - context.source_times.get(origin, origin)
+                     > max_gap_seconds * 1000)):
                 # Never train across a long-native-outage boundary.
                 continue
             X[count] = _irregular_feature_vector(

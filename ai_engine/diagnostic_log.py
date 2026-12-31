@@ -13,7 +13,8 @@ import math
 import os
 from ai_engine.durable import replace as durable_replace
 from ai_engine.normal_context import WEIGHT, REFERENCE_TTL, CONFIRM_SLOTS, DEFER_SLOTS, DRIFT_STEPS
-from ai_engine.contracts import ALL_MODELS as MODELS, FOUNDATION_MODELS, LOG_SCHEMA_VERSION, REFERENCE_POLICY
+from ai_engine.contracts import (ALL_MODELS as MODELS, FOUNDATION_MODELS, LOG_SCHEMA_VERSION,
+                                 REFERENCE_POLICY, graph_name_for_series)
 import platform
 import threading
 import time
@@ -250,9 +251,17 @@ def _compact_model_metrics(metric: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _graph_name(sid: Any) -> str | None:
+    try:
+        return graph_name_for_series(str(sid)) if sid is not None else None
+    except Exception:
+        return None
+
+
 class DiagnosticLog:
     def __init__(self, output: Path, interval_ms: int = INTERVAL_MS, *, worker_session=True):
         self.path = Path(output) / FILE_NAME
+        self.root = self._infer_root(self.path.parent)
         self.interval_ms = max(60_000, int(interval_ms))
         self.last_snapshot_ms = self._last_snapshot_time()
         self.last_event_signature: str | None = None
@@ -275,6 +284,23 @@ class DiagnosticLog:
                       "timestamp_ms": int(time.time() * 1000), "run_id": self.run_id,
                       "pid": os.getpid(), "interval_ms": self.interval_ms,
                       "python": platform.python_version(), "platform": platform.platform()})
+
+    @staticmethod
+    def _infer_root(output: Path) -> Path:
+        output = Path(output)
+        if output.name.casefold() == "ai_engine" and output.parent.name.casefold() == "data":
+            return output.parent.parent
+        if output.name.casefold() == "ai_engine":
+            return output.parent
+        return output
+
+    def _mirror(self, event: dict[str, Any]) -> None:
+        """Best-effort copy into the unified central and per-graph logs."""
+        try:
+            from system_log import default_log
+            default_log(self.root).record(event)
+        except Exception:
+            pass
 
     def session_end(self, reason):
         self._append(dict(v=LOG_SCHEMA_VERSION, kind="worker_session_end", timestamp_ms=int(time.time()*1000),
@@ -354,6 +380,7 @@ class DiagnosticLog:
             with self.path.open("ab") as file:
                 file.write(line)
             self.write_failures = 0
+            self._mirror(event)
         except (OSError, ValueError, TypeError) as exc:
             self.write_failures += 1
             if self.write_failures == 1 or self.write_failures % 30 == 0:
@@ -406,6 +433,7 @@ class DiagnosticLog:
                     }
                 series_records.append({
                     "series_id": series.get("series_id"),
+                    "graph_name": _graph_name(series.get("series_id")),
                     "winner_by_validation_pinball": series.get("winner_by_selection_pinball"),
                     "holdout_comparison": series.get("holdout_comparison"),
                     "source_rows": series.get("source_rows"),
@@ -540,7 +568,8 @@ class DiagnosticLog:
                      live.get("input_value"), eligibility, continuity, row.get("status"))
         if self._slots.get(sid) == signature:
             return
-        event = dict(v=LOG_SCHEMA_VERSION,kind="slot",timestamp_ms=now,signal=sid,slot_ms=t,
+        event = dict(v=LOG_SCHEMA_VERSION,kind="slot",timestamp_ms=now,signal=sid,
+                     graph_name=_graph_name(sid),slot_ms=t,
                      actual=actual,models=models,age_sec=round((now-t)/1000,2),
                      generation_id=row.get("model_generation_id"),status=row.get("status"),
                      active_model=row.get("active_model"),
@@ -589,7 +618,7 @@ class DiagnosticLog:
                     training_id = (info.get("trained"),info.get("version"))
                     if info.get("trained") and self._heads.get((sid,model)) != training_id:
                         self._append(dict(v=LOG_SCHEMA_VERSION,kind="head_training",timestamp_ms=now,
-                            signal=sid,model=model,**_pick(info,"version","policy","trained","training_end",
+                            signal=sid,graph_name=_graph_name(sid),model=model,**_pick(info,"version","policy","trained","training_end",
                             "selected","candidate_loss","previous_loss","base_loss","one_step_error",
                             "train_windows","validation_windows","fresh_windows","early_stop_windows",
                             "best_epoch","fit_seconds")))
@@ -624,7 +653,7 @@ class DiagnosticLog:
             if self._last_incidents.get(sid) != health:
                 if any(health) or sid in self._last_incidents:
                     self._append(dict(v=LOG_SCHEMA_VERSION,kind="incident_health",timestamp_ms=now,
-                        signal=sid, error=health[0], unavailable=problems, gap=health[2]))
+                        signal=sid, graph_name=_graph_name(sid), error=health[0], unavailable=problems, gap=health[2]))
                 self._last_incidents[sid] = health
             for name in MODELS:
                 band = bands.get(name, {})
@@ -639,7 +668,7 @@ class DiagnosticLog:
                 if not side and not previous:
                     continue
                 self._append(dict(v=LOG_SCHEMA_VERSION,kind="model_event",timestamp_ms=now,
-                    signal=sid,model=name,slot=point.get("t"),side=side,previous=previous,
+                    signal=sid,graph_name=_graph_name(sid),model=name,slot=point.get("t"),side=side,previous=previous,
                     gap=point.get("gap"),actual=point.get("value"),last_week=point.get("lastWeek"),
                     classification=band.get("classification"), anomaly_reason=band.get("anomaly_reason"),
                     bounds=[band.get(k) for k in ("lower","normal","upper")],samples=band.get("n")))

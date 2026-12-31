@@ -9,7 +9,7 @@ type Props = {
 const tau = Math.PI * 2;
 const { sin, cos } = Math;
 
-export default function SynapseCore(props: Props) {
+export default function SentraCore(props: Props) {
   const ref = useRef<HTMLCanvasElement>(null);
   const state = useRef(props);
   const pulse = useRef(0);
@@ -35,9 +35,13 @@ export default function SynapseCore(props: Props) {
     };
     const reset = () => { dx = dy = 0; };
     const draw = (now: number) => {
+      if (!reduce.matches && last && now-last < 32) {
+        frame = requestAnimationFrame(draw);
+        return;
+      }
       const dt = last ? Math.min(.05, (now - last) / 1000) : 0;
       last = now;
-      const { phase, alarm } = state.current;
+      const { phase, alarm, sample } = state.current;
       const target = { idle: 0, thinking: .55, listening: .8, speaking: 1 }[phase];
       intensity += (target - intensity) * dt * 6;
       t += dt * (.65 + intensity * 1.45 + Number(alarm) * .55);
@@ -46,30 +50,55 @@ export default function SynapseCore(props: Props) {
       pulse.current = Math.max(0, pulse.current - dt * .7);
       c.setTransform(2, 0, 0, 2, 600, 350);
       c.clearRect(-300, -175, 600, 350);
-      const colors = alarm ? ["#ff8800","#ed234b","#bc197b"]
-        : phase === "listening" ? ["#00b699","#0084d7","#134dd8"]
-        : phase === "speaking" ? ["#0075ef","#7826ed","#ea34ae"]
-        : ["#00bfc4","#2447f4","#9222f4"];
+      const colors = alarm ? ["#ef8e20","#e23d3d","#cb205b"]
+        : phase === "listening" ? ["#00a477","#008eab","#2583df"]
+        : phase === "speaking" ? ["#008fce","#7654e8","#dc3b9d"]
+        : phase === "thinking" ? ["#ce7810","#168cee","#7753dc"]
+        : sample ? ["#00a68a","#1278d9","#7057d9"] : ["#6989a4","#49779f","#6685aa"];
       const ink = c.createLinearGradient(-115, -65, 110, 75);
       colors.forEach((color, i) => ink.addColorStop(i / 2, color));
       c.strokeStyle = c.fillStyle = ink;
       c.lineWidth = 1;
-      // Parallel filaments converge at the voice control and fan out to both edges.
-      for (let j = -15; j <= 15; j++) {
-        c.globalAlpha = .15;
+      // Data paths converge towards the core on both sides.
+      for (let j = -4; j <= 4; j++) {
+        const pathY = (u:number) => j * (4+Math.abs(u)*.058) + sin(u/38+t+j*.45)*(7+intensity*14);
+        c.globalAlpha = .21;
         c.beginPath();
-        for (let u = -300; u <= 300; u += 3) {
-          const a = u / 52;
-          c.lineTo(u, (sin(a + t + j * .08) * (22 + intensity * 15) + j * 2.4) * sin(a * .55));
-        }
+        for (let u = -300; u <= 300; u += 4) c.lineTo(u,pathY(u));
         c.stroke();
+        if (sample || phase!=="idle") {
+          const offset = 300 - ((t*125 + (j+4)*79)%220);
+          c.globalAlpha=.85;
+          for (const u of [-offset,offset]) {
+            c.beginPath();
+            c.arc(u,pathY(u),1.8+pulse.current,0,tau);
+            c.fill();
+          }
+        }
       }
       c.translate(x * 23, y * 18);
+      // Clock ticks and opposing scan arcs around the voice control.
+      c.save();
+      c.rotate(t*.24);
+      for (let i=0; i<96; i++) {
+        c.rotate(tau/96);
+        c.globalAlpha = i%8 ? .28 : .85;
+        c.fillRect(0, 157, 1.4, i%8 ? 3 : 8);
+      }
+      c.rotate(-t*(1.3+intensity));
+      for (const start of [0, Math.PI]) {
+        c.beginPath();
+        c.globalAlpha = .88;
+        c.lineWidth = 2.5;
+        c.arc(0,0,148,start,start+.48+intensity*.75);
+        c.stroke();
+      }
+      c.restore();
       // Three folded ribbons. Each strand shares the same phase along its closed loop.
       for (let layer = 0; layer < 3; layer++) {
         c.save();
         c.rotate(layer * tau / 3 + t * (phase === "thinking" ? .75 : .13));
-        for (let j = 0; j < 42; j++) {
+        for (let j = 1; j < 42; j+=2) {
           const v = j / 41;
           c.globalAlpha = .19 + .43 * v ** 3;
           c.lineWidth = j === 41 ? 1.6 : .82;
@@ -86,15 +115,32 @@ export default function SynapseCore(props: Props) {
         }
         c.restore();
       }
-      for (let i = 0; i < 145; i++) {
-        const a = i * 2.4 + t * (.1 + (i % 5) * .06);
-        const r = 108 + (i * 37 % 47) + 7 * sin(t + i);
-        c.globalAlpha = .48 + .38 * sin(i + t * 2);
+      // Project a rotating mesh. Front-facing nodes carry the light pulses.
+      const radius = 124+4*sin(t*2)+pulse.current*9;
+      c.save();
+      c.rotate(-.32+x*.45);
+      for(let ring=1;ring<16;ring++){
+        const latitude = Math.PI*ring/16;
+        const width = radius*sin(latitude);
+        const height = radius*cos(latitude);
         c.beginPath();
-        c.arc(r * cos(a), r * sin(a), i % 17 ? 1 : 2.6, 0, tau);
-        c.fill();
+        c.ellipse(0,height*.96,width,width*.23,0,0,tau);
+        c.globalAlpha=.14;
+        c.lineWidth=.8;
+        c.stroke();
+        for(let n=0;n<24;n++){
+          const a=t*.58+tau*n/24+ring*.11;
+          const z=sin(a);
+          const hot=Math.max(0,cos(a*3+latitude*5-t*5))**12;
+          c.globalAlpha=(.44+.27*z+.28*hot);
+          c.beginPath();
+          c.arc(width*cos(a),height*.96+width*z*.23,1.25+.42*z+hot*1.55,0,tau);
+          c.fill();
+        }
       }
+      c.restore();
       if (pulse.current && !reduce.matches) {
+        c.lineWidth = 3;
         c.globalAlpha = pulse.current;
         c.beginPath();
         c.arc(0, 0, 164 - 122 * pulse.current, 0, tau);

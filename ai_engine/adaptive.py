@@ -32,6 +32,10 @@ def update(folder, origin, version, bands, actual, trained, training, context=No
         db.execute('DELETE FROM history WHERE origin<?',(origin-14*DAY,))
         from ai_engine.band_evidence import _receipt
         pending = {t for t, in db.execute('SELECT DISTINCT target FROM history WHERE actual IS NULL AND target<=?',(origin,))}
+        # On sparse series many past horizons will never have a measurement.
+        # Do not traverse the full source history looking for those bins.
+        if getattr(context, "source_times", None):
+            pending.intersection_update(actual)
         for row in reversed(observations):
             if not pending:
                 break
@@ -238,13 +242,19 @@ def compute(db,origin,version,bands,actual=None,context=None):
         stamps = sorted(t for t in (actual or {}) if t<=origin)
         context = build_context(stamps,(actual[t] for t in stamps))
     excluded = context.blocked
+    breaks = getattr(context, "interruptions", ())
     for h,target,*row in recent:
         # A value in the live snapshot is not proof of timely issuance.
         if row[5] is None or not math.isfinite(row[5]) or row[5]<0:
             continue
         if h<=len(groups) and len(groups[h-1])<720:
             # Keep every actual for evaluation, omit guarded targets from the fit.
-            if target in excluded and context.label(target, origin) != "EXPECTED_TREND":
+            crossed_gap = False
+            if breaks:
+                from bisect import bisect_right
+                index = bisect_right(breaks, target)
+                crossed_gap = index > 0 and breaks[index-1] > target-h*STEP
+            if crossed_gap or (target in excluded and context.label(target, origin) != "EXPECTED_TREND"):
                 row[6] = None
             groups[h-1].append(row)
     for h,raw in enumerate(bands,1):

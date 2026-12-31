@@ -3,7 +3,8 @@ import type { FormulaMeta, Audit, AIStatus, AIItem, FormulaItem, WalkMetrics } f
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, RefreshCw, Search, Waves, ChevronLeft, ChevronRight, Clock3, BrainCircuit, Play, Square, LoaderCircle, CheckCircle2, XCircle } from "lucide-react";
 import { fetchJson, errorMessage, fetchAiForecastCurves, fetchAiStatus, fetchFormulaV3ShadowCurves, fetchSourceDashboard, fetchSourceDashboardOverview, startAiTraining, stopAiTraining, startAiWorker, stopAiWorker, startAiWalkForwardReplay, stopAiWalkForwardReplay } from "./api/client";
-import { actualChartTimestamp, FormulaV3AnalysisChart } from "./FormulaV3AnalysisChart";
+import { FormulaV3AnalysisChart } from "./FormulaV3AnalysisChart";
+import { actualChartTimestamp } from "./sampling";
 import { ModelEvidence, guards } from "./ModelEvidence";
 import { TelemetryLineChart } from "./TelemetryLineChart";
 import { HistoryNavigator, type HistoryOverview } from "./HistoryNavigator";
@@ -90,6 +91,8 @@ export type FormulaV3BuildMetrics = {
 type DcnSeries = {
   max_sample_gap_seconds?: number | null;
   series_id: string | null;
+  graph_name?: string | null;
+  display_name?: string | null;
   itemid: string | null;
   label: string;
   enabled: boolean;
@@ -157,6 +160,7 @@ export type DcnPayload = {
   registry_series_count: number;
   ready_series_count: number;
   point_limit_per_series: number;
+  graph_names?: Record<string, string>;
   time_window?: {
     from_ms?: number;
     to_ms?: number;
@@ -178,6 +182,16 @@ const LINE_COLORS = [
   "#0f766e", "#ea580c", "#4f46e5", "#65a30d", "#0284c7", "#c026d3",
   "#a16207", "#475569", "#dc2626", "#0d9488",
 ];
+
+/** Exact canonical graph name (never a stripped legacy series ID). */
+function graphNameOf(series: { graph_name?: string | null; display_name?: string | null; label?: string | null; series_id?: string | null }): string {
+  return String(series.graph_name || series.display_name || series.label || series.series_id || "");
+}
+
+function seriesAnchorId(series: Pick<DcnSeries, "graph_name" | "series_id">): string | undefined {
+  const name = series.graph_name || series.series_id;
+  return name ? `analysis-${name}` : undefined;
+}
 
 function numberLabel(value: number): string {
   return Number(value).toLocaleString("en-US", { maximumFractionDigits: 1 });
@@ -271,7 +285,19 @@ function Chart({
     const reasons = [...new Set(series.map((item) => item.reason || item.baseline_reason).filter(Boolean))];
     return <div className="dcn-empty-chart"><div><strong>No live samples or READY Baseline slots in this window</strong><div>{reasons[0] || "The source is registered, but neither live samples nor a usable active Baseline slot is available."}</div></div></div>;
   }
-  const chartSeries = drawable.map((item, index) => ({
+  const chartSeries = drawable.map((item, index) => {
+    const native = new Map<number,number>();
+    if (item.max_sample_gap_seconds) for (const p of item.points) {
+      if (p.model_interval_closed === false || !Number.isFinite(p.value)) continue;
+      const slot = actualChartTimestamp(p);
+      native.set(slot, Math.max(native.get(slot) ?? 0, p.timestamp_ms));
+    }
+    const baselineTime = (point:BaselinePoint) => {
+      if (!isMonitoredSeries(item.series_id)) return point.timestamp_ms;
+      const slot = actualChartTimestamp({timestamp_ms:point.timestamp_ms,baseline_slot_timestamp_ms:point.slot_timestamp_ms});
+      return native.get(slot) ?? slot;
+    };
+    return {
     key: item.series_id || item.itemid || item.label,
     label: item.label,
     color: LINE_COLORS[index % LINE_COLORS.length],
@@ -287,16 +313,15 @@ function Chart({
     baseline: (item.baseline_points || [])
       .filter((point) => Number.isFinite(point.timestamp_ms) && Number.isFinite(point.value))
       .map((point) => ({
-        timestamp_ms: isMonitoredSeries(item.series_id)
-          ? actualChartTimestamp({timestamp_ms:point.timestamp_ms,baseline_slot_timestamp_ms:point.slot_timestamp_ms})
-          : point.timestamp_ms,
+        timestamp_ms: baselineTime(point),
         value: point.value,
         low: point.low_value,
         high: point.high_value,
         innerLow: point.inner_low_value,
         innerHigh: point.inner_high_value,
       })),
-  }));
+    };
+  });
   return <TelemetryLineChart
     series={chartSeries}
     bands={bands}
@@ -475,7 +500,7 @@ function PanelCard({
 }) {
   const visible = panel.series.filter((item) => {
     const q = search.trim().toLowerCase();
-    return !q || [panel.title, item.label, item.series_id, item.itemid].some((value) => String(value || "").toLowerCase().includes(q));
+    return !q || [panel.title, item.graph_name, item.display_name, item.label, item.series_id, item.itemid].some((value) => String(value || "").toLowerCase().includes(q));
   });
   if (!visible.length) return null;
   const ready = visible.filter((item) => item.status === "ready").length;
@@ -584,7 +609,7 @@ function QueryAnalytics({
   const queryCards = [...uniqueCards.values()]
     .filter(({ panelTitles, series }) => {
       const term = search.trim().toLowerCase();
-      return !term || [...panelTitles, series.label, series.series_id, series.itemid]
+      return !term || [...panelTitles, series.graph_name, series.display_name, series.label, series.series_id, series.itemid]
         .some((value) => String(value || "").toLowerCase().includes(term));
     })
     .map((card, index) => ({ ...card, queryIndex: index + 1 }));
@@ -747,11 +772,11 @@ function QueryAnalytics({
               }));
             };
             return (
-              <article className="query-chart-card" key={key} id={series.series_id ? `analysis-${series.series_id}` : undefined}>
+              <article className="query-chart-card" key={key} id={seriesAnchorId(series)}>
                 <div className="query-chart-card-head">
                   <div className="query-chart-title-wrap">
                     <span className="query-chart-index">QUERY {String(queryIndex).padStart(2, "0")} · PANEL {panel.panel_id}</span>
-                    <h3>{series.label || "Unnamed query"}</h3>
+                    <h3>{graphNameOf(series) || "Unnamed query"}</h3>
                     <p>{panel.title}</p>
                   </div>
                   <span className={`query-status query-status-${status}`}>{status === "ready" ? (historical ? "HISTORICAL DATA" : "LIVE DATA") : status === "waiting" ? "NO SAMPLES" : statusText(series).toUpperCase()}</span>
@@ -957,7 +982,9 @@ function QueryAnalytics({
 
 
 
-type FoundationHealthItem = {status:string;origin?:number;training?:boolean;training_failed?:boolean;error?:string;error_stage?:string;info?:{trained?:number};
+type FoundationHealthItem = {status:string;graph_name?:string;origin?:number;training?:boolean;training_failed?:boolean;error?:string;error_stage?:string;
+  sampling?:string|null;observed_bins?:number;context_bins?:number;training_windows_available?:boolean;checkpoint?:string;
+  info?:{trained?:number;selected?:string;validation_targets_by_step?:number[]};
   last_gap?:{first_missing_ms:number;slots:number;reason:string;receipt_window_ms?:number|null}};
 const gapReasons: Record<string,string> = {
   origin_not_published: "مبدأ در بررسی بعدی موجود بود؛ پیش‌بینی ثبت نشد",
@@ -982,24 +1009,27 @@ const missingReasons: Record<string,string> = {
   source_gap: "وقفه در دادهٔ مبدأ",
   no_adjacent_observation: "در گام قبلی نمونه‌ای ثبت نشده است",
 };
-function FoundationHealth({signalIds}: {signalIds: string[]}) {
+function FoundationHealth({signalIds, graphNames}: {signalIds: string[]; graphNames: Record<string,string>}) {
   const [signals,setSignals] = useState<Record<string,Record<string,FoundationHealthItem>>>({});
   const [unavailable,setUnavailable] = useState(false);
-  const controllerRef = useRef<AbortController | null>(null);
-  const seqRef = useRef(0);
-  const refresh = useCallback(() => {
-    const ticket=++seqRef.current;
-    fetchJson<Record<string,Record<string,FoundationHealthItem>>>("/api/ai/foundation?summary=1&sid=*",controllerRef.current?.signal)
-      .then(data=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setSignals(data); setUnavailable(false);} })
-      .catch(()=>{ if(ticket===seqRef.current && !controllerRef.current?.signal.aborted) {setUnavailable(true); setSignals({});} });
-  }, []);
-  refresh();
   useEffect(()=>{
-    controllerRef.current = new AbortController();
-    const id = window.setInterval(() => {
-      if (document.visibilityState === "visible") refresh();
-    }, 20000);
-    return ()=>{ controllerRef.current?.abort(); controllerRef.current = null; window.clearInterval(id); };
+    const controller = new AbortController();
+    const {signal} = controller;
+    let busy = false;
+    const refresh = async () => {
+      if (document.hidden || busy || signal.aborted) return;
+      busy = true;
+      try {
+        const data = await fetchJson<typeof signals>("/api/ai/foundation?summary=1&sid=*", signal);
+        if (!signal.aborted) { setSignals(data); setUnavailable(false); }
+      } catch {
+        if (!signal.aborted) { setUnavailable(true); setSignals({}); }
+      } finally { busy = false; }
+    };
+    void refresh();
+    const id = window.setInterval(refresh, 20000);
+    document.addEventListener("visibilitychange", refresh);
+    return ()=>{ controller.abort(); window.clearInterval(id); document.removeEventListener("visibilitychange", refresh); };
   },[]);
   return <section className="ai-operations-card" aria-label="Foundation worker">
     <strong>FOUNDATION · LIVE</strong>
@@ -1008,8 +1038,16 @@ function FoundationHealth({signalIds}: {signalIds: string[]}) {
     {signalIds.flatMap(signal=>Object.keys(signals[signal] ?? {}).map(model=>{
       const info=signals[signal]?.[model];
       return <div key={signal+model} style={{borderInlineStart:"3px solid "+(model==="toto"?"#e44e96":"#16a34a"),paddingInline:9,overflowWrap:"anywhere"}}>
-        <strong>{signal.replace(/^SHAD_RUBIKA_/,"")} · {model.toUpperCase()}</strong>
+        <strong>{graphNames[signal] || info?.graph_name || signal} · {model.toUpperCase()}</strong>
         <div>{info?.status ?? (signals[signal]?"API unavailable":"Checking…")}</div>
+        {info?.sampling && <div dir="rtl">
+          <div>{info.observed_bins} بازهٔ دارای مشاهده از {info.context_bins} بازهٔ ورودی</div>
+          <div>{info.checkpoint==="base" || info.info?.selected==="base" ? "مدل پایه" :
+            info.info?.selected==="trained" ? "نسخهٔ آموزش‌دیدهٔ جدید" : "نسخهٔ قبلی حفظ شد"}</div>
+          {!info.training_windows_available && <small>در انتظار دادهٔ کافی برای آموزش و اعتبارسنجی</small>}
+          {info.info?.validation_targets_by_step && <small>تعداد اهداف واقعی اعتبارسنجی از گام ۱ تا ۱۰:{" "}
+            <bdi dir="ltr">{info.info.validation_targets_by_step.join(" · ")}</bdi></small>}
+        </div>}
         {info?.error && <div className="ai-operations-issues" dir="auto">{info.error_stage} · {info.error}</div>}
         {info?.last_gap && <small dir="rtl">آخرین وقفه در این اجرا: {info.last_gap.slots} گام · {new Date(info.last_gap.first_missing_ms).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"})}
           {" · "}{gapReasons[info.last_gap.reason] ?? info.last_gap.reason}
@@ -1024,8 +1062,11 @@ function FoundationHealth({signalIds}: {signalIds: string[]}) {
   </section>;
 }
 
-function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }: {
-  signalIds: string[]; status: AIStatus | null; onRefresh: () => Promise<void>; eventTime:boolean; setEventTime:(v:boolean)=>void
+type SeriesMeta = { graph_name?: string | null; semantic?: string | null; unit?: string | null };
+
+function AIModelCenter({ signalIds, status, graphNames, seriesMeta, onRefresh, eventTime, setEventTime }: {
+  signalIds: string[]; status: AIStatus | null; graphNames: Record<string,string>;
+  seriesMeta: Record<string, SeriesMeta>; onRefresh: () => Promise<void>; eventTime:boolean; setEventTime:(v:boolean)=>void
 }) {
   const [days, setDays] = useState("100");
   const [paired,setPaired]=useState(false);
@@ -1051,7 +1092,13 @@ function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }
   const liveHealth = status?.live_health || {};
   const liveSignals = liveHealth?.signals || {};
   const healthIssues: string[] = Array.isArray(liveHealth?.problems) ? liveHealth.problems.filter(issue=>!Object.keys(liveSignals).some(sid=>!signalIds.includes(sid) && issue.startsWith(`${sid}:`))) : [];
-  const signalName = (sid:string) => sid.replace(/^SHAD_RUBIKA_/, "");
+  const signalName = (sid:string) => graphNames[sid] || sid;
+  const isTrafficSeries = (sid:string) => {
+    const meta = seriesMeta[sid];
+    if (meta?.semantic) return String(meta.semantic).toLowerCase().includes("traffic");
+    if (meta?.unit === "bps") return true;
+    return /traffic|bandwidth/i.test(signalName(sid));
+  };
   const episodes=status?.dual_worker?.episodes??{};
   const signalEvidence = signalIds.map(sid=>({sid,signal:liveSignals[sid]??{}}));
   const treeEvidence = signalIds.flatMap(sid=>Object.keys(liveSignals[sid]?.models??{}).map(model=>({
@@ -1141,7 +1188,7 @@ function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }
         {signalIds.map(sid=>{
           const item=episodes[sid], point=item?.latest, state=workerSeries[sid];
           const guard=state?.live_behavior?.guard;
-          const traffic=sid !== "SHAD_RUBIKA_SESSIONS";
+          const traffic=isTrafficSeries(sid);
           return <div key={sid}>
             <ModelEvidence title={`${signalName(sid)} · ${formatIranTime(point?.t)} · ${item?.observed_slots??0} مشاهده`}
               bands={point?.bands} value={point?.value} scores={(paired?item?.day?.paired:item?.day?.models)??{}}
@@ -1204,7 +1251,7 @@ function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }
           })}
         </div>
       </section>
-      <FoundationHealth signalIds={signalIds} />
+      <FoundationHealth signalIds={signalIds} graphNames={graphNames} />
       <div className="ai-operations-grid" aria-label="Live AI operations and total performance">
         <article className="ai-operations-card" aria-label="Live AI system health">
           <div className="ai-operations-heading"><strong>SHARED WORKER HEALTH</strong><span className={`ai-health-indicator ai-health-${String(liveHealth.overall || "waiting")}`}>{String(liveHealth.overall || "NO STATUS").replace(/_/g, " ").toUpperCase()}</span></div>
@@ -1442,6 +1489,11 @@ function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }
                 {meta.decision && <div><span>Batch decision / fresh validation targets</span><b>{meta.decision} · {meta.promotion_comparison?.fresh_targets ?? "—"}
                   {meta.promotion_comparison?.reason==="insufficient_fresh_targets" && " / 60 · awaiting more data"}</b></div>}
                 <div><span>Offline holdout pinball</span><b>{offlineMetric(sid, model)}</b></div>
+                {meta.calibration_scope && <div><span>WAN calibration · eligible targets</span>
+                  <b>{meta.calibration_scope.replaceAll("_"," ")} · {meta.metrics?.calibration_eligible_n ?? "—"}</b></div>}
+                {Object.entries(meta.holdout_by_horizon_steps ?? {}).map(([step, score]) =>
+                  <div key={step}><span>Holdout · {Number(step)*2} min · n={score.n} · WAPE / persistence</span>
+                    <b>{percentOrDash(score.wape_pct)} / {percentOrDash(score.persistence_wape_pct)} · C80 {percentOrDash(score.coverage_80*100)}</b></div>)}
                 <div><span>Validation selection pinball</span><b>{Number.isFinite(Number(meta.selection_mean_pinball_loss)) ? Number(meta.selection_mean_pinball_loss).toFixed(5) : "—"}</b></div>
                 <div><span>Live 7-day pinball / WAPE</span><b>{`${liveMetric(sid, model)} / ${livePercent(sid, model, "wape_pct")}`}</b></div>
                 <div><span>Training cutoff</span><b>{formatIranTime(meta.training_cutoff_timestamp_ms)}</b></div>
@@ -1474,10 +1526,9 @@ function AIModelCenter({ signalIds, status, onRefresh, eventTime, setEventTime }
   );
 }
 
-export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardType: "dcn" | "mci-wan" | "keyhan-users" | "shad-rubika" | "network-wan"; wanSeries?:string }) {
+export function SourceDashboardPage({ dashboardType, wanSeries, wanSeriesId }: { dashboardType: "dcn" | "mci-wan" | "keyhan-users" | "shad-rubika" | "network-wan"; wanSeries?:string; wanSeriesId?:string }) {
   const wan = dashboardType === "network-wan";
   const monitored = wan || dashboardType === "shad-rubika";
-  const signalIds = useMemo(()=>wan ? (wanSeries ? [wanSeries] : []) : shadSignals,[wan,wanSeries]);
   const source = wan ? "network-wan" : "shad-rubika";
   const [data, setData] = useState<DcnPayload | null>(null);
   const dataRef = useRef<DcnPayload | null>(null);
@@ -1493,6 +1544,44 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
   const [aiStatusError, setAiStatusError] = useState("");
+  const graphNames = useMemo(() => {
+    const names: Record<string, string> = {};
+    for (const [sid, name] of Object.entries(aiStatus?.graph_names || {})) {
+      if (name) names[sid] = String(name);
+    }
+    for (const panel of data?.panels || []) {
+      for (const item of panel.series || []) {
+        const sid = item.series_id ? String(item.series_id) : "";
+        if (sid && item.graph_name) names[sid] = String(item.graph_name);
+      }
+    }
+    for (const [sid, name] of Object.entries(data?.graph_names || {})) {
+      if (name) names[sid] = String(name);
+    }
+    return names;
+  }, [aiStatus, data]);
+  const seriesMeta = useMemo(() => {
+    const meta: Record<string, SeriesMeta> = {};
+    for (const panel of data?.panels || []) {
+      for (const item of panel.series || []) {
+        const sid = item.series_id ? String(item.series_id) : "";
+        if (sid) meta[sid] = { graph_name: item.graph_name, semantic: item.semantic, unit: item.unit };
+      }
+    }
+    return meta;
+  }, [data]);
+  const signalIds = useMemo(() => {
+    // Must stay referentially stable across data refreshes: refresh() and the
+    // load effect depend on this list, and a new array per data response would
+    // create an immediate fetch loop.
+    if (!wan) return shadSignals;
+    if (wanSeriesId) return [wanSeriesId];
+    return wanSeries ? [wanSeries] : [];
+  }, [wan, wanSeriesId, wanSeries]);
+  const monitoredGraphNames = useMemo(
+    () => [...new Set(signalIds.map((sid) => graphNames[sid] || sid).filter(Boolean))],
+    [signalIds, graphNames],
+  );
   const requestSequence = useRef(0);
   const refreshInFlight = useRef(false);
   const refreshPending = useRef(false);
@@ -1594,7 +1683,7 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
       if (active) setHistoryOverviewError(errorMessage(reason));
     });
     return () => { active = false; };
-  }, [dashboardType,source,wanSeries]);
+  }, [monitored,source,wanSeries]);
   const refresh = useCallback(async (options: { includeShadow?: boolean } = {}) => {
     const includeShadow = options.includeShadow !== false;
     // Coalesce overlapping refreshes. If an explicit refresh is queued behind
@@ -1647,7 +1736,8 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
       if (includeShadow) formulaV3ItemsRef.current = {};
       if (Object.keys(seriesTimestamps).length) {
         if (includeShadow) {
-          const shadowEntries = Object.entries(seriesTimestamps).filter(([id]) => signalIds.includes(id));
+          const shadowEntries = Object.entries(seriesTimestamps)
+            .filter(([id]) => signalIds.includes(id) || isMonitoredSeries(id));
           if (shadowEntries.length) {
             try {
               const shadowResult = await fetchFormulaV3ShadowCurves(Object.fromEntries(shadowEntries));
@@ -1769,7 +1859,7 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
       series.status === "source_unavailable" &&
       /PermissionError|access is denied|sharing violation|unable to open database file/i.test(String(series.reason || ""))
     ));
-  }, [dashboardType, data?.panels]);
+  }, [monitored, data?.panels]);
 
   useEffect(() => {
     if (!hasTransientV4ReadIssue) return;
@@ -1783,32 +1873,37 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
 
   useEffect(() => {
     if (!monitored) return;
-    let active = true;
+    const controller = new AbortController();
+    let busy = false;
     const loadAiStatus = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
       try {
-        const result = await fetchAiStatus();
-        if (active) {
+        const result = await fetchAiStatus(controller.signal);
+        if (!controller.signal.aborted) {
           setAiStatus(result);
           setAiStatusError("");
         }
       } catch (reason) {
-        if (active) setAiStatusError(errorMessage(reason));
-      }
+        if (!controller.signal.aborted) setAiStatusError(errorMessage(reason));
+      } finally { busy = false; }
     };
     void loadAiStatus();
     const aiStatusInterval = window.setInterval(() => {
       if (document.visibilityState === "visible") loadAiStatus();
     }, 5_000);
-    return () => { active = false; window.clearInterval(aiStatusInterval); };
-  }, [dashboardType]);
+    return () => { controller.abort(); window.clearInterval(aiStatusInterval); };
+  }, [monitored]);
 
   useEffect(() => {
     if (!monitored) return;
     let active = true;
+    const controller = new AbortController();
     let inFlight = false;
     const refreshOnlyAiCurves = async () => {
       const current = dataRef.current;
-      if (!current || inFlight) return;
+      if (!current || inFlight || refreshInFlight.current || document.hidden) return;
+      const sequence = requestSequence.current;
       const seriesTimestamps: Record<string, number[]> = {};
       for (const panel of current.panels || []) {
         for (const series of panel.series || []) {
@@ -1824,8 +1919,8 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
       if (!Object.keys(seriesTimestamps).length) return;
       inFlight = true;
       try {
-        const result = await fetchAiForecastCurves(seriesTimestamps, rangeEndMs === null,eventTime);
-        if (!active) return;
+        const result = await fetchAiForecastCurves(seriesTimestamps, rangeEndMs === null,eventTime,controller.signal);
+        if (!active || sequence !== requestSequence.current) return;
         const items = result?.items || {};
         for (const [key, incoming] of Object.entries(items)) {
           const old = aiItemsRef.current[key];
@@ -1880,15 +1975,15 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
         inFlight = false;
       }
     };
-    void refreshOnlyAiCurves();
-    let aiCurvesInterval: any;
+    // Initial and historical loads already include the curves.
+    let aiCurvesInterval: number | undefined;
     if (rangeEndMs === null) {
       aiCurvesInterval = window.setInterval(() => {
         if (document.visibilityState === "visible") refreshOnlyAiCurves();
       }, 10_000);
     }
-    return () => { active = false; if (aiCurvesInterval) window.clearInterval(aiCurvesInterval); };
-  }, [dashboardType, rangeEndMs, rangeHours,eventTime]);
+    return () => { active = false; controller.abort(); window.clearInterval(aiCurvesInterval); };
+  }, [monitored, rangeEndMs, rangeHours,eventTime]);
 
   useEffect(() => {
     void refresh({ includeShadow: true });
@@ -1896,18 +1991,18 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
     // on a two-minute grid, so this detects new slots and in-place corrections
     // promptly without waiting for a full additional collection interval. The
     // Formula V3 raw-revision preflight serves cached results when unchanged.
-    let dashInterval: any;
+    let dashInterval: number | undefined;
     if (!(monitored && rangeEndMs !== null)) {
       dashInterval = window.setInterval(() => {
-        if (document.visibilityState === "visible") refresh({ includeShadow: monitored });
+        if (!document.hidden && !refreshInFlight.current) refresh({ includeShadow: monitored });
       }, 30_000);
     }
     return () => { requestSequence.current += 1; if (dashInterval) window.clearInterval(dashInterval); };
-  }, [refresh, dashboardType, rangeEndMs]);
+  }, [refresh, monitored, rangeEndMs]);
 
   const filteredPanels = useMemo(() => (data?.panels || []).filter((panel) =>
     !search.trim() || panel.title.toLowerCase().includes(search.trim().toLowerCase()) ||
-    panel.series.some((item) => [item.label, item.series_id, item.itemid].some((value) => String(value || "").toLowerCase().includes(search.trim().toLowerCase())))
+    panel.series.some((item) => [item.graph_name, item.display_name, item.label, item.series_id, item.itemid].some((value) => String(value || "").toLowerCase().includes(search.trim().toLowerCase())))
   ), [data?.panels, search]);
 
   const readySignals = data?.ready_series_count || 0;
@@ -1925,11 +2020,10 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
     const secondSlots = slots(second);
     let common = 0;
     for (const slot of firstSlots) if (secondSlots.has(slot)) common += 1;
-    const firstId = first.series_id || "";
-    const secondId = second.series_id || "";
-    const firstLabel = firstId.endsWith("_TRAFFIC") ? "Traffic" : firstId.endsWith("_SESSIONS") ? "Sessions" : firstId;
-    const secondLabel = secondId.endsWith("_TRAFFIC") ? "Traffic" : secondId.endsWith("_SESSIONS") ? "Sessions" : secondId;
+    const firstLabel = graphNameOf(first);
+    const secondLabel = graphNameOf(second);
     const result: Record<string, number> = { common };
+    if (!firstLabel || !secondLabel || firstLabel === secondLabel) return result;
     result[firstLabel] = firstSlots.size;
     result[secondLabel] = secondSlots.size;
     result[`${firstLabel}Only`] = firstSlots.size - common;
@@ -1961,10 +2055,13 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
         lastTimestamp: item.points?.length ? item.points[item.points.length - 1].timestamp_ms : null,
       };
     };
-    return Object.fromEntries(allSeries.map(item => {
+    const seen = new Set<string>();
+    return Object.fromEntries(allSeries.flatMap(item => {
       const sid = item.series_id || "";
-      const label = sid === "SHAD_RUBIKA_TRAFFIC" ? "traffic" : sid === "SHAD_RUBIKA_SESSIONS" ? "sessions" : sid;
-      return [label, summarize(sid)];
+      const graphName = graphNameOf(item) || sid;
+      if (!graphName || seen.has(graphName)) return [];
+      seen.add(graphName);
+      return [[graphName, summarize(sid)]];
     }));
   }, [data?.panels]);
 
@@ -2019,9 +2116,8 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
           </div>
           {Object.entries(shadWindowCoverage ?? {}).map(([key, info]) => {
             if (!info) return null;
-            const label = key === "traffic" ? "پهنای باند" : key === "sessions" ? "تعداد سشن" : key.charAt(0).toUpperCase() + key.slice(1);
             return <div key={key} className="shad-coverage">
-              <strong>{label}</strong>
+              <strong dir="ltr">{key}</strong>
               {info.maxGap ? <span>{info.rawPoints} نمونه با زمان اصلی · {info.nativeGaps??"—"} فاصلهٔ بیش از {info.maxGap} ثانیه</span>
                 : <span>مشاهده <bdi dir="ltr">{info.observedSlots??"—"} / {info.expectedSlots??"—"}</bdi></span>}
               <span>آمادهٔ Formula V3 <bdi dir="ltr">{info.readyPoints??"—"} / {info.requestedPoints??"—"}</bdi></span>
@@ -2036,12 +2132,12 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
           <nav className="shad-jumps" aria-label="دسترسی سریع">
             {[
               ["source-plots","نمودارهای منبع"], ["signal-analysis","تحلیل و اعتبارسنجی"],
-              ...signalIds.map(id=>[`analysis-${id}`, wan ? id : id.endsWith("_TRAFFIC") ? "ترافیک" : "سشن‌ها"]),
+              ...signalIds.map(id=>[`analysis-${graphNames[id] || id}`, graphNames[id] || id]),
               ["model-center","مرکز مدل‌ها"],
             ].map(([id,title])=><button type="button" key={id}
               disabled={id==="source-plots" ? !filteredPanels.length : id.startsWith("analysis-") &&
-                !filteredPanels.some(panel=>panel.series.some(item=>`analysis-${item.series_id}`===id &&
-                  [panel.title,item.label,item.series_id,item.itemid].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))))}
+                !filteredPanels.some(panel=>panel.series.some(item=>seriesAnchorId(item)===id &&
+                  [panel.title,item.graph_name,item.display_name,item.label,item.series_id,item.itemid].some(v=>String(v??"").toLowerCase().includes(search.trim().toLowerCase()))))}
               onClick={()=>document.getElementById(id)?.scrollIntoView({block:"start"})}>{title}</button>)}
           </nav>
         </section>}
@@ -2053,9 +2149,28 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
           {loading && data ? " · Refreshing in background" : ""}
           {hasTransientV4ReadIssue ? " · Temporary Collector V4 file-access contention · retrying automatically" : ""}
         </p>
+        {monitored && signalIds.map(sid => {
+          const state = (aiStatus?.dual_worker ?? aiStatus?.worker)?.series?.[sid];
+          const live = !error && !aiStatusError && !hasTransientV4ReadIssue &&
+            aiStatus?.live_health?.heartbeat_ok && aiStatus.live_health.worker_running && state?.status === "ready";
+          const metric = aiStatus?.dual_comparison?.metrics?.find(m=>m.series_id===sid && m.model_key===state?.active_model);
+          const coverage = metric?.coverage_80;
+          const status = error || aiStatusError || hasTransientV4ReadIssue ? "Refresh issue" :
+            live ? "Live" : state?.status === "ready" ? "Heartbeat unavailable" : state?.status || "Waiting";
+          return <section key={sid} className="signal-strip" dir="ltr" aria-label={`AI · ${graphNames[sid] || sid}`}>
+            <div><small>{wan ? "WAN · AI" : graphNames[sid] || sid}</small>
+              <b role="status"><i className={live ? "pulse-on" : ""}/>{status}</b></div>
+            <div><small>Active model</small><b>{state?.active_model || "—"}</b></div>
+            <div><small>Input guard</small><b>{state?.live_behavior?.guard?.guard_state?.replaceAll("_"," ") || "—"}</b></div>
+            <div><small>WAPE · 7D / 2 min</small><b>{metric?.wape_pct == null ? "—" : `${metric.wape_pct.toFixed(2)}%`} <em>n={metric?.n ?? "—"}</em></b></div>
+            <div><small>Coverage · target 80%</small><b>{coverage == null ? "—" : `${(coverage*100).toFixed(1)}%`}</b>
+              {coverage != null && <div className="signal-meter"><span style={{width:`${coverage*100}%`}}/></div>}</div>
+            <div><small>Paired targets · 7D</small><b>{metric?.selection_n ?? "—"} <em>min 200</em></b></div>
+          </section>;
+        })}
         <div className="dcn-summary">
-          <div className="dcn-summary-card"><span>GRAFANA PANELS</span><strong>{data?.panel_count ?? "—"}</strong><small>{wan ? wanSeries : "Shad/Rubika"} source layout</small></div>
-          <div className="dcn-summary-card"><span>UNIQUE SIGNALS</span><strong>{totalSignals || "—"}</strong><small>{wan ? wanSeries : "Traffic and Sessions"}</small></div>
+          <div className="dcn-summary-card"><span>GRAFANA PANELS</span><strong>{data?.panel_count ?? "—"}</strong><small dir="ltr">{wan ? wanSeries : (monitoredGraphNames.join(" · ") || "Configured graphs")} source layout</small></div>
+          <div className="dcn-summary-card"><span>UNIQUE SIGNALS</span><strong>{totalSignals || "—"}</strong><small dir="ltr">{wan ? wanSeries : (monitoredGraphNames.join(" · ") || "Configured graphs")}</small></div>
           <div className="dcn-summary-card"><span>WITH STORED DATA</span><strong>{readySignals}/{totalSignals || "—"}</strong><small>Signals with eligible telemetry</small></div>
           {monitored && (() => {
             const workerSeries = aiStatus?.dual_worker?.series || aiStatus?.worker?.series || {};
@@ -2065,7 +2180,7 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
               {signalIds.map(sid=>{
                 const state = workerSeries[sid];
                 return <div key={sid}>
-                  <strong>{wan ? sid : sid.replace(/^SHAD_RUBIKA_/, "")}: {state?.status ?? "waiting"} · {state?.active_model ?? "—"}</strong>
+                  <strong><bdi dir="ltr">{graphNames[sid] || sid}</bdi>: {state?.status ?? "waiting"} · {state?.active_model ?? "—"}</strong>
                   {metrics.filter(m=>m.series_id===sid).map(m=><small key={m.model_key}>
                     {m.model_key} · 7D Pinball {m.mean_pinball_loss == null ? "—" : Number(m.mean_pinball_loss).toFixed(5)} · n={m.n}
                   </small>)}
@@ -2075,10 +2190,10 @@ export function SourceDashboardPage({ dashboardType, wanSeries }: { dashboardTyp
           })()}
         </div>
         {monitored && (
-          <AIModelCenter signalIds={signalIds} status={aiStatus} eventTime={eventTime} setEventTime={setEventTime} onRefresh={async () => { const result = await fetchAiStatus(); setAiStatus(result); setAiStatusError(""); }} />
+          <AIModelCenter signalIds={signalIds} status={aiStatus} graphNames={graphNames} seriesMeta={seriesMeta} eventTime={eventTime} setEventTime={setEventTime} onRefresh={async () => { const result = await fetchAiStatus(); setAiStatus(result); setAiStatusError(""); }} />
         )}
         <p className="dcn-source-note">
-          Registry: {data?.registry_series_count ?? "—"} {wan ? wanSeries : "Shad/Rubika"} signals · visible panels: {filteredPanels.length}/{data?.panel_count ?? "—"} · each source signal is read once from Collector V4 Hot/Cold SQLite.
+          Registry: {data?.registry_series_count ?? "—"} <bdi dir="ltr">{wan ? wanSeries : (monitoredGraphNames.join(" · ") || "configured")}</bdi> signals · visible panels: {filteredPanels.length}/{data?.panel_count ?? "—"} · each source signal is read once from Collector V4 Hot/Cold SQLite.
         </p>
         {monitored && historyOverview && (
           <HistoryNavigator

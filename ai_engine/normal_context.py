@@ -1,6 +1,7 @@
 """Causal inputs, frozen incident references and separate delayed learning labels."""
 from collections import deque
 from dataclasses import dataclass, field
+from functools import cached_property
 from math import expm1, isfinite, log1p
 from statistics import median
 
@@ -50,6 +51,15 @@ class Context:
     # Labels can mature after the forecast. They are never feature inputs.
     labels: dict[int, tuple[int, str]] = field(default_factory=dict)
     pending: set[int] = field(default_factory=set)
+    source_times: dict[int, int] = field(default_factory=dict)
+    interruptions: tuple[int, ...] = ()
+
+    @cached_property
+    def weekly_arrays(self):
+        """Built only after build_context has finished inserting in time order."""
+        import numpy as np
+        return (np.fromiter(self.raw, dtype=np.int64, count=len(self.raw)),
+                np.fromiter(self.raw.values(), dtype=np.float64, count=len(self.raw)))
 
     def decision(self, t):
         return self.decisions.get(t, NORMAL)
@@ -270,8 +280,13 @@ def _advance(ctx, shock, t, x):
                     support=shock.support_mask.bit_count(), local_reference=local), live, shock
 
 
-def build_context(times, values, *, breaks=None):
+def build_context(times, values, *, breaks=None, observations=None):
     ctx = Context()
+    if breaks is not None:
+        ctx.interruptions = tuple(sorted(breaks))
+        if observations is not None:
+            ctx.source_times = {int(r["timestamp_ms"]): int(r.get("source_timestamp_ms", r["timestamp_ms"]))
+                                for r in observations}
     history = deque(maxlen=30)
     shock = previous = None
     for stamp, value in zip(times, values, strict=True):

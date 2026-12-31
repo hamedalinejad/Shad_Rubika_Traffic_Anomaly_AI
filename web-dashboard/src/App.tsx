@@ -1,19 +1,29 @@
-import { lazy, Suspense, useEffect, useState } from "react";
-import { Activity, Gauge, Waves, BrainCircuit, Sparkles, Database } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Menu, ArrowRight, X } from "lucide-react";
+import { Activity, Gauge, Waves, BrainCircuit, Sparkles, Database, FileText, Bot } from "lucide-react";
 import { postShutdown } from "./api/client";
 
 import "./App.css";
 import { NetworkMonitor } from "./NetworkMonitor";
+const Sentra = lazy(() => import("./Sentra"));
 
 const ShadRubikaDashboardPage = lazy(async () => ({ default: (await import("./ShadRubikaDashboardPage")).ShadRubikaDashboardPage }));
 const NetworkWanDashboardPage = lazy(async () => ({ default: (await import("./NetworkWanDashboardPage")).NetworkWanDashboardPage }));
 const HistorySyncPage = lazy(async () => ({ default: (await import("./HistorySyncPage")).HistorySyncPage }));
+const SystemLogsPage = lazy(async () => ({ default: (await import("./SystemLogsPage")).SystemLogsPage }));
 
 export default function App() {
-  const [activePage, setActivePage] = useState<"monitor" | "dashboard" | "network-wan" | "history">("monitor");
+  const [activePage, setActivePage] = useState<"monitor" | "dashboard" | "network-wan" | "history" | "logs" | "sentra">("monitor");
   const [shutdownPending, setShutdownPending] = useState(false);
   const [shutdownMessage, setShutdownMessage] = useState("");
-  useEffect(() => { document.title = "Shad / Rubika Intelligence"; }, []);
+  const menu = useRef<HTMLDialogElement>(null);
+  const previous = useRef<typeof activePage>("monitor");
+  const navigate = (next: typeof activePage) => {
+    if (next === "sentra" && activePage !== next) previous.current = activePage;
+    menu.current?.close();
+    setActivePage(next);
+  };
+  useEffect(() => { document.title = activePage === "sentra" ? "SENTRA · TrafficWatch" : "Shad / Rubika Intelligence"; }, [activePage]);
   const requestShutdown = async () => {
     if (shutdownPending || !window.confirm("Stop the Shad/Rubika Collector V4, AI worker and dashboard?")) return;
     setShutdownPending(true);
@@ -26,9 +36,8 @@ export default function App() {
       setShutdownMessage(reason instanceof Error ? reason.message : "Shutdown request failed.");
     }
   };
-  if (activePage === "monitor") return <NetworkMonitor navigate={setActivePage} />;
-  return (
-    <div className="app-shell phase-d-shell">
+  if (activePage === "monitor") return <NetworkMonitor navigate={navigate} />;
+  const sidebar = (
       <aside className="sidebar">
         <div className="sidebar-brand">
           <div className="brand-mark"><Activity size={22} strokeWidth={2.4} /></div>
@@ -55,6 +64,16 @@ export default function App() {
             <span className="nav-copy"><strong>History Sync</strong><small>Gap recovery · CSV · Hot / Cold</small></span>
             <span className="nav-index">02</span>
           </button>
+          <button type="button" className={"nav-item" + (activePage === "logs" ? " active" : "")} aria-current={activePage === "logs" ? "page" : undefined} onClick={() => setActivePage("logs")}>
+            <span className="nav-icon"><FileText size={18} strokeWidth={1.9} /></span>
+            <span className="nav-copy"><strong>System Logs</strong><small>Central + per-graph logs &amp; monitoring</small></span>
+            <span className="nav-index">04</span>
+          </button>
+          <button type="button" className={"nav-item sentra-link" + (activePage === "sentra" ? " active" : "")} aria-current={activePage === "sentra" ? "page" : undefined} onClick={() => navigate("sentra")}>
+            <span className="nav-icon"><Bot size={19}/></span>
+            <span className="nav-copy"><strong>SENTRA</strong><small>ربات هوشمند پایش دیتاسنتر</small></span>
+            <span className="nav-index">05</span>
+          </button>
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-system-card">
@@ -64,15 +83,33 @@ export default function App() {
         </div>
         <div className="sidebar-foot"><span>TRAFFICWATCH</span><span>COLLECTOR V4 · AI ENGINE</span></div>
       </aside>
+  );
+  const standalone = activePage === "sentra";
+  return (
+    <div className={`app-shell phase-d-shell${standalone ? " sentra-shell" : ""}`}>
+      {standalone ? <dialog ref={menu} className="sentra-drawer" aria-label="منوی داشبورد"
+        onClick={event=>{if(event.target===event.currentTarget) menu.current?.close();}}>
+        <button className="sentra-close" onClick={()=>menu.current?.close()} aria-label="بستن منو"><X size={18}/></button>
+        {sidebar}
+      </dialog> : sidebar}
       <main className="main-panel">
-        <header className="topbar">
-          <div className="breadcrumb"><span>NETWORK INTELLIGENCE</span><span className="breadcrumb-separator">/</span><strong>{activePage === "history" ? "HISTORY SYNC" : activePage === "network-wan" ? "Network WAN" : "SHAD / RUBIKA"}</strong></div>
+        {standalone ? <header className="topbar sentra-toolbar" dir="rtl">
+          <button onClick={()=>navigate(previous.current)}><ArrowRight size={18}/>بازگشت</button>
+          <strong dir="ltr">
+            <svg viewBox="0 0 36 36" width="31" height="31" fill="none" aria-hidden="true">
+              <path d="M30 9 18 2 5 10v6l21 9-8 5-10-6" stroke="#1565c7" strokeWidth="3.6" strokeLinejoin="round"/>
+              <path d="m6 27 12 7 13-8v-6l-21-9 8-5 10 6" stroke="#009c98" strokeWidth="2.7" strokeLinejoin="round"/>
+            </svg>SENTRA
+          </strong>
+          <button aria-haspopup="dialog" onClick={()=>menu.current?.showModal()}><Menu size={18}/>منو</button>
+        </header> : <header className="topbar">
+          <div className="breadcrumb"><span>NETWORK INTELLIGENCE</span><span className="breadcrumb-separator">/</span><strong>{activePage === "history" ? "HISTORY SYNC" : activePage === "logs" ? "SYSTEM LOGS" : activePage === "network-wan" ? "Network WAN" : "SHAD / RUBIKA"}</strong></div>
           <div className="topbar-right">
             <span className="topbar-product"><Gauge size={15} /> COLLECTOR V4 + AI</span>
             <button type="button" className="topbar-shutdown" onClick={() => void requestShutdown()} disabled={shutdownPending} title="Stop Collector V4, AI worker and Dashboard"><span className="topbar-shutdown-icon">Ⅱ</span>{shutdownPending ? "STOPPING…" : "SHUT DOWN"}</button>
             <span className="topbar-divider" /><span className="topbar-mark">AI</span>
           </div>
-        </header>
+        </header>}
         <div className="page-content">
           {shutdownMessage && <div className="shutdown-feedback" role="status">{shutdownMessage}</div>}
           {activePage === "dashboard" && <section className="intelligence-hero intelligence-hero-immersive intelligence-page-shad-rubika-dashboard" aria-label="Shad and Rubika network intelligence overview">
@@ -92,9 +129,11 @@ export default function App() {
             <div className="page-heading-meta"><span className="meta-label">ENGINE</span><strong>V4 + AI</strong></div>
           </section>}
           <Suspense fallback={<div role="status">Loading…</div>}>
-            {activePage === "dashboard" ? <div className="page-view"><ShadRubikaDashboardPage /></div> : activePage === "network-wan" ? <div className="page-view"><NetworkWanDashboardPage /></div> : <div className="page-view"><HistorySyncPage /></div>}
+            {activePage === "sentra" ? <Sentra /> : activePage === "dashboard" ? <div className="page-view"><ShadRubikaDashboardPage /></div> : activePage === "network-wan" ? <div className="page-view"><NetworkWanDashboardPage /></div> : activePage === "logs" ? <div className="page-view"><SystemLogsPage /></div> : <div className="page-view"><HistorySyncPage /></div>}
           </Suspense>
-          <footer className="page-footer"><span>TRAFFICWATCH <i /> SHAD / RUBIKA</span><span>COLLECTOR V4 · FORMULA V3 · AI SHADOW</span></footer>
+          <footer className="page-footer"><span>TRAFFICWATCH <i /> NETWORK OPERATIONS</span>
+            <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer" dir="ltr">TradingView Lightweight Charts™ · Copyright © 2026 TradingView, Inc.</a>
+          </footer>
         </div>
       </main>
     </div>

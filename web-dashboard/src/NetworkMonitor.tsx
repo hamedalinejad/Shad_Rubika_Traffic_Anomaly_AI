@@ -20,12 +20,13 @@ type Episode = {
   count: number; peak: number; peak_t: number; kind: string; end: "open" | "gap" | "returned" | "switched";
 };
 type Feed = {
-  id: string; status: string; points: Point[]; events: Episode[]; latest: number | null; error?: string;
+  id: string; graph_name?: string; semantic?: string | null; unit?: string | null;
+  status: string; points: Point[]; events: Episode[]; latest: number | null; error?: string;
   live?:{errors?:Record<string,string>;river?:Record<string,string>;unavailable?:boolean};
   metrics: { coverage: number | null; scored: number; missing: number; outside: number; paired: number;
     wape: number | null; naive_wape: number | null; width_pct: number | null };
 };
-type Snapshot = {
+export type Snapshot = {
   now: number; due: number; start: number; end: number; step: number; lag: number; grace: number;
   historical: boolean; example: boolean; items: Feed[];
   config: { history_weeks: number; minimum_weeks: number; target_coverage: number;
@@ -42,8 +43,8 @@ const withSeconds = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tehran", 
 const dateLabel = new Intl.DateTimeFormat("fa-IR", { timeZone: "Asia/Tehran", month: "short", day: "numeric" });
 const weekday = new Intl.DateTimeFormat("fa-IR", { timeZone: "Asia/Tehran", weekday: "long", month: "long", day: "numeric" });
 const pct = (n: number | null) => n == null ? "—" : n.toFixed(2) + "%";
-const traffic = (s: Feed) => s.id.endsWith("TRAFFIC");
-const title = (s: Feed) => traffic(s) ? "پهنای باند" : "تعداد سشن";
+const traffic = (s: Feed) => s.semantic ? /traffic|bandwidth/i.test(s.semantic) : s.unit === "bps" ? true : /traffic|bandwidth/i.test(s.graph_name || s.id);
+const title = (s: Feed) => s.graph_name || (traffic(s) ? "پهنای باند" : "تعداد سشن");
 const number = (v: number | null, isTraffic: boolean, precision = 2) => {
   if (v === null) return "—";
   if (!isTraffic) return Math.round(v).toLocaleString("en-US");
@@ -64,8 +65,10 @@ function useMonitor(hours: number, end: number | null, refresh: number) {
     if (demo) return;
     const controller = new AbortController();
     let timer: number;
+    let busy = false;
     const run = async () => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || busy || document.hidden) return;
+      busy = true;
       setBusy(true);
       try {
         const result = await fetchJson<Snapshot>("/api/network-monitor?hours=" + hours + (end ? "&end_ms=" + end : ""), controller.signal);
@@ -75,14 +78,17 @@ function useMonitor(hours: number, end: number | null, refresh: number) {
       } catch (e) {
         if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
       } finally {
+        busy = false;
         if (!controller.signal.aborted) {
           setBusy(false);
-          if (!end) timer = window.setTimeout(run, document.hidden ? 45000 : 10000);
+          if (!end && !document.hidden) timer = window.setTimeout(run, 10000);
         }
       }
     };
+    const visibility = () => { clearTimeout(timer); if (!document.hidden) void run(); };
+    document.addEventListener("visibilitychange", visibility);
     void run();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
   }, [hours, end, refresh]);
   return { data: demo?.[hours] ?? data, error, busy };
 }
@@ -381,20 +387,18 @@ function EventLog({ s, focus }: { s: Snapshot; focus: (t: number) => void }) {
   </section>;
 }
 
-export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "dashboard") => void }) {
+export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "dashboard" | "sentra") => void }) {
   const [hours, setHours] = useState(12);
   const [end, setEnd] = useState<number | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
-  const [pin, setPin] = useState<number | null>(null);
+  const [requestedPin, setPin] = useState<number | null>(null);
   const [guide, setGuide] = useState(false);
   const [showBand, setShowBand] = useState(true);
   const { data: s, error, busy } = useMonitor(hours, end, refresh);
   const reset = () => { setPin(null); setHover(null); };
-  useEffect(()=>{
-    if (!s || pin==null) return;
-    if (pin<s.start || !s.items.some(item=>item.points.some(point=>point.t===pin))) setPin(null);
-  },[s,pin]);
+  const pin = useMemo(()=>s && requestedPin != null && requestedPin>=s.start &&
+    s.items.some(item=>item.points.some(point=>point.t===requestedPin)) ? requestedPin : null,[s,requestedPin]);
   const inspect: Inspect = { focus: pin ?? hover, locked: pin !== null, onHover: setHover, onPin: (t) => {setHover(null); setPin(t);} };
   const move = (direction: number) => {
     if (!s) return;
@@ -410,6 +414,7 @@ export function NetworkMonitor({ navigate }: { navigate: (page: "history" | "das
         <div className="nm-brand" dir="ltr"><Activity strokeWidth={2.6} size={24}/><span>TRAFFIC<b>WATCH</b></span></div>
         <strong><Radio size={17}/> پایش شبکه</strong>
         {!demo && <>
+          <button className="nm-sentra" onClick={() => navigate("sentra")} title="سنترا · ربات هوشمند پایش دیتاسنتر"><BrainCircuit size={17}/> SENTRA</button>
           <button onClick={() => navigate("dashboard")}><BrainCircuit size={17}/> تحلیل مدل‌ها</button>
           <button onClick={() => navigate("history")}><Database size={16}/> بازیابی داده</button>
         </>}

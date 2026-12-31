@@ -24,6 +24,7 @@ import pandas as pd
 
 from collector_v4.storage import GraphStore
 from sqlite_support import connect_sqlite
+from graph_identity import graph_name_for, safe_graph_name
 
 from collector_v4.grid import STEP_MS as GRID_MS, PHASE_MS as GRID_PHASE_MS, model_slot
 
@@ -157,6 +158,7 @@ def load_v4_registry(project_root: Path = ROOT) -> dict[str, dict[str, Any]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     graphs = payload.get("graphs") or []
     result = {}
+    seen_names = set()
     for graph in graphs:
         if not isinstance(graph, dict):
             continue
@@ -165,7 +167,11 @@ def load_v4_registry(project_root: Path = ROOT) -> dict[str, dict[str, Any]]:
         if graph_id and series_id:
             if series_id in result:
                 raise ValueError(f"Duplicate Formula V4 series_id: {series_id}")
-            result[series_id] = dict(graph)
+            name = graph_name_for(graph)
+            if safe_graph_name(name) is None or name.casefold() in seen_names:
+                raise ValueError(f"Duplicate or invalid Formula V4 graph_name: {name}")
+            seen_names.add(name.casefold())
+            result[series_id] = dict(graph, graph_name=name)
             for key in ("expected_source_lag_seconds", "arrival_grace_seconds"):
                 if key in payload:
                     result[series_id].setdefault(key, payload[key])
@@ -630,6 +636,7 @@ def create_graph_snapshot(
     manifest = {
         "schema_version": 1,
         "artifact_type": "collector_v4_read_only_snapshot",
+        "graph_name": graph_name_for(graph),
         **audit,
         "database_paths": {
             "hot": str(store.hot_path.resolve()),

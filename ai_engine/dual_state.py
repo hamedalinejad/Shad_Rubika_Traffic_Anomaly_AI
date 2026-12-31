@@ -263,6 +263,9 @@ class DualStateStore:
                      include_future: bool = True, future_limit: int = 10,
                      freshness_ms: int = 10 * 60_000) -> list[dict[str, Any]]:
         """Return causal walk-forward/holdout/live history plus fresh rolling forecasts."""
+        # Sparse feeds may settle an issued longer horizon before another
+        # origin is available. Keep calibration and scoring one-step only.
+        max_steps = 10 if config.profile(series_id).max_sample_gap_seconds else 1
         with self.connect() as conn:
             replay_rows = conn.execute("""SELECT * FROM candidate_replay
                 WHERE series_id=? AND model_key=? AND model_version=?
@@ -274,9 +277,13 @@ class DualStateStore:
                 (series_id, model_key, int(model_version), int(start_ms), int(end_ms))).fetchall()
             settled_rows = conn.execute("""SELECT * FROM candidate_forecasts
                 WHERE series_id=? AND model_key=? AND model_version=? AND actual IS NOT NULL
-                  AND target_timestamp_ms-forecast_origin_ms=?
+                  AND (target_timestamp_ms-forecast_origin_ms=? OR
+                       (issued_ms IS NOT NULL AND receipt_status IS NULL
+                        AND target_timestamp_ms-forecast_origin_ms BETWEEN ? AND ?
+                        AND (target_timestamp_ms-forecast_origin_ms) % ? = 0))
                   AND target_timestamp_ms BETWEEN ? AND ? ORDER BY target_timestamp_ms""",
-                (series_id, model_key, int(model_version), STEP_MS, int(start_ms), int(end_ms))).fetchall()
+                (series_id, model_key, int(model_version), STEP_MS, 2*STEP_MS, max_steps*STEP_MS,
+                 STEP_MS, int(start_ms), int(end_ms))).fetchall()
             future_rows = []
             if include_future:
                 future_rows = conn.execute("""SELECT * FROM candidate_forecasts
@@ -712,6 +719,7 @@ class DualStateStore:
                 params.append(int(model_version))
             rows = conn.execute(sql + " ORDER BY series_id,model_key,target_timestamp_ms", params).fetchall()
         groups: dict[str, dict[str, Any]] = {}
+        selection_rows: dict[str, dict[int, dict[str, float]]] = {}
         for row in rows:
             key = f"{row['series_id']}:{row['model_key']}"
             g = groups.setdefault(key, {"series_id": row["series_id"], "model_key": row["model_key"], "n": 0,
@@ -740,15 +748,41 @@ class DualStateStore:
             g["within10"] += int(relative_error <= 0.10)
             g["last_settled_at_ms"] = max(g["last_settled_at_ms"], int(row["settled_at_ms"] or 0))
             g["last_target_timestamp_ms"] = max(g["last_target_timestamp_ms"], int(row["target_timestamp_ms"]))
+            row_pinball = 0.0
             for q, col in ((0.10,"q10_log"),(0.25,"q25_log"),(0.50,"q50_log"),(0.75,"q75_log"),(0.90,"q90_log")):
                 e = actual - float(row[col])
-                g["pinball_sum"] += max(q * e, (q - 1) * e)
+                row_pinball += max(q * e, (q - 1) * e)
+            g["pinball_sum"] += row_pinball
+            # Selection must not be driven by guarded/impulse rows or samples
+            # whose River update was intentionally withheld. Keep these fields
+            # separate so the published live error metrics above retain their
+            # established semantics.
+            if not row["impulse_excluded"] and row["river_updated"]:
+                selection_rows.setdefault(row["series_id"], {}).setdefault(
+                    int(row["target_timestamp_ms"]), {}
+                )[row["model_key"]] = row_pinball
             g["covered50"] += int(float(row["lower_50_log"]) <= actual <= float(row["upper_50_log"]))
             g["covered80"] += int(float(row["lower_80_log"]) <= actual <= float(row["upper_80_log"]))
             g["width50"] += float(row["upper_50_log"]) - float(row["lower_50_log"])
             g["width80"] += float(row["upper_80_log"]) - float(row["lower_80_log"])
             g["river_updates"] += int(row["river_updated"] and not row["impulse_excluded"])
             g["impulse_excluded"] += int(row["impulse_excluded"])
+        selection_groups: dict[str, dict[str, Any]] = {}
+        for series_id, by_target in selection_rows.items():
+            try:
+                required = config.profile(series_id).tree_models
+            except KeyError:
+                continue
+            totals = {model_key: 0.0 for model_key in required}
+            paired = 0
+            latest = None
+            for target, values in by_target.items():
+                if all(model_key in values for model_key in required):
+                    paired += 1
+                    for model_key in required:
+                        totals[model_key] += values[model_key]
+                    latest = target if latest is None else max(latest, target)
+            selection_groups[series_id] = {"n": paired, "totals": totals, "last": latest}
         for g in groups.values():
             n = max(1, g["n"])
             g["mae_log1p"] = g.pop("abs_error") / n
@@ -768,6 +802,16 @@ class DualStateStore:
             g["success_rate_10pct"] = g.pop("within10") / n * 100
             g["last_settled_at_ms"] = g["last_settled_at_ms"] or None
             g["last_target_timestamp_ms"] = g["last_target_timestamp_ms"] or None
+            selected = selection_groups.get(g["series_id"])
+            if selected and g["model_key"] not in selected["totals"]:
+                selected = None
+            paired_n = int(selected["n"]) if selected else 0
+            g["selection_n"] = paired_n
+            g["selection_mean_pinball_loss"] = (
+                selected["totals"][g["model_key"]] / (paired_n * 5)
+                if selected and paired_n else None
+            )
+            g["selection_last_target_timestamp_ms"] = selected["last"] if selected else None
         return {"window_days": window_days, "generated_at_ms": int(time.time()*1000),
                 "candidate_state": states, "metrics": list(groups.values()),
-                "metric_policy": "settled live forecasts only; per-point absolute error, WAPE, bias, 5%/10% tolerance hit rates and empirical interval coverage; holdout replay excluded"}
+                "metric_policy": "settled live forecasts only; per-point absolute error, WAPE, bias, 5%/10% tolerance hit rates and empirical interval coverage; holdout replay excluded; selection_* fields use only paired settled non-impulse processed one-step targets"}

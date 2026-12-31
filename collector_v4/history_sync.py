@@ -23,6 +23,8 @@ from typing import Any, Callable
 from collector_v4 import collector
 from collector_v4.baseline_source import EXCLUDED_QUALITY, _numeric_equal
 from collector_v4.storage import GraphStore, ROOT, write_json_atomic
+from graph_identity import graph_name_for
+from system_log import log_event
 
 from collector_v4.grid import (STEP_MS, PHASE_MS, TOLERANCE_MS, DAY_MS, LAG_SECONDS,
                                canonical_slot, due_slot, interval_end, model_slot)
@@ -158,9 +160,12 @@ def preview_history(
     if int(offset) < 0 or not 1 <= int(limit) <= 500:
         raise ValueError("Invalid gap pagination")
     cfg = collector.load_registry()
-    graph = next((g for g in cfg["graphs"] if g["graph_id"] == graph_id), None)
+    graph = next((g for g in cfg["graphs"]
+                  if g["graph_id"] == graph_id or graph_name_for(g) == graph_id
+                  or g.get("series_id") == graph_id), None)
     if graph is None:
         raise ValueError("Unknown registered query")
+    graph_id = graph["graph_id"]
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     start, end = window_for_days(now, int(days),
                                  int(cfg.get("expected_source_lag_seconds", LAG_SECONDS))
@@ -176,6 +181,7 @@ def preview_history(
     return {
         "ok": True,
         "read_only": True,
+        "graph_name": graph_name_for(graph),
         "graph_id": graph_id,
         "series_id": graph["series_id"],
         "display_name": graph.get("display_name", graph_id),
@@ -301,9 +307,12 @@ def sync_history(
     if not 1 <= int(days) <= MAX_DAYS:
         raise ValueError("days must be 1..365")
     cfg = collector.load_registry()
-    graph = next((g for g in cfg["graphs"] if g["graph_id"] == graph_id), None)
+    graph = next((g for g in cfg["graphs"]
+                  if g["graph_id"] == graph_id or graph_name_for(g) == graph_id
+                  or g.get("series_id") == graph_id), None)
     if graph is None:
         raise ValueError("Unknown registered query")
+    graph_id = graph["graph_id"]
     if mode == "csv" and csv_content is None:
         raise ValueError("CSV bytes required")
     now = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -440,6 +449,7 @@ def sync_history(
         "status": "partial" if outstanding or failed_ranges or counters["conflicts"] or ambiguous else "completed",
         "max_sample_gap_seconds": graph.get("max_sample_gap_seconds"),
         "conflicts": counters["conflicts"],
+        "graph_name": graph_name_for(graph),
         "graph_id": graph_id, "series_id": graph["series_id"], "days": int(days),
         "source": mode, "window_from_ms": start, "window_to_ms": end,
         "expected_slots": len(expected_slots(start, end)),
@@ -455,6 +465,21 @@ def sync_history(
     }
     _progress(progress_file, **result, phase="complete", percent=100,
               message="History sync complete" if result["status"] == "completed" else "History sync partial")
+    if graph.get("graph_name"):
+        try:
+            log_event(
+                "history_sync", graph_name=graph["graph_name"], graph_id=graph_id,
+                series_id=graph.get("series_id"), source="collector_v4_history_sync",
+                level="info" if result["status"] == "completed" else "warning",
+                message=f"history sync {result['status']}",
+                status=result["status"], mode=mode, days=int(days),
+                inserted_raw_points=result["inserted_raw_points"],
+                missing_after=result["missing_after"], failed_requests=result["failed_requests"],
+                conflicts=result["conflicts"], moved_to_cold=result["moved_to_cold"],
+                root=str(root),
+            )
+        except Exception:
+            pass
     return result
 
 

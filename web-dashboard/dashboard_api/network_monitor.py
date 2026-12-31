@@ -20,6 +20,7 @@ from ai_engine.band_evidence import revision
 from collector_v4.grid import canonical_rows_by_time, is_current, timing
 from ai_engine.durable import read_head
 from ai_engine.graph_config import config as graph_config
+from graph_identity import graph_name_for
 
 _CACHE: OrderedDict = OrderedDict()
 _LOCKS = {sid: Lock() for sid in SERIES}
@@ -158,19 +159,23 @@ def monitor(hours=12, end_ms=None, *, root: Path = ROOT, now_ms=None, example=Fa
     pending = not historical and now <= due + (lag + grace) * 1000
     items = []
     for sid in SERIES:
+        graph = registry.get(sid) or {}
+        identity = {"graph_name": graph_name_for(graph) if graph else sid,
+                    "semantic": graph.get("semantic"), "unit": graph.get("unit")}
         try:
             graph_end = end
             if example:
                 points = analyse(generate(sid), end, cfg, forecast=not historical)
                 data = points, episodes(points), end, {}
             else:
-                graph_lag, graph_grace = timing(registry[sid])
+                graph_lag, graph_grace = timing(graph)
                 graph_end = end if historical else due_slot(now, graph_lag)
                 pending = not historical and now <= graph_end + (graph_lag + graph_grace)*1000
-                data = _calculate(sid, registry[sid], root, graph_end, cfg, now, pending, historical)
+                data = _calculate(sid, graph, root, graph_end, cfg, now, pending, historical)
             points, events, latest, excluded = data
             first = max(graph_end, latest or graph_end) - hours * 3_600_000 + STEP_MS
             item = present(sid, points, events, latest, first, graph_end, pending, excluded)
+            item.update(identity)
             if not historical and not example:
                 try:
                     item["live"] = _live_status(root, sid, now, latest, graph_lag, graph_grace)
@@ -180,7 +185,7 @@ def monitor(hours=12, end_ms=None, *, root: Path = ROOT, now_ms=None, example=Fa
         except Exception as exc:
             # Isolate unexpected DB/driver failures per signal.
             items.append(dict(present(sid, [], [], None, start, end, False),
-                              error=f"{type(exc).__name__}: {exc}"))
+                              error=f"{type(exc).__name__}: {exc}", **identity))
     return dict(now=now, due=due, start=start, end=end, lag=lag, grace=grace,
                 step=STEP_MS, historical=historical, config=asdict(cfg), items=items,
                 example=example)

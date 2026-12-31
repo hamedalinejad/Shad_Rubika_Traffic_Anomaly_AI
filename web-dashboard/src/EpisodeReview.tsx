@@ -129,7 +129,8 @@ export function useReviewLayers(){
 
 export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chartRef:RefObject<IChartApi|null>,sid:string|null,unit:string|undefined,
     bundle:ReturnType<typeof useEpisodeData>,showObserved:boolean,eventFocus:boolean,selected:number|undefined,
-    format:(value:number,unit?:string)=>string,zoom:(from:number,to:number)=>void) {
+    format:(value:number,unit?:string)=>string,zoom:(from:number,to:number)=>void,
+    timing?:{slots:Map<number,number>;gap:(a:number,b:number)=>boolean}) {
   const {start,end,rows,index,report,historical}=bundle;
   const {model,setModel,weekly,setWeekly,bands,setBands,centers,setCenters,marks,setMarks,raw,setRaw}=layers;
   const [paired,setPaired] = useState(false);
@@ -166,6 +167,8 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
     }));
     lines.current=layers;
     return ()=>{
+      // The parent may already have disposed this chart during unmount.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
       if (chartRef.current===chart) layers.forEach(l=>chart.removeSeries(l));
       lines.current=[];
     };
@@ -178,8 +181,9 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
       const data:{time:UTCTimestamp;value:number;color?:string}[]=[];
       let priorSource:string|undefined;
       const append=(t:number,value:number,color?:string,source?:string)=>{
+        t=timing?.slots.get(t) ?? t;
         const before=data.at(-1);
-        if ((edge || i<2) && before && (time(t)-before.time!==120 || source!==priorSource)) before.color="transparent";
+        if ((edge || i<2) && before && ((timing ? timing.gap(before.time*1000,t) : time(t)-before.time!==120) || source!==priorSource)) before.color="transparent";
         priorSource=source;
         data.push({time:time(t),value,...(color ? {color} : {})});
       };
@@ -207,7 +211,7 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
       line.setData(data);
       line.applyOptions({visible});
     });
-  },[sid,unit,rows,weekly,bands,centers,marks,raw,showObserved,eventFocus,model,pending,end,format]);
+  },[sid,unit,rows,weekly,bands,centers,marks,raw,showObserved,eventFocus,model,pending,end,format,timing]);
   if (!sid) return null;
   const focus=selected ? index.get(selected) : last;
   const atNext=selected===end+120000 && !!pending;
@@ -292,7 +296,7 @@ export function useEpisodeReview(layers:ReturnType<typeof useReviewLayers>,chart
         <span>{(chosen.n??0)<360?"کالیبراسیون اولیه":"نمونه‌های کالیبراسیون"} · {chosen.n}</span>
       </>}
     </div> : selected && !atNext && <span>در این زمان مشاهدهٔ متناظر ثبت نشده است.</span>}
-    <div className="episode-key">نقاط بزرگ: 🔵 روند هفتگی　🟡 بررسی　🟠 تغییر غیرمنتظره　🔴 افزایش غیرعادی　🟣 افت غیرعادی　🟢 بازگشت　⚪ وقفهٔ داده · نقاط کوچک: جهش یا افت واقعی. خروج از باند به‌تنهایی اختلال تأییدشده نیست.</div>
+    <div className="episode-key">نقاط بزرگ: 🔵 روند هفتگی · 🟡 بررسی · 🟠 تغییر غیرمنتظره · 🔴 افزایش غیرعادی · 🟣 افت غیرعادی · 🟢 بازگشت · ⚪ وقفهٔ داده · نقاط کوچک: جهش یا افت واقعی. خروج از باند به‌تنهایی اختلال تأییدشده نیست.</div>
     <details className="event-comparison">
       <summary>مقایسهٔ مستقل چهار مدل در بازهٔ دریافت‌شده</summary>
       <label><input type="checkbox" checked={paired} onChange={()=>setPaired(v=>!v)}/> فقط زمان‌های مشترک چهار مدل</label>

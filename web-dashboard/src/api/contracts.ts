@@ -44,8 +44,10 @@ export type AIItem = {
   walkforward_metrics?: WalkMetrics;
   walkforward_summary?: Record<string, number>;
 };
-type ModelMetric = AIModelMetric & { series_id: string; model_key: string };
+type ModelMetric = AIModelMetric & { series_id: string; model_key: string; selection_n?:number };
 type Model = {
+  calibration_scope?: string;
+  holdout_by_horizon_steps?: Record<string,{n:number; wape_pct:number|null; persistence_wape_pct:number|null; coverage_80:number}>;
   skipped_gap_targets?: number; feature_coverage_pct?: number; decision?: string;
   promotion_comparison?: {fresh_targets?:number; reason?:string};
   source_rows?: number; feature_rows?: number; selection_mean_pinball_loss?: number;
@@ -55,8 +57,8 @@ type Model = {
   model_version?: number; feature_version?: number; metrics?: Stats; feature_count?: number;
 };
 type Report = {
-  status?: string; model_generation_id?: string;
-  series?: { series_id: string; status?: string; feature_version?: number; winner_by_selection_pinball?: string;
+  status?: string; model_generation_id?: string; graph_names?: Record<string, string>;
+  series?: { series_id: string; graph_name?: string; status?: string; feature_version?: number; winner_by_selection_pinball?: string;
     training_diagnostics?: {feature_matrix?: {weekly_missing?: Stats}};
     holdout_comparison?: { leaders: string[]; selected_excess_loss: number; mean_pinball_loss: Record<string,number> };
     models?: Record<string, Model> }[];
@@ -85,8 +87,8 @@ type DayScores = Record<string,{n:number; wape?:number|null; coverage?:number|nu
 type Worker = { status?: string; series?: Record<string, Signal>; auto_training?: Fields; batch_training?: Fields;
   worker_session_id?:string; pid?:number; started_ms?:number; stop_reason?:string;
   episodes?: Record<string,{latest?:Sample;day?:{models:DayScores;paired:DayScores};unavailable?:string[];error?:string;observed_slots?:number}> };
-type ReplayReport = {status?:string; event_time?:boolean; completed_at_ms?:number; training_window_days?:number; series?:Record<string,{
-  status:string; source_rows:number; rows:number; feature_rows:number; reason?:string;
+type ReplayReport = {status?:string; event_time?:boolean; completed_at_ms?:number; training_window_days?:number; graph_names?:Record<string,string>; series?:Record<string,{
+  status:string; graph_name?:string; source_rows:number; rows:number; feature_rows:number; reason?:string;
   completed_at_ms?:number; training_window_days?:number;
   warm_until_ms?:number; first_prediction_ms?:number; last_prediction_ms?:number; segments_reused?:number; segments?:number;
   rejected_receipts?:Stats; predicted_points_in_this_run?:number;
@@ -105,6 +107,7 @@ type Artifacts = { lightgbm?: Fields; catboost?: Fields; river?: Record<string, 
 export type AIStatus = {
   training_control?: Control; worker_control?: Control; walkforward_control?: Control;
   dual_training_report?: Report; dual_worker?: Worker; worker?: Worker;
+  graph_names?: Record<string, string>;
   dual_comparison?: { metrics?: ModelMetric[]; candidate_state?: Fields[] };
   state?: { models?: {drift_detected?: boolean}[] };
   model_artifacts?: Record<string, Artifacts>;

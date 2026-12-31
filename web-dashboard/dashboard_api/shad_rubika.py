@@ -3,12 +3,15 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 from collector_v4.baseline_source import ROOT, load_v4_registry, latest_eligible_timestamp_ms, read_graph_points
+from graph_identity import graph_name_for
+from system_log import log_event
 
-from ai_engine.contracts import SHAD_SERIES as SERIES
+from ai_engine.contracts import SHAD_SERIES as SERIES, graph_name_for_series
 DAY_MS = 86_400_000
 GRID_MS = 120_000
 
@@ -47,8 +50,10 @@ def _panel_map(dashboard: dict[str, Any], by_item: dict[str, dict[str, Any]]) ->
             graph = by_item.get(itemid)
             if not graph:
                 continue
-            series.append({"series_id": graph["series_id"], "itemid": itemid,
-                           "label": graph.get("value_alias") or graph.get("display_name") or graph["series_id"]})
+            graph_name = graph_name_for(graph)
+            series.append({"series_id": graph["series_id"], "graph_name": graph_name,
+                           "display_name": graph.get("display_name") or graph_name,
+                           "itemid": itemid, "label": graph_name})
         if not series:
             continue
         try:
@@ -60,11 +65,17 @@ def _panel_map(dashboard: dict[str, Any], by_item: dict[str, dict[str, Any]]) ->
         panels.append({"panel_id": panel_id, "title": str(spec.get("title") or "Shad / Rubika"),
                        "viz_type": str(viz.get("group") or "timeseries"), "series": series})
     if not panels:
+        traffic_graph = by_item.get("771910") or {}
+        sessions_graph = by_item.get("771818") or {}
+        traffic_name = graph_name_for(traffic_graph) if traffic_graph else "shad-rubika-traffic"
+        sessions_name = graph_name_for(sessions_graph) if sessions_graph else "shad-rubika-sessions"
         panels = [
-            {"panel_id": 1, "title": "Shad / Rubika Traffic", "viz_type": "timeseries",
-             "series": [{"series_id": "SHAD_RUBIKA_TRAFFIC", "itemid": by_item.get("771910", {}).get("itemid", "771910"), "label": "Traffic"}]},
-            {"panel_id": 2, "title": "Shad / Rubika Sessions", "viz_type": "timeseries",
-             "series": [{"series_id": "SHAD_RUBIKA_SESSIONS", "itemid": by_item.get("771818", {}).get("itemid", "771818"), "label": "Sessions"}]},
+            {"panel_id": 1, "title": traffic_name, "viz_type": "timeseries",
+             "series": [{"series_id": "SHAD_RUBIKA_TRAFFIC", "graph_name": traffic_name,
+                         "itemid": by_item.get("771910", {}).get("itemid", "771910"), "label": traffic_name}]},
+            {"panel_id": 2, "title": sessions_name, "viz_type": "timeseries",
+             "series": [{"series_id": "SHAD_RUBIKA_SESSIONS", "graph_name": sessions_name,
+                         "itemid": by_item.get("771818", {}).get("itemid", "771818"), "label": sessions_name}]},
         ]
     return sorted(panels, key=lambda row: row["panel_id"])
 
@@ -72,6 +83,11 @@ def _panel_map(dashboard: dict[str, Any], by_item: dict[str, dict[str, Any]]) ->
 def api_source_dashboard(source: str, limit: int = 180, from_ms: int | None = None, to_ms: int | None = None,
                          *, follow_latest: bool = False, window_hours: float = 24.0) -> dict[str, Any]:
     if source not in {"shad-rubika", "shad", "rubika"}:
+        try:
+            log_event("display_rejected", source="dashboard_display", level="warning",
+                      message=f"Unsupported dashboard source: {source}")
+        except Exception:
+            pass
         return {"status": "unavailable", "error": "Only Shad/Rubika is supported in this release.", "panels": []}
     return _dashboard(SERIES, "Shad / Rubika", limit, from_ms, to_ms, follow_latest, window_hours)
 
@@ -104,11 +120,22 @@ def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_h
         previous_candidates = [v for v in previous_by_series.values() if isinstance(v, int) and v > 0]
         previous_latest = max(previous_candidates) if previous_candidates else None
     except Exception as exc:
+        try:
+            log_event("display_error", graph_names=[graph_name_for(registry[sid]) for sid in series_ids if sid in registry]
+                      if "registry" in locals() else None,
+                      series_ids=list(series_ids), source="dashboard_display", level="error",
+                      message=f"{title}: {type(exc).__name__}: {exc}",
+                      from_ms=from_ms, to_ms=to_ms, follow_latest=bool(follow_latest))
+        except Exception:
+            pass
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "panels": []}
 
     series_results: dict[str, dict[str, Any]] = {}
+    display_started = time.monotonic()
     for sid in series_ids:
         graph = registry[sid]
+        graph_name = graph_name_for(graph)
+        display_name = str(graph.get("display_name") or graph_name)
         try:
             rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=from_ms, upper_ms=to_ms, now_ms=now_ms)
             canonical = rows if graph.get("max_sample_gap_seconds") else _canonical(rows)
@@ -123,8 +150,9 @@ def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_h
                 "source_lag_seconds": r.get("source_lag_seconds"),
             } for r in canonical]
             series_results[sid] = {
-                "series_id": sid, "itemid": str(graph.get("itemid") or ""),
-                "label": str(graph.get("display_name") or sid), "enabled": True,
+                "series_id": sid, "graph_name": graph_name, "display_name": display_name,
+                "itemid": str(graph.get("itemid") or ""),
+                "label": graph_name, "enabled": True,
                 "max_sample_gap_seconds": graph.get("max_sample_gap_seconds"),
                 "status": "ready" if points else "no_data",
                 "reason": None if points else "No eligible Collector V4 points in the selected window.",
@@ -132,17 +160,35 @@ def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_h
                 "unit": graph.get("unit"), "points": points, "source_audit": audit,
             }
         except Exception as exc:
-            series_results[sid] = {"series_id": sid, "itemid": str(graph.get("itemid") or ""),
-                "label": str(graph.get("display_name") or sid), "enabled": True, "status": "source_unavailable",
+            series_results[sid] = {"series_id": sid, "graph_name": graph_name, "display_name": display_name,
+                "itemid": str(graph.get("itemid") or ""),
+                "label": graph_name, "enabled": True, "status": "source_unavailable",
                 "reason": f"{type(exc).__name__}: {exc}", "source": "collector_v4_hot_cold_sqlite",
                 "semantic": graph.get("semantic"), "unit": graph.get("unit"), "points": []}
+    display_duration_ms = round((time.monotonic() - display_started) * 1000, 2)
+    for sid, item in series_results.items():
+        try:
+            log_event(
+                "display", graph_name=item.get("graph_name"), series_id=sid,
+                source="dashboard_display", level="info" if item.get("status") == "ready" else "warning",
+                message=f"{title}: {item.get('status')}",
+                status=item.get("status"), point_count=len(item.get("points") or []),
+                from_ms=from_ms, to_ms=to_ms, follow_latest=bool(follow_latest),
+                window_hours=float(window_hours), duration_ms=display_duration_ms,
+                max_sample_gap_seconds=item.get("max_sample_gap_seconds"),
+                reason=item.get("reason"),
+            )
+        except Exception:
+            pass
 
     if series_ids == SERIES:
         by_item = {str(registry[sid]["itemid"]): registry[sid] for sid in series_ids}
         panels = _panel_map(_dashboard_asset(), by_item)
     else:
-        panels = [{"panel_id": i, "title": registry[sid]["display_name"], "viz_type": "timeseries",
-                   "series": [{"series_id": sid}]} for i, sid in enumerate(series_ids, 1)]
+        panels = [{"panel_id": i, "title": graph_name_for(registry[sid]), "viz_type": "timeseries",
+                   "series": [{"series_id": sid, "graph_name": graph_name_for(registry[sid]),
+                               "label": graph_name_for(registry[sid])}]}
+                  for i, sid in enumerate(series_ids, 1)]
     output_panels = []
     for panel in panels:
         entries = []
@@ -155,6 +201,7 @@ def _dashboard(series_ids, title, limit, from_ms, to_ms, follow_latest, window_h
         "status": "ok", "dashboard_title": title, "dashboard_name": "collector-v4-native",
         "panel_count": len(output_panels), "raw_query_count": len(series_ids),
         "unique_series_count": len(series_ids), "registry_series_count": len(series_ids),
+        "graph_names": {sid: graph_name_for(registry[sid]) for sid in series_ids},
         "ready_series_count": ready, "point_limit_per_series": limit,
         "data_source": "collector_v4_hot_cold_sqlite",
         "time_window": {"from_ms": from_ms, "to_ms": to_ms, "duration_ms": to_ms-from_ms,
@@ -191,6 +238,12 @@ def _overview(series_ids, days, maximum_points):
         days = max(1, min(int(days), 100))
         maximum_points = max(100, min(int(maximum_points), 5000))
     except (TypeError, ValueError, OverflowError):
+        try:
+            log_event("display_error", graph_names=[graph_name_for_series(sid) for sid in series_ids],
+                      source="dashboard_display", level="warning",
+                      message="overview days and maximum_points must be integers")
+        except Exception:
+            pass
         return {"status": "error", "error": "days and maximum_points must be integers", "series": []}
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     lower_ms = now_ms - days * DAY_MS
@@ -199,23 +252,39 @@ def _overview(series_ids, days, maximum_points):
     for sid in series_ids:
         graph = registry.get(sid)
         if not graph:
-            output.append({"series_id": sid, "label": sid, "status": "unregistered", "points": []})
+            output.append({"series_id": sid, "graph_name": sid, "label": sid,
+                           "status": "unregistered", "points": []})
             continue
+        graph_name = graph_name_for(graph)
+        display_name = str(graph.get("display_name") or graph_name)
         try:
             rows, audit = read_graph_points(graph, project_root=ROOT, lower_ms=lower_ms, upper_ms=now_ms, now_ms=now_ms)
             canonical = rows if graph.get("max_sample_gap_seconds") else _canonical(rows)
             exact = [{"timestamp_ms": int(r["timestamp_ms"]), "value": float(r["value"])} for r in canonical if math.isfinite(float(r["value"]))]
             sampled = _downsample(exact, maximum_points)
-            output.append({"series_id": sid, "label": str(graph.get("display_name") or sid),
+            output.append({"series_id": sid, "graph_name": graph_name, "display_name": display_name,
+                "label": graph_name,
                 "status": "ready" if exact else "no_data", "reason": None if exact else "No eligible Collector V4 samples exist.",
                 "source": "collector_v4_hot_cold_sqlite", "raw_unique_slots": len(exact),
                 "latest_timestamp_ms": int(exact[-1]["timestamp_ms"]) if exact else None,
                 "overview_points": len(sampled), "downsample_method": "time_bucket_min_max_preserving",
                 "points": sampled, "source_audit": audit})
         except Exception as exc:
-            output.append({"series_id": sid, "label": str(graph.get("display_name") or sid),
+            output.append({"series_id": sid, "graph_name": graph_name, "display_name": display_name,
+                "label": graph_name,
                 "status": "unavailable", "reason": f"{type(exc).__name__}: {exc}",
                 "source": "collector_v4_hot_cold_sqlite", "points": []})
+    for item in output:
+        try:
+            log_event(
+                "display_overview", graph_name=item.get("graph_name"), series_id=item.get("series_id"),
+                source="dashboard_display", level="info" if item.get("status") == "ready" else "warning",
+                message=f"{item.get('graph_name')}: overview {item.get('status')}",
+                status=item.get("status"), days=days, raw_unique_slots=item.get("raw_unique_slots"),
+                overview_points=item.get("overview_points"), reason=item.get("reason"),
+            )
+        except Exception:
+            pass
     latest = [int(x["latest_timestamp_ms"]) for x in output if isinstance(x.get("latest_timestamp_ms"), int)]
     return {"status": "ok", "source": "collector_v4_hot_cold_sqlite", "days": days,
             "window_start_ms": lower_ms, "window_end_ms": now_ms,

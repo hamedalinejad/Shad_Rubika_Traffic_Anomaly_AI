@@ -4,6 +4,7 @@ import base64
 import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -36,6 +37,9 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(SimpleHTTPRequestHandler):
+    # Bound the lifetime of sockets abandoned during a chart refresh.
+    timeout = 30
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(DIST_DIR), **kwargs)
 
@@ -53,7 +57,20 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             pass
 
     def log_message(self, fmt: str, *args) -> None:
-        print(f"[Dashboard] {self.address_string()} - {fmt % args}")
+        message = fmt % args
+        print(f"[Dashboard] {self.address_string()} - {message}")
+        try:
+            if "/api/" not in message:
+                return
+            from system_log import log_event
+            match = re.search(r'"\s+(\d{3})\s', message)
+            status = int(match.group(1)) if match else 200
+            level = "warning" if status >= 400 or "error" in message.lower() else "info"
+            log_event("dashboard_http", source="dashboard_http", level=level,
+                      message=f"{self.address_string()} {message}"[:500],
+                      http_status=status)
+        except Exception:
+            pass
 
     def end_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -117,6 +134,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except (KeyError, ValueError, OverflowError):
                 self.send_json(400, {"error": "Invalid series or range"})
             return
+        from dashboard_api.system_logs import handle_system_logs_get
+        if handle_system_logs_get(self, path, parsed):
+            return
         from dashboard_api.history_sync import handle_history_sync_get
         if handle_history_sync_get(self, path, parsed):
             return
@@ -128,7 +148,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         if path.startswith("/api/"):
             self.send_json(404, {"ok": False, "error": "unknown_endpoint", "path": path,
-                                 "available": ["/api/network-monitor", "/api/source-dashboard", "/api/source-dashboard-overview", "/api/health", "/api/ai/status", "/api/ai/train/start", "/api/ai/train/stop", "/api/ai/worker/start", "/api/ai/worker/stop", "/api/ai/shadow-curves", "/api/ai/forecast-curves", "/api/formula-v3/shadow-curves"]})
+                                 "available": ["/api/network-monitor", "/api/source-dashboard", "/api/source-dashboard-overview", "/api/health", "/api/logs", "/api/logs/summary", "/api/ai/status", "/api/ai/train/start", "/api/ai/train/stop", "/api/ai/worker/start", "/api/ai/worker/stop", "/api/ai/shadow-curves", "/api/ai/forecast-curves", "/api/formula-v3/shadow-curves"]})
             return
         super().do_GET()
 
@@ -199,12 +219,25 @@ def main() -> None:
     print(f"Address : http://{HOST}:{PORT}/")
     print("Source  : Collector V4 Hot/Cold SQLite")
     print("AI API  : /api/ai/status · /api/ai/shadow-curves")
+    print("Logs    : /api/logs · /api/logs/summary")
     print("=" * 64)
+    try:
+        from system_log import log_event
+        log_event("dashboard_started", source="dashboard_server",
+                  message="Dashboard server started", host=HOST, port=PORT)
+    except Exception:
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            from system_log import log_event
+            log_event("dashboard_stopped", source="dashboard_server",
+                      message="Dashboard server stopped")
+        except Exception:
+            pass
         server.server_close()
 
 

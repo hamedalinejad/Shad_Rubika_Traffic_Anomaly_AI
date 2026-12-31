@@ -6,7 +6,7 @@ for directory in (str(Path(__file__).resolve().parent), sysconfig.get_path("pure
         sys.path.insert(0, directory)
 
 """Local single-signal shadow forecasts and daily head fine-tuning."""
-import argparse, shutil, uuid, math
+import argparse, os, shutil, uuid, math
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -21,30 +21,35 @@ from ai_engine.generation_lock import generation_lock
 from ai_engine.contracts import FOUNDATION_POLICY, FOUNDATION_PREFIX, SERIES
 from ai_engine.graph_config import config as graph_config
 from ai_engine.foundation import torch, Family, H, CONTEXT
+from ai_engine.foundation_native import prepare_native, sampling_revision
 from offline import WEIGHTS
 from ai_engine.durable import publish_head as publish, replace as durable_replace, head_event
+from system_log import log_event
 
 
 def prepare(rows, now, *, context=None, clock=None, max_gap_seconds=0, breaks=()):
-    points = rows if context is not None and clock is not None else live_rows(rows, now)
+    if context is not None and clock is not None:
+        points = rows
+    else:
+        if max_gap_seconds:
+            from collector_v4.grid import interval_end
+            rows = [{**r, "max_sample_gap_seconds": max_gap_seconds,
+                     "baseline_slot_timestamp_ms": interval_end(r["timestamp_ms"])} for r in rows]
+        points = live_rows(rows, now)
     if not points or not is_current(points[-1]['timestamp_ms'], now, *(clock or ())):
         raise ValueError('Waiting for current data')
     t = torch.tensor([p['timestamp_ms'] for p in points])
     y = torch.tensor([float(p['value']) for p in points], dtype=torch.float32)
     valid = torch.isfinite(y) & (y >= 0)
     from ai_engine.normal_context import build_context
-    guard = context or build_context(t.tolist(), (p['value'] for p in points))
+    if max_gap_seconds and context is None:
+        from collector_v4.grid import source_breaks
+        breaks = set(breaks).union(source_breaks(points, max_gap_seconds))
+    guard = context or build_context(t.tolist(), (p['value'] for p in points),
+                                     breaks=breaks if max_gap_seconds else None, observations=points)
     context = torch.tensor(guard.clean,dtype=y.dtype)
-    observed = None
     if max_gap_seconds:
-        from collector_v4.grid import feature_grid
-        slots, indices = feature_grid(t.tolist(), max_gap_seconds, breaks)
-        grid_times = torch.tensor(slots, dtype=t.dtype)
-        observed = grid_times == t[indices]
-        t = grid_times
-        y, valid, context = y[indices], valid[indices], context[indices]
-        # Input holds never become target labels, even in validation.
-        y[~observed] = float("nan")
+        return prepare_native(t, y, context, guard, max_gap_seconds)
     grid = torch.full((CONTEXT,), float("nan"))
     offsets = (t[-1]-t)//STEP
     ok = valid & (offsets < CONTEXT)
@@ -55,8 +60,6 @@ def prepare(rows, now, *, context=None, clock=None, max_gap_seconds=0, breaks=()
     windows = None
     if len(y) >= size:
         good = (t[size-1:]-t[:len(y)-size+1] == STEP*(size-1))
-        if observed is not None:
-            good &= observed[CONTEXT-1:len(y)-H] & observed[CONTEXT:len(y)-H+1]
         if not valid.all():
             good &= valid.unfold(0, size, 1).all(1)
         # Reserve chronologically latest, disjoint target intervals for selection.
@@ -100,6 +103,11 @@ def prepare(rows, now, *, context=None, clock=None, max_gap_seconds=0, breaks=()
     return int(t[-1]), grid[None], windows
 
 
+def _sampling(path):
+    sid = path.parent.name
+    return sampling_revision(graph_config.profile(sid).max_sample_gap_seconds) if sid in SERIES else None
+
+
 def restore(model, path):
     for filename in ('head.pt', 'head.previous.pt'):
         checkpoint = path / filename
@@ -110,6 +118,8 @@ def restore(model, path):
             info = state['info']
             if not isinstance(info, dict) or not isinstance(info.get('trained'), int):
                 raise ValueError('Missing training timestamp')
+            if info.get("sampling") != _sampling(path):
+                raise ValueError("Incompatible Foundation sampling policy")
             if not all(torch.isfinite(t).all() for t in state['head'].values()):
                 raise ValueError('Invalid head weights')
             model.head.load_state_dict(state['head'], strict=True)
@@ -120,16 +130,28 @@ def restore(model, path):
     return {}, 'base'
 
 
+def _fresh(windows, info):
+    samples, starts, reserve, _ = windows
+    fresh = starts[-reserve:] > int(info.get("training_end", 0))
+    measured = samples[-reserve:, CONTEXT:].isfinite().any(1)
+    return int(fresh.sum()) if (fresh & measured).sum() >= 8 else 0
+
+
 def fit(model, path, prepared, now):
     origin, x, windows = prepared
     prior, source = restore(model, path)
-    samples, target_starts, reserve, protected = windows
-    fresh = int((target_starts[-reserve:] > int(prior.get("training_end",0))).sum())
+    samples, _, reserve, protected = windows
+    fresh = _fresh(windows, prior)
     if fresh < 8:
         return prior
     started = time.monotonic()
-    info = model.train_head(samples, fresh, protected)
-    info.update(fit_seconds=round(time.monotonic()-started, 3), fresh_windows=fresh)
+    sampling = _sampling(path)
+    if sampling:
+        info = model.train_head(samples, reserve, protected, fresh=fresh)
+        info["sampling"] = sampling
+    else:
+        info = model.train_head(samples, fresh, protected)
+    info.update(fit_seconds=round(time.monotonic()-started, 3), fresh_windows=info["validation_windows"])
     retained = info["selected"] == "previous" and prior.get("version")
     info.update(trained=now, training_end=origin, policy=FOUNDATION_POLICY,
                 version=prior["version"] if retained else uuid.uuid4().hex)
@@ -180,6 +202,32 @@ class TrainingQueue:
             self.jobs[path] = self.pool.submit(fit_private, name, path, prepared, now)
 
 
+def _settle_native(db, observations, origin, interruptions):
+    """Plot the shortest actually issued horizon before receipt, once per observed bin."""
+    from ai_engine.band_evidence import _receipt
+    from bisect import bisect_right
+    db.execute("""CREATE TABLE IF NOT EXISTS native_settled(
+        t INTEGER PRIMARY KEY, lo REAL,l REAL,m REAL,u REAL,hi REAL,
+        step INTEGER, generated INTEGER, version TEXT)""")
+    # The primary key on horizons starts with origin. Restrict each lookup
+    # to ten possible origins, including on late corrections and restarts.
+    for row in reversed(observations):
+        target = int(row["timestamp_ms"])
+        if target < origin - H*STEP:
+            break
+        received = _receipt(row)
+        if received is None or target > origin:
+            continue
+        boundary = bisect_right(interruptions, target)
+        earliest = max(target-H*STEP, interruptions[boundary-1] if boundary else 0)
+        db.execute("""INSERT OR IGNORE INTO native_settled
+            SELECT target,lo,l,m,u,hi,step,generated,version FROM horizons
+            WHERE origin BETWEEN ? AND ? AND target=? AND generated<?
+            ORDER BY step ASC, generated ASC LIMIT 1""",
+            (earliest, target-STEP, target, received))
+    db.execute("DELETE FROM native_settled WHERE t < ?", (origin-100*DAY_MS,))
+
+
 def archive(path, origin, now, preds, version, observations, *, context=None, shadow=None, residual=None,
             interruption=None):
     if len(preds) != H or any(len(row) != 5 or not all(math.isfinite(v) for v in row)
@@ -191,8 +239,10 @@ def archive(path, origin, now, preds, version, observations, *, context=None, sh
             origin INTEGER, target INTEGER, step INTEGER, version TEXT, generated INTEGER,
             lo REAL,l REAL,m REAL,u REAL,hi REAL, PRIMARY KEY(origin,step,version))''')
         db.executemany('INSERT OR IGNORE INTO horizons VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       [(origin, origin+i*STEP, i, version, now, *row)
-                        for i, row in enumerate(preds, 1)])
+                        [(origin, origin+i*STEP, i, version, now, *row)
+                         for i, row in enumerate(preds, 1)])
+        if context is not None and context.source_times:
+            _settle_native(db, observations, origin, context.interruptions)
         if residual is not None:
             db.execute('''CREATE TABLE IF NOT EXISTS residual_shadow(
                 origin INTEGER, target INTEGER, step INTEGER, version TEXT, generated INTEGER,
@@ -289,19 +339,21 @@ def process(model, path, prepared, now, force=False, queue=None, actual=None, ob
             *, context=None, inputs=None, interruption=None):
     origin, x, windows = prepared
     info, source = restore(model, path)
+    sampling = _sampling(path)
+    prefix = FOUNDATION_PREFIX + (sampling + ":" if sampling else "")
     duration = DAY_MS
     if actual is not None:
         from ai_engine.adaptive import interval
         duration = interval(path.parents[3],path.parent.name,model.name,
-                            FOUNDATION_PREFIX + str(info.get("version") or info.get("trained", "base")))
+                            prefix + str(info.get("version") or info.get("trained", "base")))
     due = (windows is not None and (force or info.get("policy") != FOUNDATION_POLICY or now-info.get("trained", 0) >= duration)
-           and int((windows[1][-windows[2]:] > int(info.get("training_end",0))).sum()) >= 8)
+           and _fresh(windows, info) >= 8)
     if due and (queue is None or force):
         info = fit(model, path, prepared, now)
         source = 'head.pt'
     with torch.no_grad():
         preds, shadow, residual = _forecast(model, x, inputs, context is not None and origin in context.blocked)
-    version = FOUNDATION_PREFIX + str(info.get('version') or info.get('trained', 'base'))
+    version = prefix + str(info.get('version') or info.get('trained', 'base'))
     if actual is not None:
         from ai_engine.adaptive import calibrate
         preds = calibrate(path.parents[3],path.parent.name,model.name,origin,version,preds,actual,
@@ -312,6 +364,8 @@ def process(model, path, prepared, now, force=False, queue=None, actual=None, ob
     if due and queue is not None and not force:
         queue.schedule(model.name, path, prepared, now)
     return dict(status='ready', origin=origin, info=info, future=preds, updated=now, last_gap=gap,
+                sampling=sampling, observed_bins=int(x.isfinite().sum()), context_bins=CONTEXT,
+                training_windows_available=windows is not None,
                 checkpoint=source, version=version, residual_shadow=residual, legacy_input_mid=shadow,
                 training=bool(queue and path in queue.jobs),
                 training_failed=bool(queue and path in queue.retry))
@@ -327,6 +381,14 @@ def main():
     out = root/'data/foundation'
     torch.set_num_threads(2)
     print("Toto 2.0 + Chronos-3 Mini |", sys.executable, "|", WEIGHTS, flush=True)
+    try:
+        log_event("foundation_started", source="foundation_runner", root=root,
+                  message="Foundation worker started", mode="once" if args.once else "train" if args.train else "service",
+                  pid=os.getpid(), python=sys.executable, weights=str(WEIGHTS),
+                  graph_names=[graph.get("graph_name") or sid
+                               for sid, graph in load_v4_registry(root).items()])
+    except Exception:
+        pass
     messages = {}
     interruptions = {}
     last_gaps = {}
@@ -341,7 +403,17 @@ def main():
                 registry = load_v4_registry(root)
             except Exception as exc:
                 print("Registry unavailable", type(exc).__name__,flush=True)
+                try:
+                    log_event("foundation_registry_unavailable", source="foundation_runner",
+                              level="error", root=root, message=f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
                 if args.once or args.train:
+                    try:
+                        log_event("foundation_stopped", source="foundation_runner",
+                                  level="warning", root=root, reason="registry_unavailable")
+                    except Exception:
+                        pass
                     return 1
                 time.sleep(15)
                 continue
@@ -366,10 +438,13 @@ def main():
                     gap = graph_config.profile(sid).max_sample_gap_seconds
                     breaks = source_breaks(observations, gap)
                     context = build_context((r["timestamp_ms"] for r in observations),
-                                            (r["value"] for r in observations), breaks=breaks if gap else None)
+                                            (r["value"] for r in observations), breaks=breaks if gap else None,
+                                            observations=observations)
                     prepared = prepare(observations, now, context=context, clock=clock,
                                        max_gap_seconds=gap, breaks=breaks)
-                    inputs = weekly_inputs(context, prepared[0])
+                    # The legacy weekly residual path assumes contiguous observations.
+                    # Native weekly origins are sampled in the masked fitting set.
+                    inputs = None if gap else weekly_inputs(context, prepared[0])
                     actual = {int(r["timestamp_ms"]):float(r["value"]) for r in observations
                               if r["timestamp_ms"]<=prepared[0]}
                 except Exception as exc:
@@ -406,6 +481,14 @@ def main():
                         print(sid, name, status['origin'], status['checkpoint'], flush=True)
                     except Exception as exc:
                         traceback.print_exc()
+                        try:
+                            log_event("foundation_model_failed", source="foundation_runner",
+                                      level="error", root=root,
+                                      graph_name=graph.get("graph_name") or sid, series_id=sid,
+                                      model=name, message=f"{type(exc).__name__}: {exc}"[:500],
+                                      error_stage="model_pipeline")
+                        except Exception:
+                            pass
                         interruptions[path] = dict(stage='model_pipeline', at_ms=now, error=str(exc)[:180])
                         status = dict(status='model_failed', error_stage='model_pipeline',
                                       error=f'{type(exc).__name__}: {exc}'[:180], updated=now)
@@ -416,6 +499,12 @@ def main():
                 if success:
                     done[sid] = sig
             if args.once or args.train:
+                try:
+                    log_event("foundation_stopped", source="foundation_runner",
+                              level="info" if not failed else "warning", root=root,
+                              reason="once_complete" if not failed else "once_failed")
+                except Exception:
+                    pass
                 return int(failed)
             time.sleep(15)
 

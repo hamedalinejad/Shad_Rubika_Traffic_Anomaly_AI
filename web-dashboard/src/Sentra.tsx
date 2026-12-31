@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
-  Activity, AudioLines, BellRing, Clock3, Download, Info, MessagesSquare, Mic, Play, Send,
+  Activity, AudioLines, BellRing, Bot, Clock3, Download, Info, MessagesSquare, Mic, Play, Send,
   ShieldCheck, Siren, Sparkles, Square, Trash2, Users, Volume2, VolumeX, WifiOff,
 } from "lucide-react";
 import type { Snapshot } from "./NetworkMonitor";
 import { fetchJson } from "./api/client";
-import SynapseCore from "./SynapseCore";
+import SentraCore from "./SentraCore";
 import { shadSignals } from "./monitoredSeries";
-import "./Synapse.css";
+import "./Sentra.css";
 
 type Feed = Snapshot["items"][number];
-type Role = "user" | "soha" | "alert" | "log";
-type Entry = { time: number; role: Role; text: string };
+type Role = "user" | "sentra" | "alert" | "log";
+type Entry = { time: number; role: Role; text: string; eventId?: string; kind?: "above" | "below" | "returned" | "missing" | "restored" };
 
 type RecognitionResult = { isFinal: boolean; 0?: { transcript?: string } };
 type Recognition = {
@@ -28,11 +28,11 @@ const Recognize = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
 const clock = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Tehran", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
-const STORAGE_SESSION = "trafficwatch.soha.session.v1";
-const STORAGE_VOICE = "trafficwatch.soha.voice.v1";
+const STORAGE_SESSION = "trafficwatch.sentra.session.v1";
+const STORAGE_VOICE = "trafficwatch.sentra.voice.v1";
 const MAX_ENTRIES = 200;
 const MAX_SPEECH_QUEUE = 6;
-const GREETING = "سلام، من سیناپس هستم. می‌خواهی تغییرات شبکه را مرور کنیم یا آخرین هشدارها را بشنوی؟";
+const GREETING = "سلام، من سنترا هستم. می‌خواهی تغییرات شبکه را مرور کنیم یا آخرین هشدارها را بشنوی؟";
 const PROMPTS = ["وضعیت شبکه", "ترافیک", "سشن‌ها", "هشدارهای یک ساعت اخیر", "پیش‌بینی بعدی", "کیفیت داده"];
 const STATE_TEXT: Record<string, string> = {
   above: "بالاتر از باند", below: "پایین‌تر از باند", inside: "داخل باند",
@@ -48,8 +48,8 @@ const SPEECH_ERRORS: Record<string, string> = {
   "language-not-supported": "زبان فارسی برای تشخیص گفتار پشتیبانی نمی‌شود.",
 };
 
-const traffic = (f: Feed) => f.id.endsWith("TRAFFIC");
-const name = (f: Feed) => (traffic(f) ? "ترافیک" : "سشن");
+const traffic = (f: Feed) => f.semantic ? /traffic|bandwidth/i.test(f.semantic) : f.unit === "bps" ? true : /traffic|bandwidth/i.test(f.graph_name || f.id);
+const name = (f: Feed) => f.graph_name || (traffic(f) ? "ترافیک" : "سشن");
 const format = (f: Feed, n: number | null | undefined) =>
   n == null ? "—" : traffic(f) ? `${(n / 1e9).toFixed(2)} Gbps` : Math.round(n).toLocaleString("en-US");
 const toFa = (n: number) => n.toLocaleString("fa-IR");
@@ -116,7 +116,7 @@ function answer(question: string, s: Snapshot | null) {
     }).join("\n");
   }
   if (tr || se || /شبکه|خلاصه|وضعیت|گزارش|status|network/.test(q)) return feeds.map((f) => summary(f, tr || se)).join("\n");
-  if (/سلام|درود|hello|سیناپس|synapse/.test(q)) return GREETING;
+  if (/سلام|درود|hello|سنترا|sentra/.test(q)) return GREETING;
   return "در حالت گزارش‌گیری هستم و برای پرسش آزاد هنوز مدل زبانی به من متصل نشده است. یکی از پرسش‌های پیشنهادی پایین را انتخاب کنید یا مستقیم دربارهٔ ترافیک، سشن‌ها، هشدارها، کیفیت داده و پیش‌بینی بپرسید.";
 }
 
@@ -134,7 +134,7 @@ function restore(): Entry[] {
     const saved = JSON.parse(sessionStorage.getItem(STORAGE_SESSION) ?? "[]");
     if (Array.isArray(saved)) {
       return saved.filter((e): e is Entry =>
-        Boolean(e) && typeof e.text === "string" && ["user", "soha", "alert", "log"].includes(e.role) &&
+        Boolean(e) && typeof e.text === "string" && ["user", "sentra", "alert", "log"].includes(e.role) &&
         Number.isFinite(e.time) && Math.abs(e.time) < 8e15,
       ).slice(-MAX_ENTRIES);
     }
@@ -170,8 +170,24 @@ function sparkPaths(samples: Feed["points"]): Spark {
   return { line: line.trim(), area: area.trim() };
 }
 
+function StationClock({schedule, offline}: {schedule:{due:number; delay:number} | null; offline:boolean}) {
+  const [time, setTime] = useState(Date.now);
+  useEffect(() => {
+    const id = window.setInterval(() => { if (!document.hidden) setTime(Date.now()); }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const remaining = schedule ? clamp(schedule.due-time,0,schedule.delay) : 0;
+  return <>
+    <span dir="ltr">TEHRAN · {clock.format(time)}</span>
+    <div className="sentra-cycle" dir="rtl">
+      <span>{remaining ? `${offline ? "تلاش مجدد" : "بررسی بعدی"} در ${toFa(Math.ceil(remaining/1000))} ثانیه` : "در حال دریافت…"}</span>
+      <div aria-hidden="true"><i style={{transform:`scaleX(${schedule ? 1-remaining/schedule.delay : 0})`}}/></div>
+    </div>
+  </>;
+}
+
 function Signal({ feed }: { feed: Feed }) {
-  const gradientId = `soha-g-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
+  const gradientId = `sentra-g-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const p = current(feed);
   const isTraffic = traffic(feed);
   const accent = isTraffic ? "#0284c7" : "#7c3aed";
@@ -182,14 +198,18 @@ function Signal({ feed }: { feed: Feed }) {
     ? clamp(((p.value - p.lo) / (p.hi - p.lo)) * 100, 0, 100)
     : null;
   return (
-    <article className={"soha-signal" + (warn ? " is-warn" : "")}>
-      <div className="soha-signal-head">
-        <span className="soha-signal-icon">{isTraffic ? <Activity size={16} /> : <Users size={16} />}</span>
+    <article className={"sentra-signal" + (warn ? " is-warn" : "")}>
+      <div className="sentra-signal-head">
+        <span className="sentra-signal-icon">{isTraffic ? <Activity size={16} /> : <Users size={16} />}</span>
         <small>{isTraffic ? "پهنای باند" : "تعداد سشن"}</small>
-        <span className={"soha-pill" + (warn ? " is-warn" : "")}>{p ? STATE_TEXT[p.state] ?? p.state : "بدون داده"}</span>
+        <span className={"sentra-pill" + (warn ? " is-warn" : "")}>{p ? STATE_TEXT[p.state] ?? p.state : "بدون داده"}</span>
       </div>
-      <strong className="soha-signal-value" dir="ltr">{format(feed, p?.value)}</strong>
-      <div className="soha-spark">
+      <strong key={p?.t} className="sentra-signal-value" dir="ltr">{format(feed, p?.value)}</strong>
+      <div className="sentra-history" dir="ltr" aria-label="وضعیت نمونه‌های ساعت اخیر، از قدیم به جدید">
+        {feed.points.filter(pt=>pt.state!=="forecast").slice(-30).map(pt=>
+          <i key={pt.t} data-state={pt.state} title={`${clock.format(pt.t)} · ${STATE_TEXT[pt.state] ?? pt.state} · ${format(feed,pt.value)}`} />)}
+      </div>
+      <div className="sentra-spark">
         {line ? (
           <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
             <defs>
@@ -201,15 +221,15 @@ function Signal({ feed }: { feed: Feed }) {
             <path d={area} fill={`url(#${gradientId})`} />
             <path d={line} fill="none" stroke={accent} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
           </svg>
-        ) : <span className="soha-nospark">هنوز نمودار کوتاه‌مدتی برای نمایش نیست</span>}
+        ) : <span className="sentra-nospark">هنوز نمودار کوتاه‌مدتی برای نمایش نیست</span>}
       </div>
-      <div className="soha-signal-foot">
+      <div className="sentra-signal-foot">
         <span><Clock3 size={13} />{p ? <bdi>{clock.format(p.raw ?? p.t)}</bdi> : "—"}</span>
         <span>{hasBand && p ? <>باند مرجع <bdi dir="ltr">{format(feed, p.lo)} – {format(feed, p.hi)}</bdi></> : "باند مرجع در دسترس نیست"}</span>
       </div>
       {bandPos != null && (
-        <div className="soha-band" aria-hidden="true">
-          <span className="soha-band-track"><i className={warn ? "is-warn" : ""} style={{ left: `${bandPos}%` }} /></span>
+        <div className="sentra-band" aria-hidden="true">
+          <span className="sentra-band-track"><i className={warn ? "is-warn" : ""} style={{ left: `${bandPos}%` }} /></span>
         </div>
       )}
     </article>
@@ -218,27 +238,29 @@ function Signal({ feed }: { feed: Feed }) {
 
 function clamp(v: number, a: number, b: number) { return Math.min(b, Math.max(a, v)); }
 
+const eventTitles = { above:"افزایش بالاتر از باند", below:"افت پایین‌تر از باند", returned:"بازگشت به باند", missing:"وقفه در داده", restored:"دریافت مجدد داده" };
+
 function ChatMessage({ entry, canVoice, onSpeak }: { entry: Entry; canVoice: boolean; onSpeak: () => void }) {
   if (entry.role === "alert") {
     return (
-      <div className="soha-msg is-alert">
-        <div className="soha-alert-bubble">
-          <div className="soha-msg-meta"><Siren size={14} /><span>هشدار پایش شبکه</span><bdi>{clock.format(entry.time)}</bdi></div>
+      <div className="sentra-msg is-alert" data-kind={entry.kind}>
+        <div className="sentra-alert-bubble">
+          <div className="sentra-msg-meta">{entry.kind==="returned" || entry.kind==="restored" ? <ShieldCheck size={15}/> : <Siren size={15} />}<span>{entry.kind ? eventTitles[entry.kind] : "هشدار پایش شبکه"}</span><bdi>{clock.format(entry.time)}</bdi></div>
           <p>{entry.text}</p>
-          {canVoice && <button type="button" className="soha-replay" onClick={onSpeak} title="پخش دوبارهٔ صدا"><Volume2 size={14} /> پخش دوباره</button>}
+          {canVoice && <button type="button" className="sentra-replay" onClick={onSpeak} title="پخش دوبارهٔ صدا"><Volume2 size={14} /> پخش دوباره</button>}
         </div>
       </div>
     );
   }
   const mine = entry.role === "user";
   return (
-    <div className={"soha-msg " + (mine ? "is-user" : "is-soha")}>
-      {!mine && <span className="soha-msg-avatar" aria-hidden="true"><Sparkles size={14} /></span>}
-      <div className="soha-bubble">
-        <div className="soha-msg-meta">{mine ? "شما" : "سیناپس"}<bdi>{clock.format(entry.time)}</bdi></div>
+    <div className={"sentra-msg " + (mine ? "is-user" : "is-sentra")}>
+      {!mine && <span className="sentra-msg-avatar" aria-hidden="true"><Sparkles size={14} /></span>}
+      <div className="sentra-bubble">
+        <div className="sentra-msg-meta">{mine ? "شما" : "سنترا"}<bdi>{clock.format(entry.time)}</bdi></div>
         <p>{entry.text}</p>
         {!mine && canVoice && (
-          <button type="button" className="soha-replay is-quiet" onClick={onSpeak} title="پخش صوتی پاسخ" aria-label="پخش صوتی پاسخ">
+          <button type="button" className="sentra-replay is-quiet" onClick={onSpeak} title="پخش صوتی پاسخ" aria-label="پخش صوتی پاسخ">
             <Volume2 size={13} />
           </button>
         )}
@@ -247,11 +269,16 @@ function ChatMessage({ entry, canVoice, onSpeak }: { entry: Entry; canVoice: boo
   );
 }
 
-export default function Synapse() {
+export default function Sentra() {
   const [entries, setEntries] = useState<Entry[]>(restore);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [offline, setOffline] = useState(false);
-  const [tab, setTab] = useState<"chat" | "alarms">("chat");
+  const [tab, setTab] = useState<"chat" | "alarms">("alarms");
+  const [schedule,setSchedule] = useState<{due:number;delay:number}|null>(null);
+  const [filter,setFilter] = useState<"all"|"out"|"back"|"data">("all");
+  const [expanded,setExpanded] = useState(false);
+  const alarmList = useRef<HTMLDivElement>(null);
+  const [away,setAway] = useState(false);
   const [draft, setDraft] = useState("");
   const [voice, setVoice] = useState(readVoice);
   const [listening, setListening] = useState(false);
@@ -263,6 +290,9 @@ export default function Synapse() {
 
   const recognition = useRef<Recognition | null>(null);
   const messages = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const [unread, setUnread] = useState(0);
+  const seenEvents = useRef(new Set(entries.flatMap(e=>e.eventId ? [e.eventId] : [])));
   const textInput = useRef<HTMLInputElement>(null);
   const latest = useRef<Snapshot | null>(null);
   const voiceRef = useRef(voice);
@@ -360,7 +390,7 @@ export default function Synapse() {
 
   useEffect(() => {
     const el = messages.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && follow.current) el.scrollTop = el.scrollHeight;
   }, [entries, tab, thinking]);
 
   useEffect(() => {
@@ -373,6 +403,8 @@ export default function Synapse() {
     const q = text.trim().slice(0, 500);
     if (!q || thinkingRef.current) return;
     const time = Date.now();
+    follow.current = true;
+    setUnread(0);
     append({ time, role: "user", text: q });
     setDraft("");
     setTab("chat");
@@ -385,7 +417,7 @@ export default function Synapse() {
       thinkingRef.current = false;
       setThinking(false);
       const reply = answer(q, latest.current);
-      append({ time: Date.now(), role: "soha", text: reply });
+      append({ time: Date.now(), role: "sentra", text: reply });
       speak(reply, { interrupt: true });
     }, 480);
   }, [append, speak, stopSpeech]);
@@ -459,6 +491,8 @@ export default function Synapse() {
     let timer = 0;
     let failed = false;
     const previous = new Map<string, string>();
+    const seen = seenEvents.current;
+    let checkedThrough = 0;
     async function poll() {
       try {
         const s = await fetchJson<Snapshot>("/api/network-monitor?hours=1", controller.signal);
@@ -477,21 +511,41 @@ export default function Synapse() {
           const state = current(f)?.state ?? "missing";
           const old = previous.get(f.id);
           previous.set(f.id, state);
-          if (old === state) continue;
-          if (state === "above" || state === "below") {
-            updates.push({ time, role: "alert", text: `هشدار خروج از باند · ${summary(f, true)}` });
-          } else if (state === "inside" && (old === "above" || old === "below")) {
-            updates.push({ time, role: "alert", text: `بازگشت به باند · ${summary(f)}` });
-          } else {
+          // Reconcile every episode in the overlapping window, including
+          // exits that resolved between two successful requests.
+          for (const ev of f.events) {
+            for (const kind of [ev.side, "returned"] as const) {
+              const stamp = kind === "returned" ? ev.returned : ev.start;
+              if (stamp == null) continue;
+              const eventId = `${f.id}:${kind}:${stamp}`;
+              if (seen.has(eventId)) continue;
+              const ongoing = stamp<s.start && ev.end==="open" && kind===ev.side;
+              const pt = f.points.find(p=>p.t===(ongoing ? ev.last : stamp));
+              if (!pt || pt.value == null) continue;
+              seen.add(eventId);
+              const range = pt.lo != null && pt.hi != null ? ` · باند ${format(f,pt.lo)} تا ${format(f,pt.hi)}` : "";
+              updates.push({time:pt.t,role:"alert",eventId,kind,
+                text:`${name(f)} · ${format(f,pt.value)}${range}${ongoing ? ` · ادامه از ${clock.format(stamp)}` : ""}`});
+            }
+          }
+          if (old !== state && (state === "missing" || old === "missing")) {
+            updates.push({time,role:"alert",kind:state==="missing" ? "missing" : "restored",text:summary(f)});
+          } else if (old !== state && state !== "above" && state !== "below") {
             updates.push({ time, role: "log", text: summary(f) });
           }
         }
+        updates.sort((a,b)=>a.time-b.time);
+        while (seen.size>500) seen.delete(seen.values().next().value!);
         latest.current = s;
         setSnapshot(s);
         setOffline(false);
         if (updates.length) append(...updates);
         const alerts = updates.filter((x) => x.role === "alert");
-        if (alerts.length) speak(alerts.map((x) => x.text).join(" "));
+        if (alerts.length && !follow.current) setUnread(n=>n+alerts.length);
+        const fresh = alerts.filter(e=>e.eventId ? (checkedThrough ? e.time>checkedThrough :
+          s.items.some(f=>f.latest===e.time && e.eventId===`${f.id}:${e.kind}:${e.time}` && current(f)?.state===e.kind)) : true);
+        checkedThrough = Math.max(checkedThrough,s.end-s.step);
+        if (fresh.length) speak(fresh.map(e=>`${e.kind ? eventTitles[e.kind] : ""}، ${e.text}`).join(" "));
       } catch {
         if (controller.signal.aborted) return;
         latest.current = null;
@@ -500,7 +554,11 @@ export default function Synapse() {
         if (!failed) append({ time: Date.now(), role: "log", text: "دریافت اطلاعات پایش ناموفق بود. اتصال یا دسترسی API بررسی می‌شود." });
         failed = true;
       } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(poll, document.hidden ? 45000 : 15000);
+        if (!controller.signal.aborted) {
+          const delay = document.hidden ? 45000 : 15000;
+          setSchedule({due: Date.now()+delay,delay});
+          timer = window.setTimeout(poll,delay);
+        }
       }
     }
     void poll();
@@ -532,7 +590,7 @@ export default function Synapse() {
     setNotice("");
     if (next) {
       stopSpeech();
-      if ("speechSynthesis" in window) speak("صدای سیناپس فعال شد.", { force: true });
+      if ("speechSynthesis" in window) speak("صدای سنترا فعال شد.", { force: true });
       else setNotice("مرورگر شما از پخش صدای گفتار پشتیبانی نمی‌کند.");
     } else {
       stopSpeech();
@@ -542,7 +600,7 @@ export default function Synapse() {
   function download() {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([entries.map((e) => JSON.stringify(e)).join("\n")], { type: "application/x-ndjson" }));
-    a.download = `synapse-${Date.now()}.jsonl`;
+    a.download = `sentra-${Date.now()}.jsonl`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
@@ -551,6 +609,8 @@ export default function Synapse() {
     if (!window.confirm("تمام پیام‌ها، هشدارها و رویدادهای این نشست پاک شوند؟")) return;
     stopSpeech();
     setEntries([]);
+    setUnread(0);
+    follow.current=true;
   }
 
   const activeAlarms = (snapshot?.items ?? []).filter((f) => {
@@ -571,7 +631,17 @@ export default function Synapse() {
     : "در انتظار داده از پایش";
 
   const chatEntries = entries.filter((e) => e.role !== "log");
-  const sessionAlerts = entries.filter((e) => e.role === "alert").slice().reverse();
+  const sessionAlerts = entries.filter((e) => e.role === "alert").reverse().sort((a,b)=>b.time-a.time);
+  const newest = sessionAlerts[0];
+  const filtered = sessionAlerts.filter(e=>filter==="all" ||
+    (filter==="out" && (e.kind==="above" || e.kind==="below")) ||
+    (filter==="back" && e.kind==="returned") ||
+    (filter==="data" && (e.kind==="missing" || e.kind==="restored")));
+  const openAlarms = () => {
+    setTab("alarms");
+    alarmList.current?.scrollTo({top:0});
+    setAway(false);
+  };
   const logs = entries.filter((e) => e.role === "log").slice().reverse();
   const episodeRows = (snapshot?.items ?? [])
     .flatMap((f) => f.events.map((ev) => ({ feed: f, ev })))
@@ -580,68 +650,74 @@ export default function Synapse() {
   const replay = (text: string) => speak(text, { force: true, interrupt: true });
 
   return (
-    <section className={"soha" + (alarm ? " is-alarm" : "")} data-phase={phase} lang="fa" aria-label="سیناپس، دستیار پایش شبکه">
-      <div className="soha-stage">
-        <header className="soha-top">
-          <div className="soha-brand">
-            <span className="soha-brand-mark"><AudioLines size={22} /></span>
+    <section className={"sentra" + (alarm ? " is-alarm" : "")} data-phase={phase} data-connected={online} lang="fa" aria-label="سنترا، دستیار پایش شبکه">
+      <div className="sentra-stage">
+        <header className="sentra-top">
+          <div className="sentra-brand">
+            <span className="sentra-brand-mark"><Bot size={24} /></span>
             <div>
-              <small>NETWORK INTELLIGENCE</small>
-              <strong>شبکهٔ شاد و روبیکا</strong>
+              <small>DATACENTER · AI</small>
+              <strong>ربات هوشمند پایش دیتاسنتر</strong>
             </div>
           </div>
-          <span className={"soha-status " + (alarm ? "is-alarm" : complete ? "is-live" : "is-offline")} role="status">
-            <i className="soha-status-dot" />
-            {(listening || speaking) && <span className="soha-eq" aria-hidden="true"><b /><b /><b /><b /></span>}
+          <span className={"sentra-status " + (alarm ? "is-alarm" : complete ? "is-live" : "is-offline")} role="status">
+            <i className="sentra-status-dot" />
+            {(listening || speaking) && <span className="sentra-eq" aria-hidden="true"><b /><b /><b /><b /></span>}
             <span>{mode}</span>
           </span>
         </header>
 
-        <div className="soha-orb">
-          <SynapseCore phase={phase} alarm={alarm} sample={sample} />
+        <div className="sentra-console" dir="ltr">
+          <StationClock schedule={schedule} offline={offline}/>
+          <span dir="rtl">{snapshot ? `آخرین بررسی ${clock.format(snapshot.now)}` : offline ? "قطع ارتباط" : "در حال اتصال"}</span>
+        </div>
+        <div className="sentra-orb">
+          <SentraCore phase={phase} alarm={alarm} sample={sample} />
           <button
             type="button"
-            className={"soha-mic" + (listening ? " is-on" : "")}
+            className={"sentra-mic" + (listening ? " is-on" : "")}
             onClick={listen}
             aria-pressed={listening}
-            aria-label={listening ? "توقف شنیدن" : "گفت‌وگوی صوتی با سیناپس"}
+            aria-label={listening ? "توقف شنیدن" : "گفت‌وگوی صوتی با سنترا"}
             title={listening ? "توقف شنیدن" : "برای صحبت لمس کنید"}
           >
             {listening ? <Square size={22} /> : <Mic size={26} />}
           </button>
         </div>
 
-        <div className="soha-ident">
-          <h1 dir="ltr">SYNAPSE</h1>
-          <p><AudioLines size={17} />{phase === "idle" ? "برای صحبت با سیناپس، میکروفون را لمس کنید" : interim || mode}</p>
+        <div className="sentra-ident">
+          <h1 dir="ltr">SENTRA</h1>
+          <div className="sentra-carrier" aria-hidden="true">{Array.from({length:35},(_,i)=>
+            <i key={i} style={{animationDelay:`-${(i*0.13)%1.8}s`,height:`${4+14*Math.sin(i*Math.PI/34)**2}px`}}/>)}</div>
+          <p><AudioLines size={17} />{phase === "idle" ? "برای صحبت با سنترا، میکروفون را لمس کنید" : interim || mode}</p>
         </div>
 
-        <div className="soha-signals">
+        <div className="sentra-signals">
           {snapshot?.items.map((f) => <Signal key={f.id} feed={f} />)}
           {!snapshot?.items.length && (
-            <div className="soha-signal-empty">
+            <div className="sentra-signal-empty">
               <WifiOff size={17} />
               <span dir="rtl">{offline ? "پایش در دسترس نیست؛ در حال تلاش مجدد…" : "در انتظار پاسخ پایش شبکه…"}</span>
             </div>
           )}
         </div>
 
-        <div className={"soha-banner " + (alarm ? "is-alarm" : complete ? "is-ok" : "is-offline")} role="status" aria-live="polite">
+        <div className={"sentra-banner " + (alarm ? "is-alarm" : complete ? "is-ok" : "is-offline")} role="status" aria-live="polite">
           {alarm ? (
             <>
-              <span className="soha-beacon is-alarm"><Siren size={18} /></span>
-              <div className="soha-banner-copy">
+              <span className="sentra-beacon is-alarm"><Siren size={18} /></span>
+              <div className="sentra-banner-copy">
                 <strong>هشدار فعال · خروج از باند مرجع</strong>
                 <p>{activeAlarms.map((f) => summary(f)).join(" | ")}</p>
               </div>
-              <button type="button" className="soha-banner-btn" onClick={() => setTab("alarms")}>
+              <button type="button" className="sentra-banner-btn" onClick={openAlarms}>
                 <BellRing size={15} /> مرکز هشدار
               </button>
             </>
           ) : offline ? (
             <>
-              <span className="soha-beacon is-offline"><WifiOff size={18} /></span>
-              <div className="soha-banner-copy">
+              <span className="sentra-beacon is-offline"><WifiOff size={18} /></span>
+              <div className="sentra-banner-copy">
                 <strong>ارتباط با پایش قطع است</strong>
                 <p>در حال تلاش مجدد برای دریافت داده از سرور…</p>
               </div>
@@ -650,28 +726,28 @@ export default function Synapse() {
             <><Info size={20}/><strong>{snapshot ? "برای ارزیابی هر دو سیگنال به داده و باند مرجع تازه نیاز است." : "در انتظار نخستین پاسخ پایش"}</strong></>
           ) : (
             <>
-              <span className="soha-beacon is-ok"><ShieldCheck size={18} /></span>
-              <div className="soha-banner-copy">
+              <span className="sentra-beacon is-ok"><ShieldCheck size={18} /></span>
+              <div className="sentra-banner-copy">
                 <strong>{snapshot ? "همهٔ سیگنال‌ها داخل باند مرجع هستند" : "در انتظار نخستین پاسخ پایش"}</strong>
-                <p>{snapshot ? "رصد زنده ادامه دارد؛ هر خروج از باند این‌جا نوشته و صدا می‌شود." : "به محض رسیدن داده، وضعیت ترافیک و سشن‌ها این‌جا نمایش داده می‌شود."}</p>
+                <p>پایش ترافیک و سشن شاد و روبیکا · {voice ? "اعلام صوتی روشن است" : "اعلام صوتی خاموش است"}</p>
               </div>
             </>
           )}
         </div>
       </div>
 
-      <section className="soha-room" dir="rtl">
-        <header className="soha-room-head">
-          <div className="soha-avatar" aria-hidden="true"><Sparkles size={20} /></div>
-          <div className="soha-who">
-            <strong>سیناپس <small>· دستیار هوشمند پایش</small></strong>
-            <span className={"soha-conn" + (online ? " is-on" : "")}>
+      <section className="sentra-room" dir="rtl">
+        <header className="sentra-room-head">
+          <div className="sentra-avatar" aria-hidden="true"><Bot size={23} /></div>
+          <div className="sentra-who">
+            <strong>سنترا <small>· پایش شاد و روبیکا</small></strong>
+            <span className={"sentra-conn" + (online ? " is-on" : "")}>
               <i />{online ? "متصل به پایش زندهٔ شبکه" : offline ? "قطع ارتباط با پایش" : "در حال اتصال…"}
             </span>
           </div>
           <button
             type="button"
-            className="soha-sound"
+            className="sentra-sound"
             aria-pressed={voice}
             onClick={toggleVoice}
             title={voice ? "خاموش کردن پخش صوتی" : "روشن کردن پخش صوتی"}
@@ -682,69 +758,99 @@ export default function Synapse() {
           </button>
         </header>
 
-        <div className="soha-tabs" role="group" aria-label="بخش‌های سیناپس">
-          <button type="button" aria-pressed={tab === "chat"} onClick={() => setTab("chat")}>
+        <div className="sentra-tabs" role="group" aria-label="بخش‌های سنترا">
+          <button type="button" aria-pressed={tab === "alarms"} onClick={openAlarms}>
+            <BellRing size={16} /> مرکز هشدار
+            {activeAlarms.length > 0 && <span className="sentra-badge">{toFa(activeAlarms.length)}</span>}
+          </button>
+          <button type="button" aria-pressed={tab === "chat"} onClick={() => {follow.current=true;setUnread(0);setTab("chat");}}>
             <MessagesSquare size={16} /> گفت‌وگو
           </button>
-          <button type="button" aria-pressed={tab === "alarms"} onClick={() => setTab("alarms")}>
-            <BellRing size={16} /> مرکز هشدار
-            {activeAlarms.length > 0 && <span className="soha-badge">{toFa(activeAlarms.length)}</span>}
-          </button>
-          <div className="soha-tab-actions">
+          <div className="sentra-tab-actions">
             <button type="button" title="دریافت گزارش JSONL" aria-label="دریافت گزارش" disabled={!entries.length} onClick={download}><Download size={16} /></button>
             <button type="button" title="پاک کردن تاریخچهٔ این نشست" aria-label="پاک کردن تاریخچه" disabled={!entries.length} onClick={clearAll}><Trash2 size={16} /></button>
           </div>
         </div>
 
+        <section className="sentra-stream" aria-label="آخرین رخدادهای پایش">
+          <header><strong><Activity size={15}/> جریان رخدادها</strong>
+            <small>{offline ? "ارتباط قطع است" : snapshot ? `یک ساعت اخیر · ${toFa(episodeRows.length)} رخداد` : "در حال اتصال"}</small>
+          </header>
+          <div aria-live="polite" aria-relevant="additions text">
+            {snapshot?.items.map(f=>{
+              const ev = f.events.reduce<Feed["events"][number] | undefined>((a,b)=>!a || b.last>a.last ? b : a,undefined);
+              const pt = current(f);
+              const kind = !pt ? "missing" : ev?.returned===pt.t ? "returned" : pt.state;
+              const stamp = pt?.t;
+              return <button key={f.id} data-kind={kind} onClick={openAlarms}>
+                <b>{traffic(f) ? "ترافیک" : "سشن"}</b>
+                <span>{!pt ? "داده در دسترس نیست" : kind==="returned" ? eventTitles.returned : ev?.end==="open" ? `${SIDE_TEXT[ev.side]} · ${toFa(ev.count)} نمونه` : STATE_TEXT[pt.state]}</span>
+                <bdi>{stamp ? clock.format(stamp) : "—"}</bdi>
+              </button>;
+            })}
+          </div>
+          {tab==="alarms" && away && <button className="sentra-latest" onClick={openAlarms}>
+            ↑ آخرین وضعیت {newest?.kind && `· ${eventTitles[newest.kind]} · ${clock.format(newest.time)}`}
+          </button>}
+        </section>
         {voice && audioLocked && (
-          <div className="soha-unlock" role="status">
+          <div className="sentra-unlock" role="status">
             <Volume2 size={15} />
             <span>برای پخش صوتی هشدارها، یک‌بار روی صفحه کلیک کنید.</span>
             <button type="button" onClick={() => { unlocked.current = true; setAudioLocked(false); pumpRef.current(); }}>فعال‌سازی صدا</button>
           </div>
         )}
-        {notice && <div className="soha-notice" role="status"><Info size={15} /><span>{notice}</span></div>}
+        {notice && <div className="sentra-notice" role="status"><Info size={15} /><span>{notice}</span></div>}
 
         {tab === "chat" ? (
           <>
-            <div className="soha-messages" ref={messages} role="log" aria-live="polite" aria-label="گفت‌وگوی شما با سیناپس">
-              <div className="soha-intro">
-                <div className="soha-intro-head">
-                  <span className="soha-intro-avatar"><Sparkles size={16} /></span>
+            <div className="sentra-messages" ref={messages} role="log" aria-live="polite" aria-label="گفت‌وگوی شما با سنترا"
+              onScroll={e=>{
+                const el=e.currentTarget;
+                follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<36;
+                if(follow.current) setUnread(0);
+              }}>
+              <div className="sentra-intro">
+                <div className="sentra-intro-head">
+                  <span className="sentra-intro-avatar"><Sparkles size={16} /></span>
                   <div><strong>از آخرین نمونه چه تغییری کرده؟</strong><small>{snapshot ? `آخرین بررسی · ${clock.format(snapshot.now)} تهران` : offline ? "قطع ارتباط" : "در حال اتصال"}</small></div>
                 </div>
                 {snapshot?.items.length ? <>
-                  {snapshot.items.map(f => <p className="synapse-change" key={f.id}>{change(f, snapshot.step)}</p>)}
-                  <button className="synapse-report" onClick={() => replay(answer("تغییرات", snapshot))}><Volume2 size={16}/>شنیدن خلاصه</button>
+                  {snapshot.items.map(f => <p className="sentra-change" key={f.id}>{change(f, snapshot.step)}</p>)}
+                  <button className="sentra-report" onClick={() => replay(answer("تغییرات", snapshot))}><Volume2 size={16}/>شنیدن خلاصه</button>
                 </> : <p>{GREETING}</p>}
               </div>
               {chatEntries.map((e, i) => (
-                <ChatMessage key={`${e.time}-${i}`} entry={e} canVoice={voice} onSpeak={() => replay(e.text)} />
+                <ChatMessage key={e.eventId ?? `${e.time}-${i}`} entry={e} canVoice={voice} onSpeak={() => replay(e.kind ? `${eventTitles[e.kind]}، ${e.text}` : e.text)} />
               ))}
               {thinking && (
-                <div className="soha-msg is-soha">
-                  <span className="soha-msg-avatar" aria-hidden="true"><Sparkles size={14} /></span>
-                  <div className="soha-bubble soha-typing" aria-label="سیناپس در حال بررسی داده‌هاست"><i /><i /><i /></div>
+                <div className="sentra-msg is-sentra">
+                  <span className="sentra-msg-avatar" aria-hidden="true"><Sparkles size={14} /></span>
+                  <div className="sentra-bubble sentra-typing" aria-label="سنترا در حال بررسی داده‌هاست"><i /><i /><i /></div>
                 </div>
               )}
             </div>
 
+            {unread>0 && <button className="sentra-unread" onClick={()=>{
+              follow.current=true; setUnread(0);
+              if(messages.current) messages.current.scrollTop=messages.current.scrollHeight;
+            }}>{toFa(unread)} رخداد جدید · رفتن به آخرین پیام ↓</button>}
             {listening && (
-              <div className="soha-live" role="status">
-                <span className="soha-live-dot" />
+              <div className="sentra-live" role="status">
+                <span className="sentra-live-dot" />
                 <span>در حال شنیدن…</span>
                 {interim && <b>«{interim}»</b>}
               </div>
             )}
 
-            <div className="soha-prompts" aria-label="پرسش‌های پیشنهادی">
+            <div className="sentra-prompts" aria-label="پرسش‌های پیشنهادی">
               {PROMPTS.map((q) => <button type="button" key={q} disabled={thinking} onClick={() => send(q)}>{q}</button>)}
             </div>
 
-            <form className="soha-composer" onSubmit={(e) => { e.preventDefault(); send(draft); textInput.current?.focus(); }}>
+            <form className="sentra-composer" onSubmit={(e) => { e.preventDefault(); send(draft); textInput.current?.focus(); }}>
               <button
                 type="button"
-                className={"soha-composer-mic" + (listening ? " is-on" : "")}
+                className={"sentra-composer-mic" + (listening ? " is-on" : "")}
                 onClick={listen}
                 aria-pressed={listening}
                 aria-label={listening ? "توقف شنیدن" : "ورودی صوتی"}
@@ -759,77 +865,89 @@ export default function Synapse() {
                 maxLength={500}
                 onChange={(e) => setDraft(e.target.value)}
                 placeholder={listening ? (interim || "در حال شنیدن صدای شما…") : "بپرسید: وضعیت سشن‌ها چطوره؟"}
-                aria-label="پیام شما به سیناپس"
+                aria-label="پیام شما به سنترا"
               />
-              <button type="submit" className="soha-send" disabled={!draft.trim() || thinking} aria-label="ارسال پیام" title="ارسال">
+              <button type="submit" className="sentra-send" disabled={!draft.trim() || thinking} aria-label="ارسال پیام" title="ارسال">
                 <Send size={17} />
               </button>
             </form>
-            <p className="soha-foot">پاسخ‌ها از دادهٔ زندهٔ پایش ساخته می‌شوند · برای پرسش آزاد هنوز مدل زبانی متصل نشده است</p>
+            <p className="sentra-foot">پاسخ‌ها از دادهٔ زندهٔ پایش ساخته می‌شوند · برای پرسش آزاد هنوز مدل زبانی متصل نشده است</p>
           </>
         ) : (
-          <div className="soha-alarms" role="log" aria-live="polite" aria-label="مرکز هشدار سیناپس">
-            <section className="soha-panel">
+          <div className="sentra-alarms" ref={alarmList} onScroll={e=>setAway(e.currentTarget.scrollTop>150)}
+            aria-label="مرکز هشدار سنترا">
+            <div className="sentra-stats">
+              <div><span>خروج فعال</span><b>{complete || alarm ? toFa(activeAlarms.length) : "—"}</b></div>
+              <div><span>بازگشت در ساعت اخیر</span><b>{snapshot?.items.some(f=>f.metrics.scored>0) ? toFa(episodeRows.filter(r=>r.ev.end==="returned").length) : "—"}</b></div>
+              <div><span>سیگنال تازه</span><b>{snapshot ? `${toFa(snapshot.items.filter(current).length)} از ${toFa(shadSignals.length)}` : "—"}</b></div>
+            </div>
+            <section className="sentra-panel">
               <h3>
-                <span className="soha-panel-icon is-coral"><Siren size={15} /></span>
+                <span className="sentra-panel-icon is-coral"><Siren size={15} /></span>
                 هشدارهای فعال
-                {activeAlarms.length > 0 && <span className="soha-count">{toFa(activeAlarms.length)}</span>}
+                {activeAlarms.length > 0 && <span className="sentra-count">{toFa(activeAlarms.length)}</span>}
               </h3>
               {!snapshot ? (
-                <p className="soha-empty">{offline ? "ارتباط با پایش قطع است؛ به محض برقراری دوباره، وضعیت هشدارها این‌جا به‌روز می‌شود." : "در انتظار پاسخ پایش برای بررسی وضعیت هشدارها…"}</p>
+                <p className="sentra-empty">{offline ? "ارتباط با پایش قطع است؛ به محض برقراری دوباره، وضعیت هشدارها این‌جا به‌روز می‌شود." : "در انتظار پاسخ پایش برای بررسی وضعیت هشدارها…"}</p>
               ) : !alarm && !complete ? (
-                <p className="soha-empty">وضعیت هر دو سیگنال قابل تأیید نیست. داده یا باند مرجع ناقص است.</p>
+                <p className="sentra-empty">وضعیت هر دو سیگنال قابل تأیید نیست. داده یا باند مرجع ناقص است.</p>
               ) : activeAlarms.length === 0 ? (
-                <div className="soha-calm">
-                  <span className="soha-calm-icon"><ShieldCheck size={20} /></span>
+                <div className="sentra-calm">
+                  <span className="sentra-calm-icon"><ShieldCheck size={20} /></span>
                   <div>
                     <strong>همهٔ سیگنال‌ها داخل باند مرجع هستند</strong>
-                    <p>اگر وضعیتی خارج از باند شود، همین‌جا به‌صورت متنی و صوتی اعلام می‌شود.</p>
+                    <p>آخرین نمونهٔ ترافیک و سشن بررسی شد.</p>
                   </div>
                 </div>
               ) : activeAlarms.map((f) => {
                 const p = current(f);
                 if (!p) return null;
                 return (
-                  <article className="soha-alarm-card" key={f.id}>
-                    <span className="soha-alarm-icon"><Siren size={18} /></span>
-                    <div className="soha-alarm-body">
+                  <article className="sentra-alarm-card" key={f.id}>
+                    <span className="sentra-alarm-icon"><Siren size={18} /></span>
+                    <div className="sentra-alarm-body">
                       <strong>{name(f)} · {STATE_TEXT[p.state] ?? p.state}</strong>
                       <p>
                         {format(f, p.value)} در <bdi>{clock.format(p.raw ?? p.t)}</bdi>
                         {p.lo != null && p.hi != null && <> · باند مرجع <bdi dir="ltr">{format(f, p.lo)} – {format(f, p.hi)}</bdi></>}
                       </p>
                     </div>
-                    <button type="button" className="soha-replay" onClick={() => replay(summary(f, true))} title="پخش صوتی هشدار" aria-label="پخش صوتی هشدار"><Volume2 size={15} /></button>
+                    <button type="button" className="sentra-replay" onClick={() => replay(summary(f, true))} title="پخش صوتی هشدار" aria-label="پخش صوتی هشدار"><Volume2 size={15} /></button>
                   </article>
                 );
               })}
             </section>
 
-            <section className="soha-panel">
+            <section className="sentra-panel">
               <h3>
-                <span className="soha-panel-icon is-blue"><BellRing size={15} /></span>
-                اعلام‌های این نشست
-                {sessionAlerts.length > 0 && <span className="soha-count">{toFa(sessionAlerts.length)}</span>}
+                <span className="sentra-panel-icon is-blue"><BellRing size={15} /></span>
+                 خط زمانی هشدارها
+                {sessionAlerts.length > 0 && <span className="sentra-count">{toFa(sessionAlerts.length)}</span>}
               </h3>
-              {sessionAlerts.length === 0 ? (
-                <p className="soha-empty">هنوز خروج یا بازگشتی در این نشست ثبت نشده است. هشدارها هنگام باز بودن سیناپس ثبت می‌شوند.</p>
-              ) : sessionAlerts.slice(0, 8).map((e, i) => (
-                <article className="soha-log-row is-alert" key={`${e.time}-${i}`}>
-                  <span className="soha-log-dot" />
-                  <div><strong>{e.text}</strong><small><bdi>{clock.format(e.time)}</bdi></small></div>
-                  <button type="button" className="soha-replay is-quiet" onClick={() => replay(e.text)} title="پخش دوباره" aria-label="پخش دوباره"><Volume2 size={14} /></button>
+              <div className="sentra-filters" role="group" aria-label="فیلتر خط زمانی">
+                {([["all","همه"],["out","خروج از باند"],["back","بازگشت"],["data","وضعیت داده"]] as const).map(([key,label])=>
+                  <button key={key} aria-pressed={filter===key} onClick={()=>{setFilter(key);setExpanded(false);}}>{label}</button>)}
+              </div>
+              {filtered.length === 0 ? (
+                <p className="sentra-empty">{!snapshot ? "دریافت وضعیت پایش در انتظار اتصال است." : "رخدادی برای این فیلتر ثبت نشده است."}</p>
+              ) : filtered.slice(0,expanded ? filtered.length : 8).map((e) => (
+                <article className="sentra-log-row is-alert" data-kind={e.kind} key={e.eventId ?? `${e.time}-${e.text}`}>
+                  <span className="sentra-log-dot" />
+                  <div><strong>{e.kind && eventTitles[e.kind]}<bdi>{clock.format(e.time)}</bdi></strong><small>{e.text}</small></div>
+                  <button type="button" className="sentra-replay is-quiet" onClick={() => replay(e.kind ? `${eventTitles[e.kind]}، ${e.text}` : e.text)} title="پخش دوباره" aria-label="پخش دوباره"><Volume2 size={14} /></button>
                 </article>
               ))}
+              {filtered.length>8 && <button className="sentra-more" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+                {expanded ? "نمایش کمتر" : `نمایش هر ${toFa(filtered.length)} پیام`}</button>}
             </section>
 
-            <section className="soha-panel">
-              <h3><span className="soha-panel-icon is-violet"><Activity size={15} /></span> رخدادهای ثبت‌شدهٔ پایش · یک ساعت اخیر</h3>
+            <section className="sentra-panel">
+              <h3><span className="sentra-panel-icon is-violet"><Activity size={15} /></span> رخدادهای ثبت‌شدهٔ پایش · یک ساعت اخیر</h3>
               {episodeRows.length === 0 ? (
-                <p className="soha-empty">{snapshot ? "در بازهٔ یک ساعت اخیر رخداد عبور از باندی ثبت نشده است." : "پس از دریافت داده، رخدادهای ثبت‌شده این‌جا نمایش داده می‌شوند."}</p>
-              ) : episodeRows.slice(0, 8).map(({ feed, ev }, i) => (
-                <article className="soha-episode" key={`${feed.id}-${ev.start}-${i}`}>
-                  <span className={"soha-episode-side is-" + ev.side}>{ev.side === "above" ? "بالا" : "پایین"}</span>
+                <p className="sentra-empty">{snapshot ? "در بازهٔ یک ساعت اخیر رخداد عبور از باندی ثبت نشده است." : "پس از دریافت داده، رخدادهای ثبت‌شده این‌جا نمایش داده می‌شوند."}</p>
+              ) : episodeRows.map(({ feed, ev }, i) => (
+                <article className="sentra-episode" key={`${feed.id}-${ev.start}-${i}`}>
+                  <span className={"sentra-episode-side is-" + ev.side}>{ev.side === "above" ? "بالا" : "پایین"}</span>
                   <div>
                     <strong>{name(feed)} · {SIDE_TEXT[ev.side]} در <bdi>{clock.format(ev.start)}</bdi></strong>
                     <small>
@@ -839,7 +957,7 @@ export default function Synapse() {
                   </div>
                   <button
                     type="button"
-                    className="soha-replay is-quiet"
+                    className="sentra-replay is-quiet"
                     onClick={() => replay(episodeText(feed, ev))}
                     title="پخش صوتی این رخداد"
                     aria-label="پخش صوتی این رخداد"
@@ -850,23 +968,23 @@ export default function Synapse() {
               ))}
             </section>
 
-            <section className="soha-panel">
-              <h3><span className="soha-panel-icon is-slate"><Clock3 size={15} /></span> رویدادنگار سیستم</h3>
+            <section className="sentra-panel">
+              <h3><span className="sentra-panel-icon is-slate"><Clock3 size={15} /></span> رویدادنگار سیستم</h3>
               {logs.length === 0 ? (
-                <p className="soha-empty">رخدادی در رویدادنگار این نشست ثبت نشده است.</p>
+                <p className="sentra-empty">رخدادی در رویدادنگار این نشست ثبت نشده است.</p>
               ) : logs.slice(0, 12).map((e, i) => (
-                <article className="soha-log-row" key={`${e.time}-${i}`}>
-                  <span className="soha-log-dot is-muted" />
+                <article className="sentra-log-row" key={`${e.time}-${i}`}>
+                  <span className="sentra-log-dot is-muted" />
                   <div><strong>{e.text}</strong><small><bdi>{clock.format(e.time)}</bdi></small></div>
                 </article>
               ))}
             </section>
 
-            <div className="soha-alarm-tools">
+            <div className="sentra-alarm-tools">
               <button
                 type="button"
-                className="soha-test"
-                onClick={() => replay("این صدای سیناپس است. هشدارهای شبکه با این صدا پخش می‌شوند.")}
+                className="sentra-test"
+                onClick={() => replay("این صدای سنترا است. هشدارهای شبکه با این صدا پخش می‌شوند.")}
               >
                 <Play size={14} /> آزمایش پخش صدا
               </button>

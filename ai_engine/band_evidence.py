@@ -94,9 +94,11 @@ def _limits(db, origin, issued, band, observations, sid=None, *, context, regime
             values = np.abs(residuals)
             q90 = float(np.quantile(values,.90))
             rank = min(len(values), math.ceil((len(values)+1)*TARGET))-1
-            # A few very large misses must not determine the traffic envelope.
+            # A few very large misses must not determine the regular Shad/Rubika
+            # monitoring envelope. Keep this bounded robust cap for both traffic
+            # and sessions; irregular WAN behavior stays unchanged.
             limit = 2.25*q90
-            if sid == 'SHAD_RUBIKA_TRAFFIC':
+            if sid in ('SHAD_RUBIKA_TRAFFIC', 'SHAD_RUBIKA_SESSIONS'):
                 limit = min(1.55*q90, 3.35*float(np.median(values)))
                 limit = max(limit,q90)
             return max(.003, min(float(np.partition(values,rank)[rank]), limit))

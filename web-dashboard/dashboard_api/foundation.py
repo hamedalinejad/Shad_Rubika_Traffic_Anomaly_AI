@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 from collector_v4.grid import STEP_MS, DAY_MS, is_current
 from collector_v4.baseline_source import load_v4_registry
 from collector_v4.grid import timing
-from ai_engine.contracts import SERIES
+from ai_engine.contracts import SERIES, graph_name_for_series
 from ai_engine.graph_config import config
 
 
@@ -49,14 +49,24 @@ def _curves(root, params, sid, clock):
                 if data['status'] == 'ready':
                     data['status'] = 'Stale'
             data['points'] = []
+            data['graph_name'] = graph_name_for_series(sid) or sid
+            data['series_id'] = sid
+            data['model'] = name
             if params.get('summary')==['1']:
                 result[name] = data
                 continue
             dbfile = folder/'history.db' 
             if dbfile.exists():
                 with closing(sqlite3.connect(dbfile.as_uri()+'?mode=ro', uri=True)) as db:
-                    data['points'] = list(db.execute('SELECT * FROM forecasts WHERE t BETWEEN ? AND ? ORDER BY t',
-                                                      (start, min(end, origin or end, now))))
+                    bounds = (start, min(end, origin or end, now))
+                    if config.profile(sid).max_sample_gap_seconds:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_settled'").fetchone():
+                            data['points'] = list(db.execute(
+                                'SELECT t,lo,l,m,u,hi,step FROM native_settled WHERE t BETWEEN ? AND ? ORDER BY t',
+                                bounds))
+                    else:
+                        data['points'] = list(db.execute('SELECT * FROM forecasts WHERE t BETWEEN ? AND ? ORDER BY t',
+                                                         bounds))
             if params.get("future",["1"])[0]=="1" and start <= origin <= end+STEP_MS:
                 data['points'].extend([[origin+i*STEP_MS, *values] for i, values in enumerate(future[:10], 1)])
             result[name] = data

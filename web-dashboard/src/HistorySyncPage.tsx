@@ -3,11 +3,11 @@ import { AlertCircle, CheckCircle2, Database, FileUp, RefreshCw, ShieldCheck, Wa
 import { fetchHistorySyncPreview, fetchHistorySyncStatus, startHistorySync, stopHistorySync, errorMessage } from "./api/client";
 import "./HistorySyncPage.css";
 
-type Query = { graph_id: string; series_id: string; display_name: string };
+type Query = { graph_id: string; graph_name?: string; series_id: string; display_name: string };
 type SyncReport = {
   max_sample_gap_seconds?: number | null;
   status?: string; phase?: string; percent?: number; message?: string;
-  graph_id?: string; mode?: string; days?: number; task_count?: number;
+  graph_id?: string; graph_name?: string; mode?: string; days?: number; task_count?: number;
   completed_tasks?: number; missing_before?: number; missing_after?: number;
   eligible_before?: number; eligible_after?: number; expected_slots?: number;
   inserted_raw_points?: number; moved_to_cold?: number; failed_requests?: number;
@@ -19,7 +19,7 @@ type SyncResponse = { queries: Query[]; running: boolean; progress: SyncReport; 
 type GapRange = { start_ms: number; end_ms: number; missing_slots: number; unusable_slots: number; repair_method: string };
 type SyncPreview = {
   max_sample_gap_seconds?: number | null;
-  ok: boolean; read_only: boolean; graph_id: string; series_id: string; display_name: string;
+  ok: boolean; read_only: boolean; graph_id: string; graph_name?: string; series_id: string; display_name: string;
   days: number; window_from_ms: number; first_expected_slot_ms: number; window_to_exclusive_ms: number;
   last_expected_slot_ms: number; maturity_lag_seconds: number;
   scanned_at_ms: number; expected_slots: number; eligible_slots: number; missing_slots: number;
@@ -93,7 +93,8 @@ export function HistorySyncPage() {
     if (mode === "csv" && csvFile && csvFile.size > 16 * 1024 * 1024) {
       setError("CSV file must be 16 MiB or smaller."); return;
     }
-    if (!window.confirm(`Scan ${days} days of ${graphId} and insert only missing valid 2-minute slots from ${mode === "csv" ? "CSV" : "Grafana"}? Existing values will not be overwritten.`)) return;
+    const selectedName = snapshot?.queries?.find(query => query.graph_id === graphId)?.graph_name || graphId;
+    if (!window.confirm(`Scan ${days} days of ${selectedName} and insert only missing valid 2-minute slots from ${mode === "csv" ? "CSV" : "Grafana"}? Existing values will not be overwritten.`)) return;
     setBusy(true); setError(""); setNotice("");
     try {
       const csvBase64 = mode === "csv" && csvFile ? await fileToBase64(csvFile) : undefined;
@@ -170,7 +171,7 @@ export function HistorySyncPage() {
         <h3><Waves size={16}/> Source and window</h3>
         <label>Collector V4 query
           <select value={graphId} onChange={event => setGraphId(event.target.value)} disabled={working || busy}>
-            {(snapshot?.queries || []).map(query => <option key={query.graph_id} value={query.graph_id}>{query.display_name}{query.display_name !== query.graph_id && ` · ${query.graph_id}`}</option>)}
+            {(snapshot?.queries || []).map(query => <option key={query.graph_id} value={query.graph_id}>{query.graph_name || query.display_name || query.graph_id}</option>)}
           </select>
         </label>
         <label>Sync history (days)
@@ -211,7 +212,7 @@ export function HistorySyncPage() {
         {error && <div className="history-sync-alert" role="alert"><AlertCircle size={16}/>{error}</div>}
         {p.error && <div className="history-sync-alert" role="alert"><AlertCircle size={16}/>{p.error}</div>}
         {notice && <p className="history-sync-notice"><CheckCircle2 size={16}/>{notice}</p>}
-        {successful && <p className="history-sync-notice"><CheckCircle2 size={16}/>{p.graph_id} · No uncovered intervals under the configured sampling policy.</p>}
+        {successful && <p className="history-sync-notice"><CheckCircle2 size={16}/>{p.graph_name || p.graph_id} · No uncovered intervals under the configured sampling policy.</p>}
         {p.status === "partial" && <p className="history-sync-alert"><AlertCircle size={16}/>Review remaining gaps, conflicting values and failed requests.</p>}
       </section>
     </div>
@@ -227,7 +228,7 @@ export function HistorySyncPage() {
       {previewError && <div className="history-sync-alert" role="alert"><AlertCircle size={16}/>{previewError}</div>}
       {preview && <>
         <div className="history-sync-audit-range">
-          <div><span>QUERY</span><strong>{preview.display_name}{preview.display_name!==preview.series_id && ` · ${preview.series_id}`}</strong></div>
+          <div><span>QUERY</span><strong>{preview.graph_name || preview.display_name || preview.graph_id}</strong></div>
           <div><span>REQUESTED WINDOW</span><strong>{preview.days} days</strong></div>
           <div><span>FIRST EXPECTED SLOT</span><strong>{formatIranTime(preview.first_expected_slot_ms)}</strong></div>
           <div><span>LAST EXPECTED SLOT</span><strong>{formatIranTime(preview.last_expected_slot_ms)}</strong></div>

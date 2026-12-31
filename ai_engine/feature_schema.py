@@ -36,3 +36,15 @@ if (len(FEATURE_INDEX) != len(FEATURE_NAMES) or _BOUNDARIES[0] != 0
         or any(a >= b for a, b in zip(_BOUNDARIES, _BOUNDARIES[1:]))):
     raise ValueError("Invalid feature names or group order")
 FEATURE_GROUPS = dict(zip(_GROUP_STARTS, zip(_BOUNDARIES, _BOUNDARIES[1:]), strict=True))
+
+# Extra columns follow (and never renumber) the regular estimator layout.
+NATIVE_FEATURES = ("sample_age_seconds", "previous_sample_interval_seconds",
+                   "observed_bins_30m", "log_change_per_minute")
+NATIVE_NAMES = FEATURE_NAMES + NATIVE_FEATURES
+FEATURE_INDEX.update({name: len(FEATURE_NAMES) + i for i, name in enumerate(NATIVE_FEATURES)})
+
+
+def feature_groups(names):
+    if any(n in names for n in NATIVE_FEATURES):
+        return {**FEATURE_GROUPS, "native_sampling": (len(FEATURE_NAMES), len(NATIVE_NAMES))}
+    return FEATURE_GROUPS

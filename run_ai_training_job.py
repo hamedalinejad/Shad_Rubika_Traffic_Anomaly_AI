@@ -46,12 +46,29 @@ def main() -> int:
     try:
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
+        from system_log import log_event
+        try:
+            log_event("training_job_started", source="ai_training_job", root=root,
+                      message="AI training job started", days=args.days, pid=os.getpid(),
+                      series_ids=list(args.series or []), python=sys.executable)
+        except Exception:
+            pass
         from ai_engine.dual_train import train_all
         write_progress(progress, status="running", phase="modules_loaded", percent=2,
                        days=args.days, message="AI modules loaded; validating Collector V4 history")
         report = train_all(args.days, root, progress, series_ids=args.series)
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
         print(f"[AI Training] Completed in {time.time() - started:.1f}s", flush=True)
+        try:
+            from system_log import log_event
+            log_event("training_job_completed", source="ai_training_job", root=root,
+                      message="AI training job completed", days=args.days,
+                      elapsed_seconds=round(time.time() - started, 2),
+                      generation_id=report.get("model_generation_id"),
+                      graph_names=[item.get("graph_name") for item in report.get("series", [])
+                                   if item.get("graph_name")])
+        except Exception:
+            pass
         return 0
     except BaseException as exc:
         detail = f"{type(exc).__name__}: {exc}"
@@ -60,6 +77,16 @@ def main() -> int:
         write_progress(progress, status="failed", phase="failed", percent=0,
                        days=args.days, error=detail, traceback=traceback.format_exc(),
                        message="Training failed; previous published models were retained")
+        try:
+            root_text = str(root)
+            if root_text not in sys.path:
+                sys.path.insert(0, root_text)
+            from system_log import log_event
+            log_event("training_job_failed", source="ai_training_job", level="error",
+                      root=root, message=detail[:1000], days=args.days,
+                      error_type=type(exc).__name__, series_ids=list(args.series or []))
+        except Exception:
+            pass
         return 1
 
 

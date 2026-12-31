@@ -16,6 +16,8 @@ from urllib.parse import parse_qs
 from collector_v4.collector import load_registry
 from collector_v4.history_sync import MAX_CSV_BYTES, preview_history
 from collector_v4.storage import ROOT, write_json_atomic
+from graph_identity import graph_name_for
+from system_log import log_event
 
 _LOCK = threading.RLock()
 _OUTPUT = ROOT / "data" / "history_sync"
@@ -67,12 +69,20 @@ def _status_locked() -> dict:
     running = _pid_alive(int(process.get("pid") or 0))
     if not running and progress.get("status") in ("running", "starting", "stopping"):
         progress = {**progress, "status": "interrupted", "message": "History sync process ended before reporting completion"}
+    graphs = load_registry()["graphs"]
+    names = {graph["graph_id"]: graph_name_for(graph) for graph in graphs}
+    if isinstance(progress, dict):
+        progress = dict(progress)
+        if progress.get("graph_id") in names:
+            progress.setdefault("graph_name", names[progress["graph_id"]])
+    if isinstance(process, dict) and process.get("graph_id") in names:
+        process = dict(process, graph_name=names[process["graph_id"]])
     return {
         "ok": True,
         "queries": [
-            {"graph_id": graph["graph_id"], "series_id": graph["series_id"],
-             "display_name": graph["display_name"]}
-            for graph in load_registry()["graphs"]
+            {"graph_id": graph["graph_id"], "graph_name": names[graph["graph_id"]],
+             "series_id": graph["series_id"], "display_name": graph.get("display_name", names[graph["graph_id"]])}
+            for graph in graphs
         ],
         "running": running, "progress": progress,
         "started_at_ms": process.get("started_at_ms"),
@@ -80,10 +90,15 @@ def _status_locked() -> dict:
 
 
 def start(payload: dict) -> dict:
-    graph_id, mode = str(payload.get("graph_id", "")), str(payload.get("mode", "grafana"))
+    raw_graph = str(payload.get("graph_id") or payload.get("graph_name") or "").strip()
+    mode = str(payload.get("mode", "grafana"))
     days = int(payload.get("days", 7))
-    if graph_id not in {g["graph_id"] for g in load_registry()["graphs"]}:
+    graphs = load_registry()["graphs"]
+    selected = next((g for g in graphs if raw_graph in {g["graph_id"], g.get("series_id"), graph_name_for(g)}), None)
+    if selected is None:
         raise ValueError("Select a registered Collector V4 query")
+    graph_id = selected["graph_id"]
+    graph_name = graph_name_for(selected)
     if mode not in {"grafana", "csv"} or not 1 <= days <= 365:
         raise ValueError("Invalid source or history window (1..365 days)")
     upload: bytes | None = None
@@ -112,7 +127,7 @@ def start(payload: dict) -> dict:
                 pass
         write_json_atomic(_PROGRESS, {
             "status": "starting", "phase": "starting", "percent": 0,
-            "graph_id": graph_id, "mode": mode, "days": days,
+            "graph_id": graph_id, "graph_name": graph_name, "mode": mode, "days": days,
             "message": "Launching gap-only synchronizer",
             "updated_at_ms": int(time.time() * 1000),
         })
@@ -134,9 +149,15 @@ def start(payload: dict) -> dict:
             raise
         write_json_atomic(_PROCESS, {
             "pid": process.pid, "started_at_ms": int(time.time() * 1000),
-            "graph_id": graph_id, "mode": mode, "days": days,
+            "graph_id": graph_id, "graph_name": graph_name, "mode": mode, "days": days,
         })
-        return {"ok": True, "status": "starting", "pid": process.pid}
+        try:
+            log_event("history_sync_started", graph_name=graph_name, graph_id=graph_id,
+                      series_id=selected.get("series_id"), source="dashboard_history_sync",
+                      message="History sync job launched", mode=mode, days=days, pid=process.pid)
+        except Exception:
+            pass
+        return {"ok": True, "status": "starting", "pid": process.pid, "graph_name": graph_name}
 
 
 def stop() -> dict:
@@ -158,6 +179,14 @@ def stop() -> dict:
             "message": "Stop requested. Already committed rows remain protected.",
             "updated_at_ms": int(time.time() * 1000),
         })
+        try:
+            graph_id = progress.get("graph_id")
+            selected = next((g for g in load_registry()["graphs"] if g["graph_id"] == graph_id), None)
+            log_event("history_sync_stopping", graph_name=graph_name_for(selected) if selected else None,
+                      graph_id=graph_id, source="dashboard_history_sync",
+                      message="History sync stop requested", pid=pid)
+        except Exception:
+            pass
         return {"ok": True, "status": "stopping"}
 
 
@@ -171,7 +200,7 @@ def handle_history_sync_get(handler, path: str, parsed) -> bool:
     if path == "/api/collector/history-sync/preview":
         try:
             query = parse_qs(getattr(parsed, "query", "") or "", keep_blank_values=False)
-            graph_id = str((query.get("graph_id") or [""])[0])
+            graph_id = str((query.get("graph_id") or query.get("graph_name") or [""])[0])
             days = int((query.get("days") or ["7"])[0])
             offset = int((query.get("offset") or ["0"])[0])
             limit = int((query.get("limit") or ["100"])[0])

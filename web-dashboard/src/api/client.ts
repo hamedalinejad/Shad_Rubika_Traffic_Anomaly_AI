@@ -129,18 +129,18 @@ export async function fetchAiShadowCurves(
 }
 
 export async function fetchAiForecastCurves(
-  seriesTimestamps: Record<string, number[]>, includeFuture = true, eventTime = false,
+  seriesTimestamps: Record<string, number[]>, includeFuture = true, eventTime = false, signal?: AbortSignal,
 ): Promise<{ items?: Record<string, AIItem> }> {
   // The range endpoint uses only the first and last canonical slots.
   const ranges = Object.fromEntries(Object.entries(seriesTimestamps).map(([id,times]) =>
     [id, times.length > 2 ? [times[0],times[times.length-1]] : times]));
   return postJson("/api/ai/forecast-curves", {
     series_timestamps: ranges, include_future: includeFuture, event_time:eventTime,
-  });
+  }, signal);
 }
 
-export async function fetchAiStatus(): Promise<AIStatus> {
-  return fetchJson("/api/ai/status");
+export async function fetchAiStatus(signal?: AbortSignal): Promise<AIStatus> {
+  return fetchJson("/api/ai/status", signal);
 }
 
 export async function postShutdown(): Promise<unknown> {

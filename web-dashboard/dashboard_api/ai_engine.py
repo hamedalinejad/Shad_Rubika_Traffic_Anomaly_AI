@@ -27,10 +27,47 @@ from ai_engine.model import STEP_MS, _feature_vector
 from collector_v4.baseline_source import ROOT, load_v4_registry, read_graph_points, latest_eligible_timestamp_ms
 from src.session_spike import compute_short_term_impulse_signal
 
-from ai_engine.contracts import SERIES as SERIES_ORDER, model_contract
+from ai_engine.contracts import (SERIES as SERIES_ORDER, model_contract,
+                                 graph_name_for_series, resolve_series)
 from ai_engine.graph_config import config
 from ai_engine.generation_state import series_generation
+from system_log import log_event
 SERIES = frozenset(SERIES_ORDER)
+GRAPH_NAMES = {sid: graph_name_for_series(sid) or sid for sid in SERIES_ORDER}
+
+
+def _scope_graph_names(scope) -> list[str] | None:
+    if scope is None:
+        return list(GRAPH_NAMES.values())
+    if isinstance(scope, str):
+        scope = [scope]
+    names = []
+    for sid in scope:
+        name = GRAPH_NAMES.get(sid) or sid
+        if name and name not in names:
+            names.append(name)
+    return names or None
+
+
+def _control_log(kind: str, message: str, *, scope=None, level: str = "info", **fields: Any) -> None:
+    try:
+        payload = dict(fields)
+        explicit = payload.get("graph_names")
+        if isinstance(explicit, (list, tuple, set)) and explicit:
+            names = _scope_graph_names(list(explicit))
+        else:
+            names = _scope_graph_names(scope)
+        if names and len(names) > 1:
+            payload["graph_names"] = names
+        elif names:
+            payload.pop("graph_names", None)
+        else:
+            payload.pop("graph_names", None)
+        single = names[0] if names and len(names) == 1 else None
+        log_event(kind, graph_name=single, level=level, source="dashboard_ai",
+                  message=message, **payload)
+    except Exception:
+        pass
 GRID_MS = 120_000
 GRID_PHASE_MS = 60_000
 
@@ -148,11 +185,28 @@ def _spawn(command: list[str], log_path: Path, *, low_resource: bool = False,
     else:
         kwargs["start_new_session"] = True
     try:
-        return subprocess.Popen(
+        process = subprocess.Popen(
             command, cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log,
             stderr=subprocess.STDOUT, close_fds=True, creationflags=flags,
             env=child_env, **kwargs,
         )
+        try:
+            log_event("process_spawned", source="dashboard_ai",
+                      message=f"Spawned {Path(command[1]).name if len(command) > 1 else command[0]}",
+                      pid=process.pid, script=Path(command[1]).name if len(command) > 1 else None,
+                      log_file=str(log_path), low_resource=bool(low_resource))
+        except Exception:
+            pass
+        return process
+    except Exception as exc:
+        try:
+            log_event("process_spawn_failed", source="dashboard_ai", level="error",
+                      message=f"{type(exc).__name__}: {exc}",
+                      script=Path(command[1]).name if len(command) > 1 else None,
+                      log_file=str(log_path), error_type=type(exc).__name__)
+        except Exception:
+            pass
+        raise
     finally:
         log.close()
 
@@ -171,7 +225,14 @@ def _stop_pid(pid: int) -> None:
 
 def _tail(path: Path, limit: int = 18) -> str:
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Status polling must not reread an entire long-running worker log.
+        with path.open("rb") as stream:
+            offset = max(0, stream.seek(0, os.SEEK_END) - 64 * 1024)
+            stream.seek(offset)
+            tail = stream.read(64 * 1024)
+        if offset and b"\n" in tail:
+            tail = tail.split(b"\n", 1)[1]
+        lines = tail.decode("utf-8", errors="replace").splitlines()
         return "\n".join(lines[-limit:])
     except OSError:
         return ""
@@ -244,14 +305,25 @@ def _walkforward_control() -> dict[str, Any]:
 
 
 def _validate_scope(series_ids):
-    if series_ids is not None and (not isinstance(series_ids, list) or not series_ids
-            or any(not isinstance(s, str) or s not in SERIES for s in series_ids)
-            or len(set(series_ids)) != len(series_ids)):
+    """Accept internal series IDs or canonical graph names; return internal IDs."""
+    if series_ids is None:
+        return None
+    if not isinstance(series_ids, list) or not series_ids:
         raise AIAPIError("Invalid series selection")
+    normalized = []
+    for value in series_ids:
+        resolved = resolve_series(value) if isinstance(value, str) else None
+        if not isinstance(value, str) or resolved not in SERIES:
+            raise AIAPIError("Invalid series selection")
+        normalized.append(resolved)
+    if len(set(normalized)) != len(normalized):
+        raise AIAPIError("Invalid series selection")
+    return normalized
 
 
 def _start_walkforward(days: int, *, event_time: bool = False, series_ids=None) -> dict[str, Any]:
-    _validate_scope(series_ids)
+    series_ids = _validate_scope(series_ids)
+    scope_names = _scope_graph_names(series_ids)
     if not 30 <= days <= 365:
         raise AIAPIError("Walk-forward history must be between 30 and 365 days")
     with _CONTROL_LOCK:
@@ -285,12 +357,18 @@ def _start_walkforward(days: int, *, event_time: bool = False, series_ids=None) 
                 "days": days, "error": f"{type(exc).__name__}: {exc}",
                 "message": "Could not launch walk-forward replay",
             })
+            _control_log("walkforward_spawn_failed", f"{type(exc).__name__}: {exc}",
+                         scope=series_ids, level="error", days=days)
             raise
         meta = {
             "pid": process.pid, "started_at_ms": int(time.time() * 1000),
             "days": days, "status": "running", "event_time": event_time,
+            "graph_names": scope_names,
         }
         _write_json(_WALKFORWARD_PROCESS, meta)
+        _control_log("walkforward_started", "Walk-forward historical replay launched",
+                     scope=series_ids, days=days, event_time=bool(event_time),
+                     pid=process.pid, graph_names=scope_names)
         return {"ok": True, "walkforward": meta}
 
 
@@ -300,12 +378,15 @@ def _stop_walkforward() -> dict[str, Any]:
         if not control["running"] or not control["pid"]:
             return {"ok": True, "status": "not_running"}
         _stop_pid(int(control["pid"]))
+        meta = _read_json(_WALKFORWARD_PROCESS) or {}
         _write_json(_WALKFORWARD_PROGRESS, {
             "status": "stopping", "phase": "stopping",
             "percent": int((control.get("progress") or {}).get("percent") or 0),
             "days": control.get("days"),
             "message": "Stop requested; completed historical segments remain safely stored",
         })
+        _control_log("walkforward_stopping", "Walk-forward stop requested",
+                     scope=meta.get("graph_names"), pid=control.get("pid"))
         return {"ok": True, "status": "stopping"}
 
 
@@ -408,7 +489,8 @@ def _model_artifact_status(report: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _start_training(days: int, series_ids=None) -> dict[str, Any]:
-    _validate_scope(series_ids)
+    series_ids = _validate_scope(series_ids)
+    scope_names = _scope_graph_names(series_ids)
     if not 30 <= days <= 365:
         raise AIAPIError("Training window must be between 30 and 365 days")
     with _CONTROL_LOCK:
@@ -431,9 +513,20 @@ def _start_training(days: int, series_ids=None) -> dict[str, Any]:
             _write_json(_TRAIN_PROGRESS, {"status": "failed", "phase": "spawn_failed", "percent": 0,
                                           "days": days, "error": f"{type(exc).__name__}: {exc}",
                                           "message": "Could not launch training process"})
+            _control_log("training_spawn_failed", f"{type(exc).__name__}: {exc}",
+                         scope=series_ids, level="error", days=days)
             raise
-        meta = {"pid": process.pid, "started_at_ms": int(time.time() * 1000), "days": days, "status": "running"}
+        meta = {"pid": process.pid, "started_at_ms": int(time.time() * 1000), "days": days,
+                "status": "running", "series_ids": series_ids or list(SERIES_ORDER),
+                "graph_names": scope_names}
         _write_json(_TRAIN_PROCESS, meta)
+        _write_json(_TRAIN_PROGRESS, {"status": "running", "phase": "launching_process", "percent": 1,
+                                      "days": days, "message": "Training process launched",
+                                      "updated_at_ms": int(time.time() * 1000),
+                                      "graph_names": scope_names})
+        _control_log("training_started", "Batch model training launched", scope=series_ids,
+                     days=days, pid=process.pid, series_ids=series_ids or list(SERIES_ORDER),
+                     graph_names=scope_names)
         return {"ok": True, "training": meta}
 
 
@@ -443,8 +536,12 @@ def _stop_training() -> dict[str, Any]:
         if not control["running"] or not control["pid"]:
             return {"ok": True, "status": "not_running"}
         _stop_pid(int(control["pid"]))
+        meta = _read_json(_TRAIN_PROCESS) or {}
         _write_json(_TRAIN_PROGRESS, {"status": "stopped", "phase": "stopped", "percent": 0,
                                       "message": "Training stopped by dashboard", "updated_at_ms": int(time.time() * 1000)})
+        _control_log("training_stopped", "Training stop requested", level="warning",
+                     scope=meta.get("graph_names") or meta.get("series_ids"),
+                     pid=control.get("pid"))
         return {"ok": True, "status": "stopped"}
 
 
@@ -492,6 +589,8 @@ def _start_worker(days: int, interval: int) -> dict[str, Any]:
         command = [sys.executable, str(ROOT / "run_ai_dual_worker.py"), "--days", str(days), "--interval", str(interval)]
         process = _spawn(command, _OUTPUT / "dual_worker.log", low_resource=True)
         _write_json(_WORKER_PID, {"pid": process.pid, "started_at_ms": int(time.time() * 1000)})
+        _control_log("worker_started", "AI live worker launched", days=days,
+                     interval_seconds=interval, pid=process.pid, graph_names=list(GRAPH_NAMES.values()))
         return {"ok": True, "status": "starting", "pid": process.pid}
 
 
@@ -501,6 +600,8 @@ def _stop_worker() -> dict[str, Any]:
         if not control["running"] or not control["pid"]:
             return {"ok": True, "status": "not_running"}
         _stop_pid(int(control["pid"]))
+        _control_log("worker_stopping", "AI live worker stop requested", level="warning",
+                     pid=control.get("pid"))
         return {"ok": True, "status": "stopping"}
 
 
@@ -569,7 +670,7 @@ def _generate_holdout_replay(
     from ai_engine.normal_context import build_context
     gap = config.profile(series_id).max_sample_gap_seconds
     breaks = source_breaks(own_rows, gap)
-    context = build_context(own_ts, own_values, breaks=breaks if gap else None)
+    context = build_context(own_ts, own_values, breaks=breaks if gap else None, observations=own_rows)
     own_log = np.log1p(context.clean)
     # Native WAN replay uses real observation slots as both origins and targets.
     index_by_ts = {int(timestamp): index for index, timestamp in enumerate(own_ts)}
@@ -602,6 +703,8 @@ def _generate_holdout_replay(
             if index is None or index < 1 or int(target) not in actual_by_ts or int(target) in breaks:
                 continue
             origin = int(own_ts[index - 1])
+            if int(target) - STEP_MS - context.source_times.get(origin, origin) > gap * 1000:
+                continue
             from ai_engine.model import _irregular_feature_vector
             vector = np.asarray([
                 _irregular_feature_vector(own_ts, own_log, int(target), own_map, context, gap)
@@ -800,7 +903,7 @@ def _build_live_preview_bundle(
             own_values = [float(row["value"]) for row in own]
             from ai_engine.normal_context import build_context
             breaks = source_breaks(own, gap)
-            context = build_context(own_ts,own_values, breaks=breaks if gap else None)
+            context = build_context(own_ts,own_values, breaks=breaks if gap else None, observations=own)
             normal_values = context.clean
             if not gap and not feature_window_ready(own_ts, gap, breaks):
                 result["reasons"][sid] = "last_61_source_slots_are_not_contiguous"
@@ -884,7 +987,7 @@ def _build_live_preview_bundle(
                         target = origin + STEP_MS
                         forecast_row = {
                             "target_timestamp_ms": target,
-                            "forecast_origin_ms": origin,
+                            "forecast_origin_ms": int(own_ts[-1]) if gap else origin,
                             **prediction,
                             "actual": None,
                             "model_version": MODEL_VERSION,
@@ -1377,9 +1480,10 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
         try:
             with _STATUS_CACHE_LOCK:
                 cached = _STATUS_CACHE.get("payload")
-                if cached is not None and time.monotonic() - float(_STATUS_CACHE.get("at") or 0.0) < _STATUS_CACHE_SECONDS:
-                    handler.send_json(200, cached)
-                    return True
+                fresh = time.monotonic() - float(_STATUS_CACHE.get("at") or 0.0) < _STATUS_CACHE_SECONDS
+            if cached is not None and fresh:
+                handler.send_json(200, cached)
+                return True
             output = ROOT / "data" / "ai_engine"
             report_path = output / "dual_training_report.json"
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
@@ -1400,6 +1504,7 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
                 "training_control": _training_control(),
                 "worker_control": worker_control,
                 "walkforward_control": _walkforward_control(),
+                "graph_names": dict(GRAPH_NAMES),
                 "engine": "lightgbm_catboost_river_v6",
             }
             with _STATUS_CACHE_LOCK:
@@ -1407,6 +1512,11 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
                 _STATUS_CACHE["payload"] = payload
             handler.send_json(200, payload)
         except Exception as exc:
+            try:
+                log_event("ai_status_error", source="dashboard_ai", level="error",
+                          message=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                pass
             handler.send_json(503, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         return True
     return False

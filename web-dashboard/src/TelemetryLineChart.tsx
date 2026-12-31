@@ -1,5 +1,6 @@
 import { isMonitoredSeries } from "./monitoredSeries";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { axisTime, modelGapDetector, previousSamples } from "./sampling";
 import { createChart, LineSeries, LineStyle, PriceScaleMode, type MouseEventParams, type IChartApi, type Time } from "lightweight-charts";
 import { changeLabel, MomentCard, useChartInspector, type DetailRow } from "./ChartInspector";
 
@@ -25,9 +26,7 @@ const fmt = (value?: number, unit?: string) => {
 const sourceClock = new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Tehran",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
 const visibleTimeFormatter = (time: Time): string => {
   if (typeof time !== "number") return String(time);
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Tehran", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).format(new Date(time * 1000));
+  return axisTime(time);
 };
 
 export type TelemetryLineItem = {
@@ -47,7 +46,7 @@ type TelemetryProps = {
   windowFromMs?: number | null;
   windowToMs?: number | null;
 };
-export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWindow,canNavigateLater=false,windowFromMs,windowToMs}:TelemetryProps) {
+function TelemetryPlot({series,bands,thresholds,label,onNavigateWindow,canNavigateLater=false,windowFromMs,windowToMs}:TelemetryProps) {
   const host=useRef<HTMLDivElement>(null), chartRef=useRef<IChartApi|null>(null);
   const visibleRangeRef=useRef<{from:Time;to:Time}|null>(null);
   const followLatestRef=useRef(true);
@@ -55,6 +54,7 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
   const {time, position, pinned, bind, inspect, keys, hint} = useChartInspector();
   const index = useMemo(()=>series.map(item=>({
     item,
+    previous:item.maxGapSeconds ? previousSamples(item.points.map(p=>Math.floor(p.timestamp_ms/1000)*1000),item.maxGapSeconds) : null,
     actual:new Map(item.points.map(p=>[Math.floor(p.timestamp_ms/1000)*1000,p] as const)),
     baseline:new Map(item.baseline.map(p=>[Math.floor(p.timestamp_ms/1000)*1000,p] as const)),
   })),[series]);
@@ -87,15 +87,22 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
   useEffect(()=>{
     if(!host.current||!series.length||!allTimes.length)return;
     const chart=createChart(host.current,{autoSize:true,height:310,layout:{background:{color:"#fff"},textColor:"#52657a",fontFamily:"Inter, Segoe UI, sans-serif",fontSize:11},grid:{vertLines:{color:"#edf2f7"},horzLines:{color:"#e8eef5"}},crosshair:{mode:0,vertLine:{color:"#64748b",width:1,style:LineStyle.Dashed,labelBackgroundColor:"#334155"},horzLine:{color:"#94a3b8",width:1,style:LineStyle.Dotted,labelBackgroundColor:"#334155"}},rightPriceScale:{borderColor:"#dce5ee",autoScale:true,mode:logScaleRef.current?PriceScaleMode.Logarithmic:PriceScaleMode.Normal,scaleMargins:{top:.12,bottom:.12}},timeScale:{borderColor:"#dce5ee",timeVisible:true,secondsVisible:false,rightOffset:2,minBarSpacing:.5,tickMarkFormatter:visibleTimeFormatter},localization:{locale:"en-GB",timeFormatter:visibleTimeFormatter},handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:false},handleScale:{axisPressedMouseMove:{price:true,time:true},mouseWheel:true,pinch:true,axisDoubleClickReset:true}});
+    chart.applyOptions({layout:{attributionLogo:false}});
     chartRef.current=chart;
+    let baselineGap: ReturnType<typeof modelGapDetector> | undefined;
     const gapData=(rows:Array<{timestamp_ms:number;value:number}>,maxGapSeconds?:number|null)=>{
       const sorted=rows.slice().sort((a,b)=>a.timestamp_ms-b.timestamp_ms);
       const ordered=sorted.reduce<Array<{timestamp_ms:number;value:number}>>((acc,p)=>{const second=Math.floor(p.timestamp_ms/1000);if(acc.length&&Math.floor(acc[acc.length-1].timestamp_ms/1000)===second)acc[acc.length-1]=p;else acc.push(p);return acc;},[]);
       const deltas=ordered.slice(1).map((p,i)=>p.timestamp_ms-ordered[i].timestamp_ms).filter(d=>d>0).sort((a,b)=>a-b);
       const typical=deltas.length?deltas[Math.floor((deltas.length-1)/2)]:120000;
-      const out:Array<{time:Time; value?:number}>=[];
+      const out:Array<{time:Time; value?:number;color?:string}>=[];
       const maxInterval=maxGapSeconds ? maxGapSeconds*1000 : Math.max(120000,typical*1.5);
-      ordered.forEach((p,i)=>{if(i&&p.timestamp_ms-ordered[i-1].timestamp_ms>maxInterval){const missing=Math.floor((ordered[i-1].timestamp_ms+p.timestamp_ms)/2000);out.push({time:missing as Time});}out.push({time:Math.floor(p.timestamp_ms/1000) as Time,value:p.value});});
+      ordered.forEach((p,i)=>{
+        const next = ordered[i+1];
+        const gap = next && (!maxGapSeconds && baselineGap
+          ? baselineGap(p.timestamp_ms,next.timestamp_ms) : next.timestamp_ms-p.timestamp_ms>maxInterval);
+        out.push({time:Math.floor(p.timestamp_ms/1000) as Time,value:p.value,...(gap ? {color:"transparent"} : {})});
+      });
       // Explicit whitespace anchors preserve the full requested source window.
       // Without them fitContent() compresses a 24h request to the last 5–6h if
       // the earlier portion contains no eligible samples. No values are filled.
@@ -114,6 +121,8 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
       line.setData(gapData(clean,maxGapSeconds));
     };
     for(const item of series){
+      baselineGap = baselineVisible && item.maxGapSeconds
+        ? modelGapDetector(item.points.map(p=>p.timestamp_ms),item.maxGapSeconds) : undefined;
       if(bands.outer){
         add(item.label+" 80% lower","#9ac4ee",item.baseline.filter(p=>typeof p.low==="number").map(p=>({timestamp_ms:p.timestamp_ms,value:p.low as number})),1,LineStyle.Dashed,false,item.unit);
         add(item.label+" 80% upper","#9ac4ee",item.baseline.filter(p=>typeof p.high==="number").map(p=>({timestamp_ms:p.timestamp_ms,value:p.high as number})),1,LineStyle.Dashed,false,item.unit);
@@ -173,7 +182,7 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(updateFollowState);
       unbind();chart.unsubscribeCrosshairMove(cross);chart.remove();chartRef.current=null;
     };
-  },[series,bands,thresholds,allTimes,windowFromMs,windowToMs,bind,inspect]);
+  },[series,bands,thresholds,baselineVisible,allTimes,windowFromMs,windowToMs,bind,inspect]);
   const toggleLogScale = () => {
     if (!canUseLogScale) return;
     const next = !logScaleRef.current;
@@ -186,12 +195,15 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
   };
   const zoom=(factor:number)=>{const c=chartRef.current,r=c?.timeScale().getVisibleRange();if(!c||!r||typeof r.from!=="number"||typeof r.to!=="number")return;const mid=(r.from+r.to)/2,half=(r.to-r.from)*factor/2;c.timeScale().setVisibleRange({from:Math.max(allTimes[0]/1000,mid-half) as Time,to:Math.min(allTimes[allTimes.length-1]/1000,mid+half) as Time});};
   const rows: DetailRow[] = [];
-  if(time!=null) for(const {item,actual,baseline} of index){
+  if(time!=null) for(const {item,actual,baseline,previous} of index){
     const point = actual.get(time), ref = baseline.get(time);
     const metric = (v?:number|null)=>fmt(v??undefined,item.unit);
     rows.push({label:item.label,color:item.color,value:metric(point?.value)});
     if(point?.sourceTime!=null && point.sourceTime!==time) rows.push({label:"زمان منبع",value:sourceClock.format(point.sourceTime)});
-    if(isMonitoredSeries(item.key) && point) rows.push({label:"تغییر دو دقیقه‌ای",value:changeLabel(point.value,actual.get(time-120000)?.value)});
+    if(isMonitoredSeries(item.key) && point) {
+      const prior = previous ? previous.get(time) : time-120000;
+      if (prior != null) rows.push({label:previous ? `تغییر در ${(time-prior)/1000} ثانیه` : "تغییر دو دقیقه‌ای",value:changeLabel(point.value,actual.get(prior)?.value)});
+    }
     if(!ref || !baselineVisible) continue;
     rows.push({label:"مبنا",value:metric(ref.value),color:"#c026d3"});
     if(point) rows.push({label:"اختلاف واقعی با مبنا",value:changeLabel(point.value,ref.value)});
@@ -215,3 +227,24 @@ export function TelemetryLineChart({series,bands,thresholds,label,onNavigateWind
     <small className="formula-v3-pro-foot">{allTimes.length.toLocaleString("en-US")} timestamps · {span>0?(span/3600000).toFixed(2)+" hours loaded":"single timestamp"} · no candle aggregation · line gaps preserved · wheel/pinch zoom · drag pan</small>
   </section>;
 }
+
+// Status and AI refreshes rebuild the parent props even when the plot is unchanged.
+export const TelemetryLineChart = memo(TelemetryPlot, (a,b) =>
+  a.label===b.label && a.onNavigateWindow===b.onNavigateWindow && a.canNavigateLater===b.canNavigateLater &&
+  a.windowFromMs===b.windowFromMs && a.windowToMs===b.windowToMs &&
+  a.bands.inner===b.bands.inner && a.bands.outer===b.bands.outer && a.bands.median===b.bands.median &&
+  a.thresholds.abovePercent===b.thresholds.abovePercent && a.thresholds.belowPercent===b.thresholds.belowPercent &&
+  a.series.length===b.series.length && a.series.every((s,i)=>{
+    const t=b.series[i];
+    return s.key===t.key && s.label===t.label && s.color===t.color && s.unit===t.unit &&
+      s.semantic===t.semantic && s.maxGapSeconds===t.maxGapSeconds &&
+      s.points.length===t.points.length && s.baseline.length===t.baseline.length &&
+      s.points.every((p,j)=>{
+        const q=t.points[j];
+        return p.timestamp_ms===q.timestamp_ms && p.sourceTime===q.sourceTime && p.value===q.value;
+      }) && s.baseline.every((p,j)=>{
+        const q=t.baseline[j];
+        return p.timestamp_ms===q.timestamp_ms && p.value===q.value && p.low===q.low && p.high===q.high &&
+          p.innerLow===q.innerLow && p.innerHigh===q.innerHigh;
+      });
+  }));

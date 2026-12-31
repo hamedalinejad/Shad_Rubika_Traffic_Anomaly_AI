@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlite_support import connect_sqlite
+from graph_identity import graph_name_for
+from system_log import log_event
 
 _timing_lock = threading.Lock()
 _timings = {}
@@ -195,11 +197,21 @@ class GraphStore:
                 stats["max_wait_ms"] = max(wait_ms, stats["max_wait_ms"])
                 stats["max_held_ms"] = max(held_ms, stats["max_held_ms"])
                 stats["total_wait_ms"] = round(stats["total_wait_ms"] + wait_ms, 2)
-            if end - start >= 1:
-                logging.getLogger(__name__).warning(
-                    "Slow snapshot graph=%s pid=%s acquired=%s wait=%.3fs held=%.3fs",
-                    self.graph["graph_id"], os.getpid(), acquired is not None,
-                    (acquired or end) - start, end - (acquired or end))
+                if end - start >= 1:
+                    logging.getLogger(__name__).warning(
+                        "Slow snapshot graph=%s pid=%s acquired=%s wait=%.3fs held=%.3fs",
+                        self.graph["graph_id"], os.getpid(), acquired is not None,
+                        (acquired or end) - start, end - (acquired or end))
+                    try:
+                        log_event(
+                            "snapshot_lock_slow", graph_name=graph_name_for(self.graph),
+                            graph_id=self.graph.get("graph_id"), series_id=self.graph.get("series_id"),
+                            level="warning", source="collector_v4_storage",
+                            message="Slow snapshot lock", wait_ms=wait_ms, held_ms=held_ms,
+                            acquired=acquired is not None, pid=os.getpid(),
+                        )
+                    except Exception:
+                        pass
 
     @staticmethod
     @contextmanager
@@ -459,8 +471,9 @@ class GraphStore:
         if not self.metadata_path.exists():
             self._write_metadata({
                 "schema_version": 1,
+                "graph_name": graph_name_for(self.graph),
                 "graph_id": self.graph["graph_id"],
-                "display_name": self.graph["display_name"],
+                "display_name": self.graph.get("display_name") or graph_name_for(self.graph),
                 "series_id": self.graph["series_id"],
                 "query_file": self.graph["query_file"],
                 "itemid": self.graph["itemid"],
@@ -487,6 +500,10 @@ class GraphStore:
             })
 
     def _write_metadata(self, data: dict) -> None:
+        try:
+            data["graph_name"] = graph_name_for(self.graph)
+        except (ValueError, TypeError, KeyError):
+            pass
         data["updated_at_utc"] = utc_now()
         write_json_atomic(self.metadata_path, data)
 
@@ -945,7 +962,8 @@ class GraphStore:
         )
         coverage_ratio = min(1.0, total / expected) if expected > 0 else 0.0
         meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        meta.update({key: self.graph[key] for key in ("graph_id", "series_id", "display_name", "query_file")})
+        meta.update({key: self.graph[key] for key in ("graph_id", "series_id", "display_name", "query_file") if key in self.graph})
+        meta["graph_name"] = graph_name_for(self.graph)
         meta["coverage"] = {
             "first_timestamp_ms": first,
             "last_timestamp_ms": last,

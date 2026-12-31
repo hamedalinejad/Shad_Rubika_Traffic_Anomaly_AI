@@ -273,7 +273,7 @@ def analyse(rows: list[dict], end_ms: int, cfg: Settings, *, days: int = 7, fore
                 trend *= .65
                 # Allow small persistent errors to follow a normal ramp, even
                 # with fewer than three weeks of references. Never chase a jump.
-                if (len(streak) >= 2 or not weekly) and value > 0 and abs(error) < max(.065, min(.10, 4 * sigma)):
+                if len(streak) >= 2 and value > 0 and abs(error) < max(.065, min(.10, 4 * sigma)):
                     correction = min(abs(error), max(floor, 2 * sigma))
                     fast += math.copysign(.80 * correction, error)
                     slow += math.copysign(.25 * correction, error)

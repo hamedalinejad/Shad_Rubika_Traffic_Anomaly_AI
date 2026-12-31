@@ -59,7 +59,7 @@ class Family:
         x, y = windows[:, :CONTEXT], windows[:, None, CONTEXT:]
         predictions = self.predict(x)
         # Balance low and high volume hours using the local level known at origin.
-        scale = x[:, -30:].median(dim=1).values.clamp_min(1)
+        scale = x[:, -30:].nanmedian(dim=1).values.clamp_min(1)
         measured = torch.isfinite(y)
         err = torch.where(measured, y - predictions, 0.) / scale[:,None,None]
         if fitting:
@@ -74,22 +74,36 @@ class Family:
         # Keep all ten horizons and give the operational two-minute horizon
         # more weight in both fitting and model selection.
         count = measured[:, 0].sum(dim=1).clamp_min(1)
-        loss = .65*quantile.sum(dim=1)/count + .35*quantile[:, 0]
-        return loss, err[:, 2, 0].abs()
+        mean_loss = quantile.sum(dim=1)/count
+        first = measured[:, 0, 0]
+        loss = torch.where(first, .65*mean_loss + .35*quantile[:, 0], mean_loss)
+        return loss, err[first, 2, 0].abs()
 
     @torch.no_grad()
     def _quality(self, valid):
         # Keep peak CPU memory bounded when the validation window grows.
         parts = [self._losses(batch) for batch in valid.split(4)]
-        return tuple(float(torch.cat(values).mean()) for values in zip(*parts))
+        loss, one_step = (torch.cat(values) for values in zip(*parts))
+        return float(loss.mean()), float(one_step.mean()) if one_step.numel() else None
 
-    def train_head(self, windows, reserve, protected=None):
+    def train_head(self, windows, reserve, protected=None, *, fresh=None):
         train, valid = windows[:-reserve], windows[-reserve:]
         previous = self.snapshot()
         # Inner chronological block for early stopping. The newest reserve
         # is used only to choose between frozen candidates after fitting.
         stop_n = min(16, max(2,len(train)//6))
         fit, stop = train[:-stop_n], train[-stop_n:]
+        if fresh is not None:
+            # Keep the entire reserve out of fitting even if only its tail is new.
+            valid = valid[-fresh:]
+            keep = fit[:, CONTEXT:].isfinite().any(1)
+            if protected is not None:
+                protected = protected[:len(fit)][keep]
+            fit = fit[keep]
+            stop = stop[stop[:, CONTEXT:].isfinite().any(1)]
+            valid = valid[valid[:, CONTEXT:].isfinite().any(1)]
+            if len(fit) < 4 or len(stop) < 2 or len(valid) < 8:
+                raise ValueError("Insufficient measured targets for chronological selection")
         start_loss = self._quality(stop)[0]
         self.head.load_state_dict(self.base)
         if start_loss <= self._quality(stop)[0]:
@@ -117,11 +131,17 @@ class Family:
             self.head.load_state_dict(state)
             scores[key] = self._quality(valid)
         old = scores["previous"]
+        # Sparse WAN windows may have no measured first step. Require a
+        # larger aggregate gain and audit how much first-step evidence exists.
+        margin = .02 if fresh is not None else .005
         accepted = [k for k,pair in scores.items()
-                    if pair[0]<.995*old[0] and pair[1]<=1.01*old[1]]
+                    if pair[0]<(1-margin)*old[0] and (old[1] is None or pair[1]<=1.01*old[1])]
         chosen = min(accepted,key=lambda k:scores[k][0]) if accepted else "previous"
         self.head.load_state_dict(candidates[chosen])
         return dict(selected=chosen, candidate_loss=scores["trained"][0], previous_loss=old[0],
                     base_loss=scores["base"][0], one_step_error={k:v[1] for k,v in scores.items()},
                     train_windows=len(fit), validation_windows=len(valid),
-                    early_stop_windows=stop_n, best_epoch=best_epoch)
+                     early_stop_windows=len(stop), best_epoch=best_epoch, selection_margin=margin,
+                     one_step_validation_n=int(valid[:, CONTEXT].isfinite().sum()),
+                     train_targets_by_step=fit[:, CONTEXT:].isfinite().sum(0).tolist(),
+                     validation_targets_by_step=valid[:, CONTEXT:].isfinite().sum(0).tolist())

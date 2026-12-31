@@ -1,6 +1,7 @@
 import { isMonitoredSeries } from "./monitoredSeries";
 import "./compare.css";
 import { useReviewLayers, useEpisodeReview, useEpisodeData, referenceLabels, type Sample } from "./EpisodeReview";
+import { actualChartTimestamp, axisTime, modelGapDetector, previousSamples } from "./sampling";
 import { modelKeys, modelColors, modelNames, selectModels } from "./ModelEvidence";
 import { fetchJson } from "./api/client";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
@@ -122,11 +123,12 @@ function withWindowWhitespace<T extends { time: UTCTimestamp }>(
   fromTime: UTCTimestamp | null,
   toTime: UTCTimestamp | null,
   breakGaps=true,
-  maxGapSeconds=120,
+  maxGapSeconds:number | ((a:number,b:number)=>boolean)=120,
 ): Array<T | { time: UTCTimestamp }> {
   const sorted = [...new Map(points.map(p=>[p.time,p] as const)).values()].sort((a,b)=>a.time-b.time);
   const result: Array<T | { time: UTCTimestamp }> = sorted.map((p,i)=>
-    breakGaps && sorted[i+1] && sorted[i+1].time-p.time>maxGapSeconds && "value" in p
+    breakGaps && sorted[i+1] && (typeof maxGapSeconds==="number"
+      ? sorted[i+1].time-p.time>maxGapSeconds : maxGapSeconds(p.time*1000,sorted[i+1].time*1000)) && "value" in p
       ? {...p, color:"transparent"} : p);
   const present = new Set(points.map((point) => Number(point.time)));
   if (fromTime !== null && !present.has(Number(fromTime))) result.push({ time: fromTime });
@@ -221,19 +223,6 @@ function formatTime(timestamp: number): string {
     hourCycle: "h23",
   }).format(new Date(timestamp));
 }
-function canonicalSlotTimestamp(timestampMs: number): number {
-  const gridMs = 120_000;
-  const phaseMs = 60_000;
-  const remainder = ((Math.trunc(timestampMs) - phaseMs) % gridMs + gridMs) % gridMs;
-  const signedOffset = remainder <= gridMs / 2 ? remainder : remainder - gridMs;
-  return Math.trunc(timestampMs) - signedOffset;
-}
-export function actualChartTimestamp(point: Pick<ActualPoint,"timestamp_ms"|"baseline_slot_timestamp_ms">): number {
-  const slot = Number(point.baseline_slot_timestamp_ms);
-  return Number.isSafeInteger(slot) && slot > 0 && slot === canonicalSlotTimestamp(slot)
-    ? slot
-    : canonicalSlotTimestamp(Number(point.timestamp_ms));
-}
 const families = [
   { id: "toto", label: "Toto 2.0 · 22M", color: "#e44e96" },
   { id: "chronos", label: "Chronos-3 Mini", color: "#16a34a" }
@@ -255,7 +244,7 @@ function treeCurve(points:ModelPoint[]|undefined,key:"lightgbm"|"catboost",rows:
   if (source==="replay") return (points??[]).flatMap(p=>p.source_kind==="walkforward_replay" ? [p] :
     p.walkforward_point ? [p.walkforward_point] : []);
   if (source==="issued") points=points?.filter(p=>p.source_kind==="live_candidate" &&
-    p.status==="FORECAST_PENDING");
+    (p.status==="FORECAST_PENDING" || (p.forecast_horizon_steps ?? 1)>1));
   const values=new Map((points??[]).filter(p=>Number.isFinite(p.timestamp_ms)).map(p=>[p.timestamp_ms,p]));
   for (const row of rows) {
     const b=row.bands[key];
@@ -389,14 +378,7 @@ function quantile(values: number[], q: number): number | null {
 }
 function visibleTimeFormatter(time: Time): string {
   if (typeof time !== "number") return String(time);
-  return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Tehran",
-    day: "2-digit",
-    month: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date(Number(time) * 1000));
+  return axisTime(time);
 }
 
 class PredictionBandRenderer implements IPrimitivePaneRenderer {
@@ -484,11 +466,11 @@ class PredictionBandPaneView implements IPrimitivePaneView {
     }
     const scale = chart.timeScale();
     const points = this.source.data;
-    const deltas = points.slice(1)
-      .map((point, index) => point.timestamp_ms - points[index].timestamp_ms)
-      .filter((value) => value > 0);
-    const cadence = median(deltas) ?? 120_000;
-    const maxGap = this.source.maxGapMs ?? Math.max(120_000, cadence * 1.5);
+    if (!this.show50 && !this.show80) {
+      this.segments = [];
+      this.currentRenderer = null;
+      return;
+    }
     const segments: RenderPoint[][] = [];
     let current: RenderPoint[] = [];
     let previousTimestamp: number | null = null;
@@ -506,7 +488,7 @@ class PredictionBandPaneView implements IPrimitivePaneView {
         previousTimestamp = point.timestamp_ms;
         continue;
       }
-      if (previousTimestamp !== null && point.timestamp_ms - previousTimestamp > maxGap) flush();
+      if (previousTimestamp !== null && this.source.isGap(previousTimestamp, point.timestamp_ms)) flush();
       const x = scale.timeToCoordinate(point.time);
       const lower50 = finite(point.lower50) ? series.priceToCoordinate(point.lower50) : null;
       const upper50 = finite(point.upper50) ? series.priceToCoordinate(point.upper50) : null;
@@ -548,7 +530,7 @@ class PredictionBandPrimitive implements ISeriesPrimitive<Time> {
   private readonly paneView: PredictionBandPaneView;
   private sourceData: BandPoint[];
   private requestUpdate: (() => void) | null = null;
-  maxGapMs: number | null = null;
+  isGap = (a:number,b:number) => b-a > 120000;
   chart: IChartApi | null = null;
   series: ISeriesApi<SeriesType> | null = null;
 
@@ -561,7 +543,13 @@ class PredictionBandPrimitive implements ISeriesPrimitive<Time> {
     return this.sourceData;
   }
 
-  setData(data: BandPoint[]): void {
+  setData(data: BandPoint[], gap?: (a:number,b:number)=>boolean): void {
+    if (gap) this.isGap = gap;
+    else {
+      const deltas = data.slice(1).map((p,i)=>p.timestamp_ms-data[i].timestamp_ms).filter(d=>d>0);
+      const limit = Math.max(120000,(median(deltas) ?? 120000)*1.5);
+      this.isGap = (a,b)=>b-a>limit;
+    }
     this.sourceData = data;
     this.updateAllViews();
   }
@@ -570,11 +558,6 @@ class PredictionBandPrimitive implements ISeriesPrimitive<Time> {
     this.paneView.setVisibility(show50, show80);
     this.paneView.update();
     this.requestUpdate?.();
-  }
-
-  setMaxGap(seconds?: number | null): void {
-    this.maxGapMs = finite(seconds) && Number(seconds) > 0 ? Number(seconds) * 1000 : null;
-    this.updateAllViews();
   }
 
   attached(param: SeriesAttachedParameter<Time>): void {
@@ -749,6 +732,16 @@ export function FormulaV3AnalysisChart({
     ? new Map(series.points.map(p=>[p.timestamp_ms,p.value] as const)) : null,
     [frozenMode,series.max_sample_gap_seconds,series.points]);
   const sid = monitored && !frozenMode ? (series.series_id ?? null) : null;
+  const timing = useMemo(()=>{
+    if (!native || !series.max_sample_gap_seconds || !nativeSlotTime) return undefined;
+    const times = Array.from(native.keys());
+    return {
+      slots: nativeSlotTime,
+      bySample: new Map(Array.from(nativeSlotTime,([slot,t])=>[t,slot] as const)),
+      previous: previousSamples(times,series.max_sample_gap_seconds),
+      gap: modelGapDetector(times,series.max_sample_gap_seconds),
+    };
+  },[native,nativeSlotTime,series.max_sample_gap_seconds]);
   const episodeData=useEpisodeData(sid,!!historical,liveByTime);
   const [treeSource,setTreeSource]=useState("auto");
   const aiLightgbmPoints=useMemo(()=>remapNativeModelPoints(
@@ -833,7 +826,7 @@ export function FormulaV3AnalysisChart({
     const dataLastTime = chartRows[chartRows.length - 1]?.time ?? null;
     const firstTime = fromTime ?? dataFirstTime;
     const lastTime = toTime ?? dataLastTime;
-    const gapSeconds = series.max_sample_gap_seconds || 120;
+    const gapSeconds = timing?.gap ?? 120;
     return {
       bands: chartRows.filter(({ point }) =>
         finite(point.lower_50) && finite(point.upper_50) &&
@@ -851,7 +844,7 @@ export function FormulaV3AnalysisChart({
       observed: withWindowWhitespace(native
         ? Array.from(native, ([stamp,value])=>({time:toChartTime(stamp),value}))
         : chartRows.filter((row) => finite(row.actual)).map((row) => ({ time: row.time, value: row.actual as number })),
-        fromTime, toTime, true, gapSeconds),
+        fromTime, toTime, true, series.max_sample_gap_seconds || 120),
       aiLightgbmExpected: withWindowWhitespace(chartRows.filter((row) => row.aiLightgbm && row.aiLightgbm.status !== "FORECAST_PENDING" && finite(row.aiLightgbm.expected))
         .map((row) => ({ time: row.time, value: row.aiLightgbm?.expected as number })), fromTime, toTime, true, gapSeconds),
       aiLightgbmFuture: withWindowWhitespace((() => {
@@ -908,7 +901,7 @@ export function FormulaV3AnalysisChart({
       firstTime,
       lastTime,
     };
-  }, [future, chartRows, monitored, windowFromMs, windowToMs, native, series.max_sample_gap_seconds]);
+  }, [future, chartRows, monitored, windowFromMs, windowToMs, native, timing, series.max_sample_gap_seconds]);
   const canUseLogScale = useMemo(() => {
     const chartYValues = [
       // withWindowWhitespace intentionally adds time-only points at the
@@ -1028,7 +1021,7 @@ export function FormulaV3AnalysisChart({
 
     const chartOptions = {
       autoSize: true,
-      layout: { background: { color: "transparent" }, textColor: "#64748b", fontSize: 11 },
+      layout: { attributionLogo: false, background: { color: "transparent" }, textColor: "#64748b", fontSize: 11 },
       grid: {
         vertLines: { color: "rgba(148, 163, 184, 0.12)" },
         horzLines: { color: "rgba(148, 163, 184, 0.16)" },
@@ -1452,8 +1445,7 @@ export function FormulaV3AnalysisChart({
     observed.setData(chartInput.observed);
     spikeUp.setData(chartInput.spikeUp);
     spikeDown.setData(chartInput.spikeDown);
-    band.setMaxGap(series.max_sample_gap_seconds);
-    band.setData(chartInput.bands);
+    band.setData(chartInput.bands, timing?.gap);
     z.setData(chartInput.z);
     zSpike.setData(chartInput.spikeScore);
 
@@ -1504,7 +1496,7 @@ export function FormulaV3AnalysisChart({
     }
     chartDataLengthRef.current = native ? guideTimes.length : chartRows.length;
     chartLastTimestampRef.current = chartRows.length ? Number(chartRows[chartRows.length - 1].time) : null;
-  }, [chartInput, chartRows, series.unit, native]);
+  }, [chartInput, chartRows, series.unit, native, timing]);
 
   useEffect(() => {
     mainChartRef.current?.priceScale("right").applyOptions({
@@ -1902,8 +1894,9 @@ export function FormulaV3AnalysisChart({
   const [visibleModels, setVisibleModels] = useState<Record<string,boolean>>({toto:true,chronos:true});
   const [intervals, setIntervals] = useState<Record<string,boolean>>(() =>
     sid ? Object.fromEntries(families.map(({id})=>[id+"80",true])) : {});
+  const reviewTime = cursor == null ? undefined : timing?.bySample.get(cursor) ?? cursor;
   const review = useEpisodeReview(layers,mainChartRef,sid,series.unit,episodeData,eventFocus || showObserved,eventFocus,
-    cursor ?? undefined,formatMetric,(from,to)=>{
+    reviewTime,formatMetric,(from,to)=>{
       const chart=mainChartRef.current;
       if (!chart || from>=to) return;
       const previous=chart.timeScale().getVisibleRange();
@@ -1915,7 +1908,7 @@ export function FormulaV3AnalysisChart({
       setRangePreset("custom");
       chart.priceScale("right").applyOptions({autoScale:true});
       chart.timeScale().setVisibleRange({from:toChartTime(from),to:toChartTime(to)});
-    });
+    },timing);
   function layout(mode:string, focusModel=layers.model){
     const predictionBands=mode==="forecast80";
     const compare=mode==="compare" || predictionBands, solo=mode==="solo";
@@ -1947,14 +1940,17 @@ export function FormulaV3AnalysisChart({
       // Only restore an actual archived one-step publication, never interpolate.
       for (const row of episodeData.rows) {
         const b = row.bands[id];
-        if (!b?.published || points.has(row.t) || (item?.origin && row.t > item.origin)) continue;
+        if (!b?.published || (points.has(row.t) && (points.get(row.t)?.[6] ?? 1)===1) ||
+            (item?.origin && row.t > item.origin)) continue;
         const values = [b.lo,b.l,b.mid,b.u,b.hi];
         if (values.every(finite)) points.set(row.t,[row.t,...values]);
       }
-      if (item || points.size) data[id] = {...(item ?? {status:"Archive only"}), points:[...points.values()].sort((a,b)=>a[0]-b[0])};
+      if (item || points.size) data[id] = {...(item ?? {status:"Archive only"}), points:[...points.values()]
+        .map(row=>timing?.slots.has(row[0]) ? [timing.slots.get(row[0])!, ...row.slice(1)] : row)
+        .sort((a,b)=>a[0]-b[0])};
     }
     return data;
-  }, [foundation,foundationWindowKey,episodeData.rows,historical]);
+  }, [foundation,foundationWindowKey,episodeData.rows,historical,timing]);
   useEffect(() => {
     if (!sid) return;
     const controller = new AbortController();
@@ -1971,7 +1967,7 @@ export function FormulaV3AnalysisChart({
       } finally { busy = false; }
     };
     void refresh();
-    const timer = window.setInterval(() => {
+    const timer = historical ? undefined : window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
     }, 20000);
     return () => { controller.abort(); window.clearInterval(timer); };
@@ -2004,19 +2000,20 @@ export function FormulaV3AnalysisChart({
         const rows = enabled ? (item?.points ?? []).filter(r=> i===5 ? future && !historical && item?.status==="ready" && r[0]>origin : (future && i!==2) || r[0]<=origin) : [];
         const values = rows.flatMap((r,j) => {
           const point = {time:toChartTime(r[0]), value:r[i===5 ? 3 : i+1]};
-          return rows[j+1] && rows[j+1][0]-r[0]>120000 ? [{...point,color:"transparent"}] : [point];
+          const next = rows[j+1];
+          return next && (timing ? timing.gap(r[0],next[0]) : next[0]-r[0]>120000) ? [{...point,color:"transparent"}] : [point];
         });
         line.setData(values);
         line.applyOptions({visible:enabled});
       });
     }
-  }, [future, activeData, visibleModels, intervals, sid, series.unit, historical,eventFocus]);
+  }, [future, activeData, visibleModels, intervals, sid, series.unit, historical,eventFocus,timing]);
 
   const foundationIndex = useMemo(()=>new Map(families.map(({id})=>
     [id,new Map((activeData[id]?.points ?? []).map(row=>[row[0], row] as const))] as const)),[activeData]);
   const hovered = cursor == null ? undefined : selectedRow;
   const displayedActual = native && cursor != null ? native.get(cursor) : hovered?.actual;
-  const sample = cursor == null ? undefined : episodeData.index.get(cursor);
+  const sample = reviewTime == null ? undefined : episodeData.index.get(reviewTime);
   const pendingBands = !historical && !episodeData.report?.stale && cursor===episodeData.end+120000
     ? episodeData.report?.pending : undefined;
   const cursorBands = sample?.bands??pendingBands;
@@ -2044,9 +2041,10 @@ export function FormulaV3AnalysisChart({
   const actual = native ? displayedActual : displayedActual ?? sample?.value;
   const details: DetailRow[] = [];
   if (cursor != null) {
-    const prior = native ? native.get(cursor-120000) : rowsByTime.get(cursor - 120000)?.actual;
+    const previous = timing ? timing.previous.get(cursor) : cursor-120000;
+    const prior = previous == null ? undefined : native ? native.get(previous) : rowsByTime.get(previous)?.actual;
     details.push({label:"واقعی",color:"#2563eb",value:formatMetric(actual,series.unit),
-      note:finite(actual) && finite(prior) && prior !== 0 ? changeLabel(actual,prior)+" / 2m" : undefined});
+      note:finite(actual) && finite(prior) && prior !== 0 && previous != null ? changeLabel(actual,prior)+(timing ? ` / ${(cursor-previous)/1000}s` : " / 2m") : undefined});
     if (native && !finite(actual) && finite(hovered?.actual))
       details.push({label:"آخرین مشاهدهٔ بازهٔ مدل", value:formatMetric(hovered.actual,series.unit)});
     for (const entry of legend) {
@@ -2074,7 +2072,7 @@ export function FormulaV3AnalysisChart({
       if (!layers.bands[k] && !(eventFocus && k===layers.model)) continue;
       const band=cursorBands?.[k];
       const source=band?.origin_context?.reference_source;
-      const previous=episodeData.index.get(cursor-120000)?.bands[k]?.origin_context?.reference_source;
+      const previous=episodeData.index.get((reviewTime ?? cursor)-120000)?.bands[k]?.origin_context?.reference_source;
       details.push({label:`رخداد · ${modelNames[k]}`,color:modelColors[k],
         value:finite(band?.lower) && finite(band?.upper)
           ? `${formatMetric(band.lower,series.unit)} – ${formatMetric(band.upper,series.unit)}`
@@ -2140,7 +2138,8 @@ export function FormulaV3AnalysisChart({
               }}>View forecast · +20m</button>}
             {info?.trained && <small>Validation loss · candidate {info.candidate_loss?.toPrecision(4)} / prior {info.previous_loss?.toPrecision(4)}</small>}
             {!eventFocus && visibleModels[id] && <div className="moment-foundation">
-              {selectedRow ? <>{formatTime(selectedRow[0])} · {formatMetric(selectedRow[3],series.unit)} · 80% {formatMetric(selectedRow[1],series.unit)} – {formatMetric(selectedRow[5],series.unit)}</> :
+              {selectedRow ? <>{formatTime(selectedRow[0])} · {formatMetric(selectedRow[3],series.unit)} · 80% {formatMetric(selectedRow[1],series.unit)} – {formatMetric(selectedRow[5],series.unit)}
+                {selectedRow[6] > 1 && ` · Horizon ${selectedRow[6]*2} min`}</> :
                 <span dir="rtl">برای این زمان پیش‌بینی ثبت نشده است.</span>}
             </div>}
           </div>;

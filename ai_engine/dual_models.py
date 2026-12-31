@@ -21,9 +21,10 @@ from ai_engine.model import (
 )
 from ai_engine.graph_config import Profile, config
 
+from ai_engine.feature_schema import feature_groups
 from ai_engine.contracts import (
     DUAL_ENGINE_VERSION as ENGINE_VERSION, DUAL_MODEL_VERSION as MODEL_VERSION,  # noqa: F401 - public contracts
-    FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,  # noqa: F401
+    SHAD_SERIES, FROZEN_SHADOW_SCHEMA, TREE_MODELS as MODEL_KEYS,  # noqa: F401
 )
 try:
     _requested_threads = int(os.environ.get("SHADRUBIKA_AI_THREADS", "4"))
@@ -42,6 +43,7 @@ CATBOOST_PARAMS = {
     "l2_leaf_reg": 4.0, "random_seed": 42, "verbose": False,
     "allow_writing_files": False,
 }
+SELECTION_HYSTERESIS = 0.02
 
 
 def model_artifact_path(output: Path, series_id: str, model_key: str,
@@ -81,7 +83,7 @@ def split_counts(n: int, profile: Profile = Profile()) -> tuple[int, int, int]:
 def _project(X, names):
     """Keep causal anchors and evaluation baselines outside estimator inputs."""
     if names == FEATURE_NAMES:
-        return X
+        return X[:, :len(FEATURE_NAMES)]
     return X[:, [FEATURE_INDEX[n] for n in names]]
 
 
@@ -89,7 +91,7 @@ def _fit_candidate(fit, key, X, y, progress, weights, profile):
     names = profile.feature_names
     fitted = fit(_project(X, names), y - _anchors(X), progress,
                  weights=weights, params=dict(getattr(profile, key)))
-    if names == FEATURE_NAMES:
+    if names == FEATURE_NAMES and X.shape[1] == len(FEATURE_NAMES):
         return fitted
     return {"columns": names, "estimator": fitted}
 
@@ -179,7 +181,8 @@ def _fit_catboost(X: np.ndarray, y: np.ndarray, progress: Callable[[int, int], N
 
 
 def _anchors(X: np.ndarray) -> np.ndarray:
-    if X.shape[1] == len(FEATURE_NAMES):
+    from ai_engine.feature_schema import NATIVE_NAMES
+    if X.shape[1] in (len(FEATURE_NAMES), len(NATIVE_NAMES)):
         return X[:, FEATURE_INDEX["guarded_anchor"]]
     if X.shape[1] == 44:  # Frozen v11 schema.
         return X[:, -1]
@@ -451,7 +454,7 @@ def _feature_importance_summary(model_key: str, model: Any) -> dict[str, Any]:
         top = [{"feature": names[int(index)], "importance_pct": round(float(normalized[index]), 4)}
                for index in order[:15] if normalized[index] > 0]
         group_share = {}
-        for group, (start, stop) in FEATURE_GROUPS.items():
+        for group, (start, stop) in feature_groups(names).items():
             group_share[group] = round(float(sum(normalized[i] for i, n in enumerate(names) if start <= FEATURE_INDEX[n] < stop)), 4)
         return {
             "status": "ok", "method": method, "top_features": top,
@@ -509,7 +512,7 @@ def _feature_matrix_diagnostics(X: np.ndarray, y: np.ndarray, names=FEATURE_NAME
                     correlations.append((abs(corr), feature, corr, len(values)))
         per_feature[feature] = item
     groups = {}
-    for name, (start, stop) in FEATURE_GROUPS.items():
+    for name, (start, stop) in feature_groups(names).items():
         indices = [i for i, n in enumerate(names) if start <= FEATURE_INDEX[n] < stop]
         block = X[:, indices]
         groups[name] = {
@@ -549,7 +552,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                      peer_timestamps_ms: list[int], peer_values: list[float],
                      output: Path,
                      progress_callback: Callable[..., None] | None = None,
-                     model_generation_id: str | None = None, *, breaks=()) -> dict[str, Any]:
+                     model_generation_id: str | None = None, *, breaks=(), observations=None) -> dict[str, Any]:
     profile = config.profile(series_id)
     generation_id = str(model_generation_id or uuid.uuid4().hex)
     training_started = time.perf_counter()
@@ -557,7 +560,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     if progress_callback:
         progress_callback("preparing", "started", 0, 1)
     from ai_engine.normal_context import build_context
-    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None)
+    context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None,
+                            observations=observations)
     irregular = bool(profile.max_sample_gap_seconds)
     X, y, target_ts, _actual_values = build_feature_rows(
         timestamps_ms, values, peer_timestamps_ms, peer_values,
@@ -617,6 +621,30 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     results: dict[str, Any] = {}
     holdout_predictions: dict[str, list[dict[str, Any]]] = {}
     selection_losses: dict[str, float] = {}
+    incumbent = output.parent / "dual_training_report.json"
+    old_report = json.loads(incumbent.read_text(encoding="utf8")) if incumbent.is_file() else {}
+    previous_winner = None
+    validation_ts = target_ts[calibration_start:calibration_start+validation_n]
+    eligible = np.ones(validation_n, dtype=bool)
+    guarded = series_id in SHAD_SERIES or irregular
+    calibration_mask = np.ones(len(calibration_y), dtype=bool)
+    if irregular:
+        cal_ts = target_ts[calibration_start+validation_n:test_start]
+        calibration_mask = np.array([int(t) not in context.blocked
+                                     or context.label(int(t), int(cal_ts[-1])) == "EXPECTED_TREND"
+                                     for t in cal_ts])
+        if calibration_mask.sum() < 60:
+            raise ValueError(f"{series_id}: insufficient eligible WAN calibration targets")
+        # Prefer the actual live horizon when enough adjacent bins exist.
+        adjacent = calibration_mask & np.array([int(t)-STEP_MS in context.raw for t in cal_ts])
+        if adjacent.sum() >= 60:
+            calibration_mask = adjacent
+    if guarded:
+        eligible = np.array([int(t) not in context.blocked
+                             or context.label(int(t), int(validation_ts[-1])) == "EXPECTED_TREND"
+                             for t in validation_ts])
+        if eligible.sum() < 60:
+            raise ValueError(f"{series_id}: fewer than 60 eligible validation targets; defer publication")
     for key in profile.tree_models:
         model = models_by_key[key]
         quantile_crossing: dict[str, Any] = {}
@@ -625,10 +653,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         validation_q = predict_quantiles(key, model, validation_X, validation_crossing)
         decision = "initial"
         comparison = {}
-        incumbent = output.parent / "dual_training_report.json"
         prior = None
-        if incumbent.exists():
-            old_report = json.loads(incumbent.read_text(encoding="utf8"))
+        if old_report:
             previous = model_artifact_path(output.parent, series_id, key, old_report)
             if previous.is_file():
                 try:
@@ -642,7 +668,12 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 and prior.get("series_id")==series_id and prior.get("model_key")==key):
             # Only compare on targets after the incumbent's selection window.
             cutoff = prior.get("comparison_end_ms", prior.get("selection_end_ms",prior.get("validation_end_timestamp_ms",0)))
-            mask = target_ts[calibration_start:calibration_start+validation_n] > max(cutoff,prior["training_cutoff_timestamp_ms"])
+            if guarded and any(
+                item.get("series_id") == series_id and item.get("winner_by_selection_pinball") == key
+                for item in old_report.get("series", [])
+            ):
+                previous_winner = key
+            mask = eligible & (validation_ts > max(cutoff,prior["training_cutoff_timestamp_ms"]))
             if prior["training_cutoff_timestamp_ms"] >= target_ts[calibration_start]:
                 raise ValueError("History does not advance the previous training cutoff")
             prior_crossing = {}
@@ -663,7 +694,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                                         else "pinball_or_mae_threshold")
             else:
                 decision = "promoted"
-        selection_losses[key] = _mean_pinball_loss(validation_y, validation_q)
+        selection_losses[key] = _mean_pinball_loss(
+            validation_y[eligible], {q: v[eligible] for q, v in validation_q.items()})
         validation_actual_raw = np.maximum(0.0, np.expm1(validation_y))
         validation_median_raw = np.maximum(0.0, np.expm1(validation_q[0.50]))
         validation_error_raw = validation_median_raw - validation_actual_raw
@@ -709,7 +741,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         else:
             persistence = np.array([context.raw[int(t)-STEP_MS] for t in target_ts[test_start:]])
         metrics, pad50, pad80 = _metrics(
-            test_y, test_q, calibration_y, cal_q, target_ts[test_start:],
+            test_y, test_q, calibration_y[calibration_mask],
+            {q: v[calibration_mask] for q, v in cal_q.items()}, target_ts[test_start:],
             naive_prediction_log=persistence,
             baseline_predictions_log={
                 "persistence_last_observation": persistence,
@@ -725,6 +758,22 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         upper50 = test_q[0.75] + pad50
         lower80 = test_q[0.10] - pad80
         upper80 = test_q[0.90] + pad80
+        if irregular:
+            metrics["calibration_eligible_n"] = int(calibration_mask.sum())
+            stamps = target_ts[test_start:]
+            steps = (stamps - ordered_source_ts[np.searchsorted(ordered_source_ts, stamps)-1]) // STEP_MS
+            horizons = {}
+            for h in np.unique(steps):
+                subset = steps == h
+                actual = _actual_values[test_start:][subset]
+                model_error = float(np.abs(np.expm1(test_q[.5][subset])-actual).sum())
+                naive_error = float(np.abs(np.expm1(persistence[subset])-actual).sum())
+                total = float(actual.sum())
+                horizons[str(int(h))] = dict(
+                    n=int(subset.sum()), wape_pct=100*model_error/total if total else None,
+                    persistence_wape_pct=100*naive_error/total if total else None,
+                    coverage_80=float(np.mean((lower80[subset] <= test_y[subset]) &
+                                              (test_y[subset] <= upper80[subset]))))
         replay_rows: list[dict[str, Any]] = []
         for row_index, target_timestamp in enumerate(target_ts[test_start:]):
             actual_log = float(test_y[row_index])
@@ -752,7 +801,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 "lightgbm": {**LIGHTGBM_PARAMS, **dict(profile.lightgbm), "alpha": "per_quantile", "n_jobs": TRAIN_THREADS},
                 "catboost": {**CATBOOST_PARAMS, **dict(profile.catboost), "loss_function": "MultiQuantile", "thread_count": TRAIN_THREADS},
                 "train_threads": TRAIN_THREADS, "quantiles": list(QUANTILES),
-                "feature_formula": feature_formula_config(profile.feature_names),
+                "feature_formula": feature_formula_config(profile.feature_names, irregular=irregular),
             },
             "trained_at_ms": int(time.time() * 1000),
             "training_cutoff_timestamp_ms": int(target_ts[calibration_start - 1]),
@@ -785,6 +834,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         seed_path = output/"online"/f"river_{series_id.lower()}_{key}_v5.joblib"
         seed_ts = target_ts[calibration_start+validation_n:test_start]
         residual = calibration_y-cal_q[.50]
+        if irregular:
+            residual[np.array([int(t)-STEP_MS not in context.raw for t in seed_ts])] = np.nan
         residual[np.array([int(t) in context.blocked and context.label(int(t), int(seed_ts[-1])) != "EXPECTED_TREND"
                            for t in seed_ts],dtype=bool)] = np.nan
         payload["river_gain"] = seed(seed_path, _project(calibration_X, profile.feature_names), residual, seed_ts)
@@ -800,6 +851,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             except OSError:
                 pass
         results[key] = {
+            **({"holdout_by_horizon_steps": horizons,
+                "calibration_scope": "one_step" if adjacent.sum() >= 60 else "next_observation"}
+               if irregular else {}),
             "model_file": model_path.name, "metrics": metrics, "decision":decision, "river_gain":payload["river_gain"],
             "skipped_gap_targets": skipped,
             "feature_coverage_pct": round(100 * len(y) / possible_targets, 2),
@@ -840,7 +894,17 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
 
     # Candidate selection uses a dedicated earlier validation slice. The final
     # chronological holdout remains untouched for final out-of-sample reporting.
-    winner = min(profile.tree_models, key=lambda key: selection_losses[key])
+    best_winner = min(profile.tree_models, key=lambda key: selection_losses[key])
+    winner = best_winner
+    if previous_winner is None:
+        selection_reason = "minimum_validation_pinball"
+    elif previous_winner == best_winner:
+        selection_reason = "incumbent_leads_validation"
+    elif selection_losses[best_winner] < selection_losses[previous_winner] * (1.0 - SELECTION_HYSTERESIS):
+        selection_reason = "challenger_exceeds_hysteresis_margin"
+    else:
+        winner = previous_winner
+        selection_reason = "incumbent_within_hysteresis_margin"
     holdout_losses = {key: results[key]["metrics"]["mean_pinball_loss"] for key in profile.tree_models}
     holdout_best = min(holdout_losses.values())
     leaders = [key for key, loss in holdout_losses.items() if loss == holdout_best]
@@ -878,7 +942,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 "small_window_policy": f"Reserve {profile.min_train_rows} fit rows; reduce holdout to 500 before reducing combined validation/calibration to 300.",
                 "validation_policy": "first_half_of_reserved_calibration_window",
             },
-            "feature_formula": feature_formula_config(profile.feature_names),
+            "feature_formula": feature_formula_config(profile.feature_names, irregular=irregular),
         },
         "winner_by_selection_pinball": winner,
         "winner_by_holdout_pinball": leaders[0] if len(leaders) == 1 else None,
@@ -888,6 +952,14 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "used_for_selection": False,
         },
         "selection_metric": "validation_mean_pinball_loss",
+        "selection_policy": {
+            "hysteresis_relative_margin": SELECTION_HYSTERESIS if guarded else 0.,
+            "eligible_validation_rows": int(eligible.sum()),
+            "best_validation_model": best_winner,
+            "previous_winner": previous_winner,
+            "selected_model": winner,
+            "reason": selection_reason,
+        },
         "models": results,
         # Internal payload consumed by dual_train and deliberately excluded from the public JSON report.
         "_holdout_predictions": holdout_predictions,
@@ -1005,8 +1077,11 @@ def live_feature_dict(timestamps_ms: list[int], values: list[float],
         # a fake origin observation.
         if not timestamps_ms:
             raise ValueError("Need at least one prior observation for native prediction")
-        ts_all = np.asarray(timestamps_ms, dtype=np.int64)
-        log_all = np.log1p(np.maximum(np.asarray(values, dtype=float), 0.0))
+        # Weekly history lives in context.raw. Only the last 61 bins can
+        # contribute to the short lags, plus one preceding as-of sample.
+        start = -62 if context is not None else 0
+        ts_all = np.asarray(timestamps_ms[start:], dtype=np.int64)
+        log_all = np.log1p(np.maximum(np.asarray(values[start:], dtype=float), 0.0))
         if np.any(np.diff(ts_all) <= 0):
             order = np.argsort(ts_all, kind="stable")
             ts_all, log_all = ts_all[order], log_all[order]
@@ -1047,10 +1122,10 @@ def live_feature_dict(timestamps_ms: list[int], values: list[float],
             for i, v in enumerate(vector)}
 
 
-def river_feature_dict(model_features: dict[str, float], names=FEATURE_NAMES) -> dict[str, float]:
+def river_feature_dict(model_features: dict[str, float], names=None) -> dict[str, float]:
     """Create finite, explicit missingness features for River and JSON persistence."""
     result: dict[str, float] = {}
-    if names != FEATURE_NAMES:
+    if names is not None and (names != FEATURE_NAMES or len(model_features) != len(names)):
         model_features = {f"f{i}": model_features[f"f{FEATURE_INDEX[n]}"] for i, n in enumerate(names)}
     for key, raw in model_features.items():
         value = float(raw)

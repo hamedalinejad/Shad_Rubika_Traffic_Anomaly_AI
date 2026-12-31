@@ -24,6 +24,7 @@ from ai_engine.dual_state import DualStateStore
 from ai_engine.state import AIStateStore
 from ai_engine.train_shadow import SERIES, canonical_rows
 from ai_engine.graph_config import config
+from ai_engine.contracts import graph_name_for_series
 
 
 def _quantile(values: list[float], q: float) -> float | None:
@@ -305,7 +306,7 @@ def _train_all(days, root, progress_file, scope=SERIES):
                 sid, [int(r["timestamp_ms"]) for r in own], [float(r["value"]) for r in own],
                 [], [], staging,
                 progress_callback=model_progress,
-                breaks=breaks,
+                breaks=breaks, observations=own if gap else None,
                 model_generation_id=generation_id,
             )
         except Exception as exc:
@@ -315,6 +316,7 @@ def _train_all(days, root, progress_file, scope=SERIES):
             del own
         if not isinstance(result, dict) or result.get("series_id") != sid:
             raise ValueError(f"{sid}: training result has an invalid series identity")
+        result["graph_name"] = (registry.get(sid) or {}).get("graph_name") or graph_name_for_series(sid) or sid
         models = result.get("models")
         winner = result.get("winner_by_selection_pinball") or result.get("winner_by_holdout_pinball")
         if not isinstance(models, dict) or set(models) != set(config.profile(sid).tree_models) or winner not in models:
@@ -415,6 +417,8 @@ def _train_all(days, root, progress_file, scope=SERIES):
     shutil.rmtree(staging, ignore_errors=True)
 
     report = {
+        "graph_names": {item["series_id"]: item.get("graph_name")
+                        for item in results if item.get("series_id")},
         "engine": "Shad/Rubika Dual Candidate + River Online Residual Learning",
         "engine_version": ENGINE_VERSION, "model_version": MODEL_VERSION, "feature_version": FEATURE_VERSION, "status": "ready_for_shadow",
         "model_generation_id": generation_id,
@@ -437,7 +441,7 @@ def _train_all(days, root, progress_file, scope=SERIES):
                   for key in result["models"]}
             for sid, result in ((item["series_id"], item) for item in results)
         },
-        "comparison_policy": "candidate selection uses a dedicated earlier validation slice; conformal padding uses a separate calibration slice; final holdout is untouched for out-of-sample reporting; live selection uses paired settled forecasts",
+        "comparison_policy": "Separate validation, calibration and untouched holdout. Shad/Rubika and WAN use guarded validation with a 2% switching margin and paired processed non-impulse live forecasts with a 3% margin.",
         "river_policy": "separate online residual learner for each series/model; update only after the actual arrives; impulse samples excluded; residual target clipped to +/-0.15 log units; schema v3 persists the last applied target timestamp for crash-safe recovery",
         "forecast_policy": "10-step recursive rolling horizon per candidate; every cycle refreshes all still-future targets from the newest actual origin; settled targets are immutable",
         "series_policy": "own_signal_only", "unavailable": unavailable,
