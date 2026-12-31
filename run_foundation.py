@@ -281,7 +281,8 @@ def archive(path, origin, now, preds, version, observations, *, context=None, sh
             head_event(path, 'forecast_gap', gap)
         from ai_engine.band_evidence import record
         record(path.parents[3],path.parent.name,path.name,origin,version,preds[0],observations,
-               context=context, shadow=shadow, residual_shadow=residual[0][2] if residual else None)
+               context=context, shadow=shadow, residual_shadow=residual[0][2] if residual else None,
+               following=preds[1:])
     return gap
 
 

@@ -4,6 +4,7 @@ import json
 import math
 import sqlite3
 import time
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ class DualStateStore:
                 features_json TEXT NOT NULL, actual REAL, settled_at_ms INTEGER,
                 river_updated INTEGER NOT NULL DEFAULT 0,
                 impulse_excluded INTEGER NOT NULL DEFAULT 0,
+                one_step INTEGER NOT NULL DEFAULT 0,
                 model_version INTEGER NOT NULL,
                 PRIMARY KEY(series_id, model_key, target_timestamp_ms)
             );
@@ -109,6 +111,8 @@ class DualStateStore:
                 conn.execute("ALTER TABLE candidate_forecasts ADD COLUMN receipt_status TEXT")
             if "river_applied" not in forecast_columns:
                 conn.execute("ALTER TABLE candidate_forecasts ADD COLUMN river_applied INTEGER NOT NULL DEFAULT 0")
+            if "one_step" not in forecast_columns:
+                conn.execute("ALTER TABLE candidate_forecasts ADD COLUMN one_step INTEGER NOT NULL DEFAULT 0")
             candidate_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(candidate_state)")}
             if "river_last_update_timestamp_ms" not in candidate_columns:
                 conn.execute(
@@ -566,6 +570,10 @@ class DualStateStore:
             return []
         from ai_engine.band_evidence import _receipt
         by_slot = {int(r["timestamp_ms"]): r for r in rows}
+        from collector_v4.grid import source_breaks
+        gap = config.profile(series_id).max_sample_gap_seconds
+        observed_slots = sorted(by_slot) if gap else []
+        breaks = source_breaks((by_slot[t] for t in observed_slots), gap)
         with self.connect() as conn:
             found = conn.execute("""SELECT * FROM candidate_forecasts WHERE series_id=?
                 AND actual IS NULL AND receipt_status IS NULL AND target_timestamp_ms BETWEEN ? AND ?
@@ -588,9 +596,18 @@ class DualStateStore:
                         (reason, series_id, item["model_key"], item["target_timestamp_ms"]))
                     continue
                 actual = float(observed["value"])
-                conn.execute("UPDATE candidate_forecasts SET actual=?,settled_at_ms=? WHERE series_id=? AND model_key=? AND target_timestamp_ms=? AND actual IS NULL",
-                             (actual, now, series_id, item["model_key"], item["target_timestamp_ms"]))
+                target_ms = int(item["target_timestamp_ms"])
+                origin_ms = int(item["forecast_origin_ms"])
+                expected_origin = target_ms - STEP_MS
+                if gap:
+                    index = bisect_left(observed_slots, target_ms)
+                    if index > 0 and target_ms not in breaks:
+                        expected_origin = observed_slots[index - 1]
+                one_step = int(origin_ms == expected_origin)
+                conn.execute("UPDATE candidate_forecasts SET actual=?,settled_at_ms=?,one_step=? WHERE series_id=? AND model_key=? AND target_timestamp_ms=? AND actual IS NULL",
+                             (actual, now, one_step, series_id, item["model_key"], target_ms))
                 item["actual"] = actual
+                item["one_step"] = one_step
                 result.append(item)
             return result
 
@@ -613,13 +630,13 @@ class DualStateStore:
     def one_step_status(self, series_id, target_ms, keys):
         """Inspect the stored target, including longer horizons left after a skipped origin."""
         with self.connect() as conn:
-            rows = conn.execute("""SELECT model_key,forecast_origin_ms,model_version,actual,receipt_status
+            rows = conn.execute("""SELECT model_key,forecast_origin_ms,model_version,actual,receipt_status,one_step
                 FROM candidate_forecasts WHERE series_id=? AND target_timestamp_ms=?""",
                 (series_id, target_ms)).fetchall()
         result = dict.fromkeys(keys, "not_published")
-        for key, origin, version, actual, receipt_status in rows:
+        for key, origin, version, actual, receipt_status, one_step in rows:
             result[key] = ("version_mismatch" if version != MODEL_VERSION else
-                           "wrong_horizon" if origin != target_ms-STEP_MS else
+                           "wrong_horizon" if origin != target_ms-STEP_MS and not one_step else
                            receipt_status or ("unsettled" if actual is None else "settled"))
         return result
 
@@ -627,7 +644,7 @@ class DualStateStore:
         """Return persisted outcomes even on a repeated cycle for the same slot."""
         with self.connect() as conn:
             rows = conn.execute("""SELECT model_key,river_updated,impulse_excluded FROM candidate_forecasts
-                WHERE series_id=? AND target_timestamp_ms=? AND forecast_origin_ms=?
+                WHERE series_id=? AND target_timestamp_ms=? AND (forecast_origin_ms=? OR one_step=1)
                   AND model_version=? AND actual IS NOT NULL""",
                 (series_id, target_ms, target_ms-STEP_MS, MODEL_VERSION)).fetchall()
         return {key: ("excluded" if excluded else "learned" if done else "deferred")
@@ -666,7 +683,7 @@ class DualStateStore:
                 FROM candidate_forecasts
                 WHERE series_id=? AND model_key=? AND actual IS NOT NULL
                   AND impulse_excluded=0 AND river_updated=1 AND model_version=? AND target_timestamp_ms>=?
-                  AND target_timestamp_ms-forecast_origin_ms=?
+                  AND (target_timestamp_ms-forecast_origin_ms=? OR one_step=1)
                 ORDER BY target_timestamp_ms DESC LIMIT 10000""",
                 (series_id, model_key, int(model_version), cutoff, STEP_MS)).fetchall()
         if len(rows) < minimum_samples:
@@ -712,7 +729,7 @@ class DualStateStore:
                 q10_log,q25_log,q50_log,q75_log,q90_log,lower_50_log,upper_50_log,lower_80_log,upper_80_log,
                 river_updated,impulse_excluded FROM candidate_forecasts
                 WHERE actual IS NOT NULL AND settled_at_ms>=? AND target_timestamp_ms>=?
-                AND target_timestamp_ms-forecast_origin_ms=?"""
+                AND (target_timestamp_ms-forecast_origin_ms=? OR one_step=1)"""
             params = [cutoff, cutoff, STEP_MS]
             if model_version is not None:
                 sql += " AND model_version=?"

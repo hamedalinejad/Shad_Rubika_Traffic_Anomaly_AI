@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 import numpy as np
-from collector_v4.grid import STEP_MS as STEP, DAY_MS as DAY
+from collector_v4.grid import STEP_MS as STEP, DAY_MS as DAY, source_breaks
 from ai_engine.weekly import slot
 from ai_engine.normal_context import REFERENCE_TTL
 
@@ -131,7 +131,7 @@ def _limits(db, origin, issued, band, observations, sid=None, *, context, regime
 
 
 def record(root, sid, name, origin, version, band, observations, *, context=None, shadow=None,
-           residual_shadow=None):
+           residual_shadow=None, following=()):
     """Call only after the actual model ledger has committed this prediction."""
     try:
         path = path_for(root, sid, name)
@@ -165,7 +165,6 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
                         reference_reason=profile.get("event_reference_reason"),
                         shadow_mid=shadow, residual_shadow=residual_shadow,
                         persistence=math.expm1(context.raw[origin]))
-        metadata = json.dumps(metadata, allow_nan=False, separators=(",", ":"))
         with closing(sqlite3.connect(path, timeout=2)) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS bands(
               target INTEGER,origin INTEGER,issued INTEGER,version TEXT,lo REAL,l REAL,mid REAL,u REAL,hi REAL,
@@ -184,6 +183,22 @@ def record(root, sid, name, origin, version, band, observations, *, context=None
             if reference_source != "provisional":
                 bounds = _limits(db, origin, int(time.time()*1000), band, observations, sid,
                                  context=context, regime=regime, normal=normal)
+            # Freeze the real later horizons at issue time. Keep them separate
+            # from the two-minute residuals used to fit monitoring widths.
+            gap = config.profile(sid).max_sample_gap_seconds
+            if gap and bounds is not None:
+                extra = {}
+                for h, values in enumerate(following[:(gap*1000-1)//STEP], 2):
+                    quantiles = list(map(float, values))
+                    if (len(quantiles) != 5 or quantiles != sorted(quantiles)
+                            or quantiles[0] < 0 or not all(map(math.isfinite, quantiles))):
+                        continue
+                    center = normal if ref is not None else quantiles[2]
+                    scale = (1+center)/(1+normal)
+                    extra[str(h)] = [*quantiles, max(0., (1+bounds[0])*scale-1),
+                                     (1+bounds[1])*scale-1, center]
+                metadata["following"] = extra
+            metadata = json.dumps(metadata, allow_nan=False, separators=(",", ":"))
             db.execute('BEGIN IMMEDIATE')
             # A restart or a second inference pass for the same origin
             # cannot replace an already issued forecast or its event evidence.
@@ -247,6 +262,12 @@ def _records(path, start, end):
 
 
 def load(root, sid, rows, start, end):
+    gap = config.profile(sid).max_sample_gap_seconds
+    next_slot = {}
+    if gap:
+        breaks = source_breaks(rows, gap)
+        stamps = sorted(int(p["timestamp_ms"]) for p in rows)
+        next_slot = {a:b for a,b in zip(stamps, stamps[1:]) if b not in breaks and b <= end}
     actual = {int(p['timestamp_ms']): p for p in rows if start <= int(p['timestamp_ms']) <= end}
     received = {t: _receipt(p) for t, p in actual.items()}
     points = defaultdict(dict)
@@ -254,12 +275,26 @@ def load(root, sid, rows, start, end):
     for name in config.profile(sid).models:
         try:
             for (t, issued, lo, l, mid, u, hi, lower, upper, n, normal, metadata), published in _records(
-                    path_for(root, sid, name), start, end+STEP):
+                    path_for(root, sid, name), start-gap*1000, end+STEP):
                 if issued < t-STEP or not (0 <= lo <= l <= mid <= u <= hi and math.isfinite(hi)):
                     continue
+                info = json.loads(metadata) if metadata else {}
+                following = info.pop("following", {})
+                origin = t-STEP
+                if gap and t <= end and t not in actual:
+                    target = next_slot.get(origin)
+                    if target is None or target < start or (target-origin) % STEP:
+                        continue
+                    h = (target-origin)//STEP
+                    if str(h) not in following:
+                        continue
+                    lo,l,mid,u,hi,lower,upper,normal = following[str(h)]
+                    t = target
+                    info.update(forecast_horizon_steps=h, forecast_origin_ms=origin)
+                    for key in ("weekly_expected", "shadow_mid", "residual_shadow"):
+                        info.pop(key, None)
                 valid = (published and lower is not None and upper is not None
                          and 0 <= lower <= normal <= upper and math.isfinite(upper))
-                info = json.loads(metadata) if metadata else {}
                 # Preserve the original forecast and bounds for inspection. Do
                 # not let a legacy stuck reference drive new alarms or scoring.
                 unverified_level = (info.get("reference_source") == "historical_median"

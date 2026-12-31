@@ -346,7 +346,7 @@ def read_graph_points(
             revisions[str(path.relative_to(project_root))] = revision
             query = (
                 "SELECT timestamp_ms,value,value_raw,collected_at_utc,source_lag_seconds,"
-                "grid_status,query_hash FROM raw_points"
+                "grid_status FROM raw_points"
             )
             params: list[Any] = []
             clauses = []
@@ -359,9 +359,11 @@ def read_graph_points(
             if clauses:
                 query += " WHERE " + " AND ".join(clauses)
             query += " ORDER BY timestamp_ms"
-            rows = conn.execute(query, params).fetchall()
-            read_counts[str(path.relative_to(project_root))] = len(rows)
-            for row in rows:
+            # Stream large snapshots; avoid keeping a second copy of every
+            # SQLite row and query hash alongside the normalized records.
+            count = 0
+            for row in conn.execute(query, params):
+                count += 1
                 ts = int(row["timestamp_ms"])
                 candidate = {
                     "timestamp_ms": ts,
@@ -370,7 +372,6 @@ def read_graph_points(
                     "collected_at_utc": row["collected_at_utc"],
                     "source_lag_seconds": row["source_lag_seconds"],
                     "grid_status": str(row["grid_status"] or "unknown").strip().casefold(),
-                    "query_hash": str(row["query_hash"] or ""),
                 }
                 previous = merged.get(ts)
                 if previous is None:
@@ -389,6 +390,7 @@ def read_graph_points(
                         if priority.get(candidate["grid_status"], 1) < priority.get(previous["grid_status"], 1):
                             merged[ts] = candidate
 
+            read_counts[str(path.relative_to(project_root))] = count
             conflict_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conflicts'"
             ).fetchone()
@@ -411,8 +413,9 @@ def read_graph_points(
     offset_values: list[int] = []
     slot_values: set[int] = set()
     all_valid_timestamps: list[int] = []
+    union_count = len(merged)
     for ts in sorted(merged):
-        row = merged[ts]
+        row = merged.pop(ts)
         if ts <= 0:
             excluded["invalid_timestamp"] += 1
             continue
@@ -525,7 +528,7 @@ def read_graph_points(
         "db_revisions": revisions,
         "db_files": file_stats,
         "rows_read_by_database": read_counts,
-        "rows_in_union": len(merged),
+        "rows_in_union": union_count,
         "duplicate_hot_cold_rows": duplicate_hot_cold,
         "cross_store_value_mismatches": cross_store_mismatch,
         "conflict_timestamps": len(conflicts),

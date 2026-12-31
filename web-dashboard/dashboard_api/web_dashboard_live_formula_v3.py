@@ -106,7 +106,7 @@ def _cache_connection(path: Path) -> sqlite3.Connection:
     conn = connect_sqlite(path, timeout=15.0, close_on_exit=True)
     if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
         conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS formula_v3_live_cache (
             series_id TEXT PRIMARY KEY,

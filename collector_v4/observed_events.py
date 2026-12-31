@@ -3,10 +3,10 @@ from collections import deque
 from math import log1p
 from statistics import median
 
-from collector_v4.grid import STEP_MS as STEP, DAY_MS, canonical_rows_by_time
+from collector_v4.grid import STEP_MS as STEP, DAY_MS, canonical_rows_by_time, source_breaks, SHORT_EVENT_SLOTS
 
 
-def detect(values, start, end):
+def detect(values, start, end, *, breaks=None):
     """Use only preceding differences. Never treat a multi-slot gap as one step."""
     changes = {}
     steps = deque(maxlen=30)
@@ -14,18 +14,19 @@ def detect(values, start, end):
     previous = None
     for t in sorted(k for k in values if start-48*STEP <= k <= end):
         y = values[t]
-        if previous is None or t-previous != STEP:
+        if previous is None or (t in breaks if breaks is not None else t-previous != STEP):
             active = None
             steps.clear()
             previous = t
             continue
+        adjacent = t-previous == STEP
         before = values[previous]
         previous = t
         step = log1p(y)-log1p(before)
         drift = median(steps) if len(steps)>=8 else 0.
         sigma = max(.002,1.4826*median(abs(x-drift) for x in steps)) if len(steps)>=8 else .002
         score = (step-drift)/sigma
-        if active is not None and t-active['t']>5*STEP:
+        if active is not None and t-active['t']>SHORT_EVENT_SLOTS*STEP:
             active = None
         if active is not None:
             distance = abs(y-active['before'])
@@ -33,6 +34,12 @@ def detect(values, start, end):
                 active['returned'] = t
                 active = None
                 continue
+            # Keep the initial anchor through noise and partial reversals.
+            if (y-active['before'])*active['side'] > 0:
+                continue
+        if not adjacent:
+            steps.clear()
+            continue
         relative = abs(y-before)/max(1.,before)
         # Emergency path for large one-slot moves even during noisy periods
         # or before enough history exists to estimate local volatility.
@@ -51,10 +58,12 @@ def refresh(store, graph, start, end):
     from collector_v4.baseline_source import read_graph_points
     rows,_=read_graph_points(graph,project_root=store.root.parents[2],
         lower_ms=start-49*STEP,upper_ms=end+60000)
-    values={p['timestamp_ms']:float(p['value']) for p in canonical_rows_by_time(rows,model_time=True)
+    samples = canonical_rows_by_time(rows,model_time=True)
+    values={p['timestamp_ms']:float(p['value']) for p in samples
             if p['value']>=0}
-    events=detect(values,start,end)
-    with store._connect(store.hot_path) as db:
+    gap = graph.get("max_sample_gap_seconds")
+    events=detect(values,start,end,breaks=source_breaks(samples,gap) if gap else None)
+    with store.ledger_write() as db:
         db.execute('''CREATE TABLE IF NOT EXISTS observed_changes(
             slot INTEGER PRIMARY KEY, before_value REAL, actual REAL, side INTEGER,
             pct REAL, score REAL, returned INTEGER)''')

@@ -195,14 +195,16 @@ def predict_quantiles(model_key: str, models: Any, X: np.ndarray,
     if isinstance(models, dict) and "estimator" in models:
         X = _project(X, models["columns"])
         models = models["estimator"]
+    # Single-row recursive inference should never start a machine-wide pool.
+    threads = 1 if len(X) == 1 else TRAIN_THREADS
     if model_key == "lightgbm":
         import pandas as pd
         frame = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
         matrix = np.column_stack([
-            np.asarray(models[str(q)].predict(frame), dtype=np.float64) for q in QUANTILES
+            np.asarray(models[str(q)].predict(frame, num_threads=threads), dtype=np.float64) for q in QUANTILES
         ])
     elif model_key == "catboost":
-        matrix = np.asarray(models.predict(X), dtype=np.float64)
+        matrix = np.asarray(models.predict(X, thread_count=threads), dtype=np.float64)
         if matrix.ndim == 1:
             matrix = matrix.reshape(-1, len(QUANTILES))
         if matrix.shape[1] != len(QUANTILES):
@@ -735,8 +737,8 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         if irregular:
             persistence_rows = []
             for timestamp in target_ts[test_start:]:
-                prior = _source_before(int(timestamp))
-                persistence_rows.append(float(context.raw[prior]) if prior is not None and prior in context.raw else math.nan)
+                prior_stamp = _source_before(int(timestamp))
+                persistence_rows.append(context.raw.get(prior_stamp, math.nan))
             persistence = np.asarray(persistence_rows, dtype=np.float64)
         else:
             persistence = np.array([context.raw[int(t)-STEP_MS] for t in target_ts[test_start:]])

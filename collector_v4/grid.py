@@ -97,6 +97,9 @@ def live_rows(rows, now_ms):
             if r["timestamp_ms"] <= now_ms]
 
 
+SHORT_EVENT_SLOTS = 15
+
+
 def source_breaks(rows, max_gap_seconds):
     """Identify discontinuities before resampling, including across multi-sample bins."""
     if not max_gap_seconds:

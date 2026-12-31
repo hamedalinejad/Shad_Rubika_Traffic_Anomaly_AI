@@ -5,6 +5,11 @@ set "PY=%~dp0bin\python\python.exe"
 set "PIP_NO_INDEX=1"
 set "HF_HUB_OFFLINE=1"
 set "TRANSFORMERS_OFFLINE=1"
+rem Bound native math pools inherited by the dashboard and AI workers.
+if not defined OMP_NUM_THREADS set "OMP_NUM_THREADS=2"
+if not defined MKL_NUM_THREADS set "MKL_NUM_THREADS=2"
+if not defined OPENBLAS_NUM_THREADS set "OPENBLAS_NUM_THREADS=2"
+if not defined SHADRUBIKA_AI_THREADS set "SHADRUBIKA_AI_THREADS=2"
 if not exist "%PY%" (
  echo Missing bin\python\python.exe. Extract this update next to your existing bin folder.
  goto failed

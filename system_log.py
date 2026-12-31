@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -156,14 +157,13 @@ def _line_bytes(record: dict[str, Any], *, max_bytes: int) -> bytes:
 
 
 def _replace_file(source: Path, target: Path) -> None:
-    delays = (0.03, 0.07, 0.15, 0.3, 0.6, None)
+    delays = (0.03, 0.07, 0.15, 0.3, 0.6, 1.0, None)
     for delay in delays:
         try:
             os.replace(source, target)
             return
         except OSError as exc:
-            if delay is None or (not isinstance(exc, PermissionError)
-                                 and getattr(exc, "winerror", None) not in {5, 32, 33}):
+            if delay is None or not _is_transient_file_error(exc):
                 raise
             time.sleep(delay)
 
@@ -175,6 +175,96 @@ def _lock_for(path: Path) -> threading.RLock:
         if lock is None:
             lock = _path_locks[key] = threading.RLock()
         return lock
+
+
+def _is_transient_file_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32, 33}
+
+
+def _lock_path_for(path: Path) -> Path:
+    return path.with_name(f".{path.name}.lock")
+
+
+@contextmanager
+def _cross_process_lock(path: Path, *, wait_seconds: float = 2.0):
+    """Advisory OS lock serializing JSONL append/compaction across processes."""
+    lock_path = _lock_path_for(path)
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    handle = None
+    locked = False
+    try:
+        while handle is None:
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = lock_path.open("a+b", buffering=0)
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if not _is_transient_file_error(exc) or remaining <= 0:
+                    raise TimeoutError(f"Log lock open failed: {lock_path.name}") from exc
+                time.sleep(min(0.05, remaining))
+        if os.name == "nt":
+            import msvcrt
+            import random
+            while not locked:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                except OSError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Log lock busy: {lock_path.name}") from exc
+                    time.sleep(min(random.uniform(0.008, 0.024), remaining))
+        else:
+            import fcntl
+            while not locked:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                except OSError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Log lock busy: {lock_path.name}") from exc
+                    time.sleep(min(0.015, remaining))
+        yield
+    finally:
+        if handle is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+@contextmanager
+def _best_effort_lock(path: Path, *, wait_seconds: float = 0.75):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_cross_process_lock(path, wait_seconds=wait_seconds))
+        except OSError:
+            pass
+        yield
+
+
+def _open_retry(path: Path, mode: str, *, attempts: int = 4):
+    for attempt in range(attempts):
+        try:
+            return path.open(mode)
+        except OSError as exc:
+            if not _is_transient_file_error(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+    raise OSError(f"Unable to open log file: {path}")
 
 
 def _compact(path: Path, max_bytes: int, raw: bytes) -> bytes:
@@ -215,31 +305,32 @@ def append_jsonl(path: Path, record: dict[str, Any], *, max_bytes: int = FILE_MA
         path = Path(path)
         with _lock_for(path):
             path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                size = path.stat().st_size
-            except OSError:
-                size = 0
-            if size and size + len(line) > max_bytes:
-                # The file never exceeds max_bytes plus one line because it is
-                # compacted before every overflowing append; read the whole
-                # bounded file so anchors placed at the head survive repeated
-                # rotations instead of falling out of a tail-only window.
-                with path.open("rb") as existing:
-                    raw = existing.read(max_bytes * 2)
-                retained = _compact(path, max_bytes, raw)
-                temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.compact.tmp")
-                with temporary.open("wb") as destination:
-                    destination.write(retained)
+            with _cross_process_lock(path, wait_seconds=2.0):
                 try:
-                    _replace_file(temporary, path)
-                finally:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                if size and size + len(line) > max_bytes:
+                    # The file never exceeds max_bytes plus one line because it is
+                    # compacted before every overflowing append; read the whole
+                    # bounded file so anchors placed at the head survive repeated
+                    # rotations instead of falling out of a tail-only window.
+                    with _open_retry(path, "rb") as existing:
+                        raw = existing.read(max_bytes * 2)
+                    retained = _compact(path, max_bytes, raw)
+                    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.compact.tmp")
+                    with temporary.open("wb") as destination:
+                        destination.write(retained)
                     try:
-                        temporary.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            with path.open("ab") as stream:
-                stream.write(line)
-                stream.flush()
+                        _replace_file(temporary, path)
+                    finally:
+                        try:
+                            temporary.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                with _open_retry(path, "ab") as stream:
+                    stream.write(line)
+                    stream.flush()
         return True
     except (OSError, ValueError, TypeError, OverflowError):
         return False
@@ -303,12 +394,45 @@ def _project_for_graph(record: dict[str, Any], graph_name: str, root: Path) -> d
     return projected
 
 
+def _runtime_sample():
+    """Sample the emitting process without starting a monitor or child process."""
+    sample = dict(pid=os.getpid(), cpu_seconds=round(time.process_time(), 3),
+                  python_threads=threading.active_count())
+    if os.name == "nt":
+        import ctypes as ct
+        kernel = ct.windll.kernel32
+        process = ct.c_void_p(-1)  # GetCurrentProcess pseudo-handle
+        class Memory(ct.Structure):
+            _fields_ = [("length", ct.c_uint32), ("load", ct.c_uint32),
+                        ("total", ct.c_uint64), ("available", ct.c_uint64),
+                        ("other", ct.c_uint64 * 5)]
+        class Counters(ct.Structure):
+            _fields_ = [("length", ct.c_uint32), ("faults", ct.c_uint32),
+                        ("peak", ct.c_size_t), ("rss", ct.c_size_t),
+                        ("quotas", ct.c_size_t * 4), ("commit", ct.c_size_t),
+                        ("peak_commit", ct.c_size_t)]
+        mem, counters = Memory(), Counters()
+        mem.length, counters.length = ct.sizeof(mem), ct.sizeof(counters)
+        if kernel.GlobalMemoryStatusEx(ct.byref(mem)):
+            sample.update(memory_load_pct=mem.load, available_bytes=mem.available)
+        if ct.windll.psapi.GetProcessMemoryInfo(process, ct.byref(counters), counters.length):
+            sample.update(rss_bytes=counters.rss, commit_bytes=counters.commit, page_faults=counters.faults)
+        io = (ct.c_uint64 * 6)()
+        if kernel.GetProcessIoCounters(process, ct.byref(io)):
+            sample.update(read_bytes=io[3], write_bytes=io[4])
+        handles = ct.c_uint32()
+        if kernel.GetProcessHandleCount(process, ct.byref(handles)):
+            sample["handles"] = handles.value
+    return sample
+
+
 class UnifiedLog:
     def __init__(self, root: Path | str | None = None, *, max_bytes: int = FILE_MAX_BYTES):
         self.root = project_root(root)
         self.max_bytes = int(max_bytes)
         self.central_path = self.root / CENTRAL_RELATIVE
         self.graph_dir = self.root / GRAPH_DIR_RELATIVE
+        self._next_sample = 0.
 
     def graph_path(self, graph_name: str) -> Path | None:
         name = resolve_graph_name(graph_name, self.root)
@@ -333,6 +457,13 @@ class UnifiedLog:
             elif graph_names:
                 record["graph_names"] = graph_names
                 record.pop("graph_name", None)
+            now = time.monotonic()
+            if now >= self._next_sample:
+                self._next_sample = now + 60
+                try:
+                    record["runtime_sample"] = _runtime_sample()
+                except Exception:
+                    pass
             central_ok = append_jsonl(self.central_path, record, max_bytes=self.max_bytes)
             for name in graph_names:
                 path = self.graph_path(name)
@@ -398,22 +529,26 @@ def log_event(
 
 
 def _bounded_tail(path: Path, byte_limit: int = 256 * 1024) -> tuple[list[bytes], bool]:
-    try:
-        size = path.stat().st_size
-    except OSError:
+    if not path.is_file():
         return [], False
-    try:
-        with path.open("rb") as stream:
-            offset = max(0, size - byte_limit)
-            stream.seek(offset)
-            raw = stream.read(byte_limit)
-        truncated = offset > 0
-        lines = raw.splitlines()
-        if truncated and lines:
-            lines = lines[1:]
-        return lines, truncated
-    except OSError:
-        return [], False
+    with _lock_for(path), _best_effort_lock(path, wait_seconds=0.75):
+        for attempt in range(4):
+            try:
+                size = path.stat().st_size
+                with path.open("rb") as stream:
+                    offset = max(0, size - byte_limit)
+                    stream.seek(offset)
+                    raw = stream.read(byte_limit)
+                truncated = offset > 0
+                lines = raw.splitlines()
+                if truncated and lines:
+                    lines = lines[1:]
+                return lines, truncated
+            except OSError as exc:
+                if not _is_transient_file_error(exc) or attempt == 3:
+                    return [], False
+                time.sleep(0.02 * (attempt + 1))
+    return [], False
 
 
 def _filter_records(

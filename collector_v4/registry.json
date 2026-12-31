@@ -48,8 +48,8 @@
       "max_sample_gap_seconds": 300,
       "itemid": "832472",
       "value_alias": "TEH-TDC-F01-RE607-MCI-FWL-FG2601-01",
-      "semantic": "wan_traffic_rate",
-      "unit": "bps",
+      "semantic": "session_count",
+      "unit": "count",
       "transform": "none",
       "early_probe_lag_seconds": 110
     }

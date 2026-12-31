@@ -102,8 +102,11 @@ class GraphStore:
             self.initialize()
 
     def initialize(self) -> None:
-        self._init(self.hot_path)
-        self._init(self.cold_path)
+        # Serialize schema setup/migrations with every other Hot/Cold writer so
+        # a reader can never pin one database mid-migration of the other.
+        with self.data_snapshot_lock(wait_seconds=30):
+            self._init(self.hot_path)
+            self._init(self.cold_path)
         self._init_metadata()
 
     @contextmanager
@@ -177,7 +180,7 @@ class GraphStore:
 
     @contextmanager
     def data_snapshot_lock(self, *, wait_seconds: float = 30.0):
-        """Exclude only multi-database mutations while a Hot/Cold snapshot is read."""
+        """Serialize graph mutations with the brief Hot/Cold snapshot setup."""
         start = time.monotonic()
         acquired = None
         try:
@@ -227,6 +230,15 @@ class GraphStore:
                 yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def ledger_write(self):
+        # Keep connection setup and last-handle WAL checkpoint outside the
+        # snapshot lock. Only reconstructible ledgers may use NORMAL.
+        with self._connect(self.hot_path) as db:
+            db.execute("PRAGMA synchronous=NORMAL")
+            with self.data_snapshot_lock(wait_seconds=30), db:
+                yield db
 
     def _init(self, path: Path) -> None:
         with self._connect(path) as conn:
@@ -712,7 +724,7 @@ class GraphStore:
         error: str | None = None,
     ) -> None:
         stats = stats or {}
-        with self._connect(self.hot_path) as conn:
+        with self.ledger_write() as conn:
             conn.execute(
                 """INSERT INTO collection_chunks(
                     start_ms,end_ms,status,historical_backfill,attempts,points_received,points_inserted,
@@ -748,7 +760,7 @@ class GraphStore:
     def track_incremental_slots(self, missing, present):
         """A rolling overlap is an audit, not a new retry identity."""
         stamp = utc_now()
-        with self._connect(self.hot_path) as conn:
+        with self.ledger_write() as conn:
             conn.executemany("""INSERT OR IGNORE INTO collection_chunks
                     (start_ms,end_ms,status,historical_backfill,attempts,expected_points,
                      missing_points,last_error,updated_at_utc)
@@ -825,7 +837,7 @@ class GraphStore:
         ]
         if not values:
             return 0
-        with self._connect(self.hot_path) as conn:
+        with self.ledger_write() as conn:
             before = conn.total_changes
             conn.executemany(
                 """INSERT OR IGNORE INTO collection_chunks(
@@ -860,7 +872,7 @@ class GraphStore:
         error=None, started=None, quality=None,
     ):
         started = started or utc_now()
-        with self._connect(self.hot_path) as conn:
+        with self.ledger_write() as conn:
             conn.execute(
                 """INSERT INTO collection_runs(
                     started_at_utc,finished_at_utc,mode,requested_from_ms,requested_to_ms,
@@ -990,7 +1002,7 @@ class GraphStore:
         """Bound operational ledger growth while preserving unresolved recovery work."""
         cutoff = datetime.now(timezone.utc).timestamp() - max(7, int(retention_days)) * 86400
         cutoff_utc = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        with self._connect(self.hot_path) as conn:
+        with self.ledger_write() as conn:
             conn.execute("""UPDATE collection_chunks SET status='exhausted'
                          WHERE status='partial' AND attempts>=12
                          AND last_error LIKE 'Coverage incomplete:%'""")
@@ -1026,7 +1038,7 @@ class GraphStore:
 
     def retry_exhausted_chunks(self) -> int:
         """Explicitly re-queue blocked chunks and failures at the automatic retry ceiling."""
-        with self._connect(self.hot_path) as conn:
+        with self.ledger_write() as conn:
             return max(0, int(conn.execute(
                 """UPDATE collection_chunks
                    SET status='failed', attempts=0,
@@ -1044,63 +1056,65 @@ class GraphStore:
         batch_size = max(50, min(2000, int(batch_size)))
         moved_total = 0
 
-        while True:
-            with self.data_snapshot_lock(wait_seconds=30):
-                with self._connect(self.hot_path) as hot:
+        # Open the Hot handle before taking the mutation lock so connection and
+        # WAL setup never extend the critical section. Cold is opened lazily only
+        # when there is actually a batch to migrate.
+        with self._connect(self.hot_path) as hot:
+            while True:
+                with self.data_snapshot_lock(wait_seconds=30):
                     rows = hot.execute(
                         "SELECT * FROM raw_points WHERE timestamp_ms<? ORDER BY timestamp_ms LIMIT ?",
                         (cutoff, batch_size),
                     ).fetchall()
-                if not rows:
-                    break
-                timestamps = [int(row[0]) for row in rows]
-                with self._connect(self.cold_path) as cold:
-                    cold.execute("BEGIN IMMEDIATE")
-                    cold.executemany(
-                        "INSERT OR IGNORE INTO raw_points("
-                        "timestamp_ms,value,collected_at_utc,source_lag_seconds,grid_status,query_hash,value_raw"
-                        ") VALUES(?,?,?,?,?,?,?)",
-                        rows,
-                    )
-                    verified = {}
-                    for offset in range(0, len(timestamps), 400):
-                        part = timestamps[offset:offset + 400]
-                        placeholders = ",".join("?" for _ in part)
-                        query = (
-                            "SELECT timestamp_ms,value,value_raw,collected_at_utc,source_lag_seconds,grid_status,query_hash "
-                            "FROM raw_points "
-                            f"WHERE timestamp_ms IN ({placeholders})"
+                    if not rows:
+                        break
+                    timestamps = [int(row[0]) for row in rows]
+                    with self._connect(self.cold_path) as cold:
+                        cold.execute("BEGIN IMMEDIATE")
+                        cold.executemany(
+                            "INSERT OR IGNORE INTO raw_points("
+                            "timestamp_ms,value,collected_at_utc,source_lag_seconds,grid_status,query_hash,value_raw"
+                            ") VALUES(?,?,?,?,?,?,?)",
+                            rows,
                         )
-                        for item in cold.execute(query, part):
-                            verified[int(item[0])] = tuple(item)
-                    for row in rows:
-                        stored = verified.get(int(row[0]))
-                        expected = tuple(row)
-                        exact_match = stored is not None and len(expected) >= 7 and len(stored) == 7
-                        if exact_match:
-                            # Verify every persisted field, not just the metric value.
-                            # If a pre-existing Cold row has different quality or
-                            # provenance, keep the Hot copy and fail safely.
-                            exact_match = (
-                                int(stored[0]) == int(expected[0])
-                                and _same_numeric_value(stored[1], expected[1])
-                                and str(stored[2] or "") == str(expected[6] or "")
-                                and str(stored[3] or "") == str(expected[2] or "")
-                                and (
-                                    stored[4] is None and expected[3] is None
-                                    or stored[4] is not None and expected[3] is not None
-                                    and abs(float(stored[4]) - float(expected[3])) <= 1e-9
-                                )
-                                and str(stored[5] or "") == str(expected[4] or "")
-                                and str(stored[6] or "") == str(expected[5] or "")
+                        verified = {}
+                        for offset in range(0, len(timestamps), 400):
+                            part = timestamps[offset:offset + 400]
+                            placeholders = ",".join("?" for _ in part)
+                            query = (
+                                "SELECT timestamp_ms,value,value_raw,collected_at_utc,source_lag_seconds,grid_status,query_hash "
+                                "FROM raw_points "
+                                f"WHERE timestamp_ms IN ({placeholders})"
                             )
-                        if not exact_match:
-                            cold.rollback()
-                            raise RuntimeError("Cold-store full-row verification failed; Hot rows retained")
-                    cold.commit()
+                            for item in cold.execute(query, part):
+                                verified[int(item[0])] = tuple(item)
+                        for row in rows:
+                            stored = verified.get(int(row[0]))
+                            expected = tuple(row)
+                            exact_match = stored is not None and len(expected) >= 7 and len(stored) == 7
+                            if exact_match:
+                                # Verify every persisted field, not just the metric value.
+                                # If a pre-existing Cold row has different quality or
+                                # provenance, keep the Hot copy and fail safely.
+                                exact_match = (
+                                    int(stored[0]) == int(expected[0])
+                                    and _same_numeric_value(stored[1], expected[1])
+                                    and str(stored[2] or "") == str(expected[6] or "")
+                                    and str(stored[3] or "") == str(expected[2] or "")
+                                    and (
+                                        stored[4] is None and expected[3] is None
+                                        or stored[4] is not None and expected[3] is not None
+                                        and abs(float(stored[4]) - float(expected[3])) <= 1e-9
+                                    )
+                                    and str(stored[5] or "") == str(expected[4] or "")
+                                    and str(stored[6] or "") == str(expected[5] or "")
+                                )
+                            if not exact_match:
+                                cold.rollback()
+                                raise RuntimeError("Cold-store full-row verification failed; Hot rows retained")
+                        cold.commit()
 
-                # Delete only after the verified Cold transaction has committed.
-                with self._connect(self.hot_path) as hot:
+                    # Delete only after the verified Cold transaction has committed.
                     hot.execute("BEGIN IMMEDIATE")
                     hot.executemany(
                         "DELETE FROM raw_points WHERE timestamp_ms=?",
@@ -1113,11 +1127,11 @@ class GraphStore:
                            WHERE id=1"""
                     )
                     hot.commit()
-                moved_total += len(rows)
+                    moved_total += len(rows)
 
-            if len(rows)<batch_size:
-                break
-            time.sleep(.015)
+                if len(rows)<batch_size:
+                    break
+                time.sleep(.015)
 
         if refresh:
             self.refresh_metadata()

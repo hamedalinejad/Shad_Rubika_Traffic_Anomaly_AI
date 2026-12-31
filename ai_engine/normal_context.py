@@ -5,7 +5,7 @@ from functools import cached_property
 from math import expm1, isfinite, log1p
 from statistics import median
 
-from collector_v4.grid import STEP_MS as STEP
+from collector_v4.grid import STEP_MS as STEP, SHORT_EVENT_SLOTS
 from ai_engine.weekly import historical_pattern, pattern, recurring_level
 
 
@@ -122,10 +122,10 @@ class Context:
                 and abs(self.raw[t]-p.expected) < .06):
             state = "EXPECTED_TREND"
         matured = [{"slot_ms":stamp, "label":self.labels[stamp][1], "weight":self.weight(stamp, t)}
-                   for stamp in range(max(d.start or t, t-DEFER_SLOTS*STEP), t, STEP)
+                   for stamp in range(max(d.start or t, t-SHORT_EVENT_SLOTS*STEP), t, STEP)
                    if stamp in self.labels and self.labels[stamp][0] == t]
         return dict(guard_state=state, guard_start_ms=d.start, guard_age_slots=d.age,
-                    guard_revision="confirmed-reversal-v1",
+                    guard_revision="bounded-spike-v2",
                     historical_support=d.support, confirmation_required=CONFIRM_SLOTS,
                     protected_current=d.protected,
                     event_reference_available=source != "provisional",
@@ -186,37 +186,45 @@ def _advance(ctx, shock, t, x):
     base = shock.base
     delta = x-base
     tol = min(.05, max(.012, 2.5*shock.noise))
-    p = ctx.weekly(t-STEP, t)
+    # Ordered insertion: the newest entry is t, the previous one is measured.
+    stamps = reversed(ctx.raw)
+    next(stamps)
+    prior = next(stamps)
+    previous_raw = ctx.raw[prior]
+    p = ctx.weekly(prior, t)
     reference = max(0., base+shock.drift*min(age+1, DRIFT_STEPS))
     reliable = p.matches >= 2 and p.confidence >= .4
     if reliable:
         shock.historical_seen = True
         reference = p.expected
-    short = age <= 5 and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
+    short = age <= SHORT_EVENT_SLOTS and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
     # A rise followed by a trough can have a severe peak-to-trough change
     # even when both are close to the pre-event level. Require a confirmed
     # return on the original side, not just a rebound from the trough.
-    if 0 < age <= 5:
+    if 0 < age <= SHORT_EVENT_SLOTS:
         shock.crossed_base |= delta*shock.jump < 0
         near = (shock.crossed_base and delta*shock.jump > 0 and x > 0
                 and abs(delta) <= .05 and p.source == "scaled_shape"
                 and p.matches >= 3 and p.confidence >= .6 and abs(x-p.expected) <= .055)
         shock.return_count = shock.return_count+1 if near else 0
-        short = short or (shock.return_count >= 2 and abs(x-ctx.raw[t-STEP]) <= .02)
+        adjacent = t-STEP in ctx.raw
+        short = short or (shock.return_count >= 2 and adjacent
+                          and abs(x-ctx.raw[t-STEP]) <= .02)
     if age and x > 0 and (short or (age < REFERENCE_TTL and abs(delta) <= tol) or
                 (5 < age < REFERENCE_TTL and not shock.severe and reliable
                  and abs(x-reference) <= tol and p.confidence >= .6)):
         reason = "SHORT_SPIKE" if short else "return_to_reference"
         if short:
             for stamp in range(shock.start, t, STEP):
-                ctx.labels[stamp] = (t, "SHORT_SPIKE")
+                if stamp in ctx.raw:
+                    ctx.labels[stamp] = (t, "SHORT_SPIKE")
         return Decision("RECOVERY", shock.start, age, reason=reason, release="returned"), x, None
 
     # Compare direction AND amplitude across distinct weeks; confidence alone
     # cannot release a large loss, an outage or an exceptional positive surge.
-    change = x-ctx.raw[t-STEP]
+    change = x-previous_raw
     shock.severe |= change <= log1p(-.10) or change >= log1p(.20)
-    quiet = abs(change) <= min(.045, max(.018, 4*shock.noise))
+    quiet = prior == t-STEP and abs(change) <= min(.045, max(.018, 4*shock.noise))
     shock.quiet = shock.quiet+1 if quiet else 0
     # Check absolute levels as well as trajectory. A flat outage can look
     # identical to a normal curve after scaling it to today's reduced level.
@@ -267,15 +275,19 @@ def _advance(ctx, shock, t, x):
         state, reason = "SUSTAINED_CHANGE", "persistent_shift"
     else:
         state, reason = "SUSPECTED_SHOCK", "awaiting_confirmation"
-    # Live forecasts can follow a sustained change, even while monitoring
-    # remains anchored to the pre-event trajectory.
+    # Keep severe excursions out of all four models' lag inputs for 30 min.
+    # Cap extrapolation at DRIFT_STEPS, then hold the last projected level.
     delay = 1 if compatible else max(2, min(3, wait))
+    hold = severe or shock.jump >= log1p(.15)
+    if hold:
+        delay = SHORT_EVENT_SLOTS
     blend = min(1., max(0., (age-delay+1)/3))
     live = max(0., reference + blend*(x-reference))
     # Never revert to the pre-shock level for a missing next-slot estimate
     # after this episode has already switched to weekly evidence.
-    local = (max(0., base+shock.drift*(age+2))
-             if age+2 <= DRIFT_STEPS and not shock.historical_seen else None)
+    local = (max(0., base+shock.drift*min(age+2, DRIFT_STEPS))
+             if not shock.historical_seen and (age+2 <= DRIFT_STEPS or
+                 (hold and age < SHORT_EVENT_SLOTS)) else None)
     return Decision(state, shock.start, age, reference, reason,
                     support=shock.support_mask.bit_count(), local_reference=local), live, shock
 
@@ -293,16 +305,16 @@ def build_context(times, values, *, breaks=None, observations=None):
         t, value = int(stamp), float(value)
         if previous is not None and t <= previous:
             raise ValueError("Expected strictly ordered, unique observations")
-        gap = previous is not None and t-previous != STEP
+        gap = previous is not None and (t-previous != STEP or (breaks is not None and t in breaks))
         previous = t
         if gap and breaks is not None and t not in breaks and isfinite(value) and value >= 0:
-            # No adjacent measured step: restart the step detector without
-            # declaring a source outage or accepting an unconfirmed recovery.
-            history.clear()
-            if shock is not None:
-                ctx.decisions[t] = Decision("REFERENCE_UNCERTAIN", reason="no_adjacent_observation")
-                ctx.blocked.add(t)
-                shock = None
+            # Isolated missing sample inside the graph's tolerance: keep an
+            # active incident and its frozen reference across the hole so the
+            # next real observations continue the same episode. Without an
+            # active incident, restart the step detector rather than comparing
+            # across non-adjacent slots.
+            if shock is None:
+                history.clear()
         elif gap or not isfinite(value) or value < 0:
             history.clear()
             shock = None
@@ -323,8 +335,18 @@ def build_context(times, values, *, breaks=None, observations=None):
                 # Restore a contiguous, accepted noise history, without feeding
                 # the spike or the transition into the next shock detector.
                 history.clear()
-                if d.release == "independent_weekly_confirmation":
-                    history.extend(ctx.raw[t-i*STEP] for i in range(4, 0, -1))
+                if d.release == "returned" and d.start is not None:
+                    # Rebuild from accepted observations before the episode so
+                    # the return step itself cannot seed a fresh shock.
+                    clean = []
+                    stamp = d.start-STEP
+                    while len(clean) < history.maxlen and stamp in ctx.raw and stamp not in ctx.blocked:
+                        clean.append(ctx.raw[stamp])
+                        stamp -= STEP
+                    history.extend(reversed(clean))
+                elif d.release == "independent_weekly_confirmation":
+                    history.extend(ctx.raw[t-i*STEP] for i in range(4, 0, -1)
+                                   if t-i*STEP in ctx.raw)
             if live != x:
                 value = expm1(live)
             x = live

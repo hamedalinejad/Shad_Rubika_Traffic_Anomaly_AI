@@ -47,9 +47,9 @@ def analyze(rows, start, end, *, root, sid):
     data = {int(r['timestamp_ms']): float(r['value']) for r in rows
             if int(r['timestamp_ms']) <= end and isfinite(float(r['value'])) and float(r['value']) >= 0}
     evidence, failures, pending = band_evidence.load(root, sid, rows, start-WARM, end)
-    changes = detect(data, start, end)
     tolerance = config.profile(sid).max_sample_gap_seconds
     breaks = source_breaks(rows, tolerance)
+    changes = detect(data, start, end, breaks=breaks if tolerance else None)
     points, events, active = [], [], {}
     previous = None
 

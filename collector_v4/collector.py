@@ -580,8 +580,11 @@ def _fetch(client, graph, ranges, cfg, store, query_hash, *, historical_ranges=N
 def _collect_graph_with_store(cfg, graph, store, request_semaphore=None):
     now_ms = int(time.time() * 1000)
     started = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    started_monotonic = time.monotonic()
     mode = "initial"
     start_ms = max(0, now_ms - int(cfg.get("initial_history_days", 100)) * 86400000)
+    recorded_ok = False
+    result = False
     try:
         last = store.latest_timestamp()
         metadata = json.loads(store.metadata_path.read_text(encoding="utf-8"))
@@ -759,6 +762,12 @@ def _collect_graph_with_store(cfg, graph, store, request_semaphore=None):
             mode, start_ms, now_ms, summary["received"], summary["inserted"],
             status, started=started, quality=quality,
         )
+        recorded_ok = True
+        result = not incomplete
+        try:
+            latest_ms = store.latest_timestamp()
+        except Exception:
+            latest_ms = last
         coverage_text = (
             f"{quality['coverage_percent']:.2f}%"
             if quality["coverage_percent"] is not None else "n/a"
@@ -773,26 +782,26 @@ def _collect_graph_with_store(cfg, graph, store, request_semaphore=None):
             f"conflicts={summary['conflicts']} invalid={summary['invalid']} "
             f"gap_slots={repair['remaining']} recovered={repair['recovered']} usable={repair['coverage_pct']}% "
             f"cold_moved={cold_moved} status={status} coverage={coverage_text} "
-            f"cadence={quality['inferred_cadence_seconds']}s latest={store.latest_timestamp()}"
+            f"cadence={quality['inferred_cadence_seconds']}s latest={latest_ms}"
         )
         _graph_event(
             graph, "collector_run",
             f"{mode} {status} received={summary['received']} inserted={summary['inserted']}",
             fields={
-                "mode": mode, "status": status, "duration_ms": round((time.monotonic() - started) * 1000, 2),
+                "mode": mode, "status": status, "duration_ms": round((time.monotonic() - started_monotonic) * 1000, 2),
                 "received": summary["received"], "inserted": summary["inserted"],
                 "already_present": summary["already_present"], "conflicts": summary["conflicts"],
                 "invalid": summary["invalid"], "failed_chunks": summary["failed_chunks"],
                 "retried_chunks": summary["retried_chunks"], "pending_recovery": pending_after,
                 "unresolved_chunks": unresolved_after, "repair_remaining": repair["remaining"],
                 "repair_recovered": repair["recovered"], "coverage_percent": quality["coverage_percent"],
-                "latest_timestamp_ms": store.latest_timestamp(), "incomplete": bool(incomplete),
+                "latest_timestamp_ms": latest_ms, "incomplete": bool(incomplete),
             },
             level="warning" if incomplete or quality_warnings else "info",
         )
-        return not incomplete
+        return result
     except Exception as exc:
-        if store is not None:
+        if store is not None and not recorded_ok:
             try:
                 store.record_run(
                     mode, start_ms, now_ms, 0, 0, "error", str(exc), started=started
@@ -802,7 +811,7 @@ def _collect_graph_with_store(cfg, graph, store, request_semaphore=None):
         print(f"ERROR {graph['graph_id']}: {type(exc).__name__}: {exc}")
         _graph_event(graph, "collector_error", f"{type(exc).__name__}: {exc}",
                      level="error", fields={"error_type": type(exc).__name__, "mode": mode})
-        return False
+        return result if recorded_ok else False
 
 
 _initialized = {}

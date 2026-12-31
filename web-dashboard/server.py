@@ -34,6 +34,36 @@ ALLOWED_ORIGINS = {x.strip().rstrip("/") for x in os.environ.get("DASHBOARD_ALLO
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._capacity = threading.BoundedSemaphore(8)
+
+    def process_request(self, request, client_address):
+        # Bound threads before spawning: slow refreshes otherwise pile up
+        # while the browser starts a new request after cancellation.
+        if not self._capacity.acquire(timeout=.25):
+            try:
+                request.settimeout(.25)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n"
+                                b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._capacity.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._capacity.release()
 
 
 class DashboardHandler(SimpleHTTPRequestHandler):
@@ -89,6 +119,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def send_json(self, status_code: int, payload: dict) -> None:
+        try:
+            self._write_json(status_code, payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            self.close_connection = True
+
+    def _write_json(self, status_code: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=str).encode("utf-8")
         compressed = False
         if "gzip" in str(self.headers.get("Accept-Encoding") or "").casefold() and len(body) >= 2048:

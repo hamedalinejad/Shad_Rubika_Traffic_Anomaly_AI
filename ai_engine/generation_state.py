@@ -30,7 +30,9 @@ def carry_series(output, previous, report, items, comparison, selected):
             db.execute("ATTACH DATABASE ? AS prior", (str(source),))
             for table in tables:
                 # Schema migrations may have appended fields in a different order.
-                columns = ",".join(f'"{r[1]}"' for r in db.execute(f"PRAGMA main.table_info({table})"))
+                previous_columns = {r[1] for r in db.execute(f"PRAGMA prior.table_info({table})")}
+                columns = ",".join(f'"{r[1]}"' for r in db.execute(f"PRAGMA main.table_info({table})")
+                                   if r[1] in previous_columns)
                 db.executemany(f"INSERT INTO main.{table} ({columns}) SELECT {columns} "
                                f"FROM prior.{table} WHERE series_id=?", ((sid,) for sid in ids))
     for item in items:

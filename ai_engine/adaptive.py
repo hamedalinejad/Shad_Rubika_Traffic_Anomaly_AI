@@ -194,7 +194,8 @@ def benefit(store,sid,key):
     with store.connect() as db:
         rows=db.execute("""SELECT expected_log, river_correction_log, actual FROM candidate_forecasts
           WHERE series_id=? AND model_key=? AND actual IS NOT NULL AND impulse_excluded=0
-          AND river_applied=1 AND river_updated=1 AND target_timestamp_ms-forecast_origin_ms=120000
+          AND river_applied=1 AND river_updated=1
+          AND (target_timestamp_ms-forecast_origin_ms=120000 OR one_step=1)
           ORDER BY target_timestamp_ms DESC LIMIT 360""",(sid,key)).fetchall()
     if len(rows)<60:
         return None

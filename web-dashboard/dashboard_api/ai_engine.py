@@ -93,7 +93,7 @@ _LIVE_PREVIEW_LOCK = threading.Lock()
 _LIVE_PREVIEW_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
-_STATUS_CACHE_SECONDS = 2.0
+_STATUS_CACHE_SECONDS = 5.0
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -1475,15 +1475,13 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
     }
 
 
-def handle_ai_get(handler, path: str, parsed) -> bool:
-    if path == "/api/ai/status":
-        try:
-            with _STATUS_CACHE_LOCK:
-                cached = _STATUS_CACHE.get("payload")
-                fresh = time.monotonic() - float(_STATUS_CACHE.get("at") or 0.0) < _STATUS_CACHE_SECONDS
-            if cached is not None and fresh:
-                handler.send_json(200, cached)
-                return True
+def _status_payload():
+    # A burst of polls must share one seven-day comparison. Never hold the
+    # cache lock during compression or socket I/O.
+    with _STATUS_CACHE_LOCK:
+        cached = _STATUS_CACHE.get("payload")
+        fresh = time.monotonic() - float(_STATUS_CACHE.get("at") or 0.0) < _STATUS_CACHE_SECONDS
+        if cached is None or not fresh:
             output = ROOT / "data" / "ai_engine"
             report_path = output / "dual_training_report.json"
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
@@ -1507,10 +1505,15 @@ def handle_ai_get(handler, path: str, parsed) -> bool:
                 "graph_names": dict(GRAPH_NAMES),
                 "engine": "lightgbm_catboost_river_v6",
             }
-            with _STATUS_CACHE_LOCK:
-                _STATUS_CACHE["at"] = time.monotonic()
-                _STATUS_CACHE["payload"] = payload
-            handler.send_json(200, payload)
+            _STATUS_CACHE["at"] = time.monotonic()
+            _STATUS_CACHE["payload"] = payload
+        return _STATUS_CACHE["payload"]
+
+
+def handle_ai_get(handler, path: str, parsed) -> bool:
+    if path == "/api/ai/status":
+        try:
+            handler.send_json(200, _status_payload())
         except Exception as exc:
             try:
                 log_event("ai_status_error", source="dashboard_ai", level="error",

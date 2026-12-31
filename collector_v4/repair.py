@@ -21,7 +21,7 @@ def reconcile(store, cfg, now):
     lag = int(cfg.get('expected_source_lag_seconds',300))+int(cfg.get('arrival_grace_seconds',60))
     high = due_slot(now, lag)
     low = high + STEP_MS - int(cfg.get('initial_history_days',100))*DAY_MS
-    with store._connect(store.hot_path) as db:
+    with store.ledger_write() as db:
         _schema(db)
         prior = db.execute('SELECT full_ms,low,high FROM repair_scan WHERE id=1').fetchone()
     full = (not prior or now-prior[0]>=1800000 or high<prior[2] or
@@ -29,7 +29,7 @@ def reconcile(store, cfg, now):
     start = low if full else max(low, min(prior[2],high-3600000))
     have, unusable = _existing_slots(store,start,high+STEP_MS)
     missing = set(range(start,high+STEP_MS,STEP_MS))-have
-    with store._connect(store.hot_path) as db:
+    with store.ledger_write() as db:
         db.execute('BEGIN IMMEDIATE')
         # Dropping a task outside the rolling audit horizon never removes raw rows.
         db.execute('DELETE FROM repair_slots WHERE slot<?',(low,))
@@ -77,7 +77,7 @@ def run(store, cfg, graph, client, query_hash, semaphore, now, fetch):
         lag = int(cfg.get('expected_source_lag_seconds', 300)) + int(cfg.get('arrival_grace_seconds', 60))
         high = due_slot(now, lag)
         low = high + STEP_MS - int(cfg.get('initial_history_days', 100)) * DAY_MS
-        with store._connect(store.hot_path) as db:
+        with store.ledger_write() as db:
             _schema(db)
             db.execute('DELETE FROM repair_slots')
             db.execute("UPDATE collection_chunks SET status='delegated',updated_at_utc=?\n                WHERE status IN ('partial','exhausted','failed','in_progress')", (utc_now(),))

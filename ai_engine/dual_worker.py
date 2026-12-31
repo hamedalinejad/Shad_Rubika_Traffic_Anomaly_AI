@@ -399,7 +399,8 @@ class DualAIWorker:
                 )
                 for forecast in model_rows:
                     target_ms = int(forecast["target_timestamp_ms"])
-                    one_step = target_ms-int(forecast["forecast_origin_ms"]) == STEP_MS
+                    one_step = (bool(forecast.get("one_step"))
+                                or target_ms-int(forecast["forecast_origin_ms"]) == STEP_MS)
                     if impulse_map.get(("pending", target_ms)):
                         # The durable queue stays ordered across restarts. Never
                         # advance the learner watermark past an unresolved target.
@@ -999,7 +1000,7 @@ class DualAIWorker:
                             if written:
                                 from ai_engine.band_evidence import record
                                 record(self.root,sid,model_key,latest,series_generation(report, sid),adjusted[0],own,
-                                       context=context, shadow=shadow.get(model_key))
+                                        context=context, shadow=shadow.get(model_key), following=adjusted[1:])
                     except Exception as exc:
                         forecasts.pop(model_key,None)
                         model_errors[model_key] = f"{type(exc).__name__}: {exc}"[:160]
