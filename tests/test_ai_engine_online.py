@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 import time
 from pathlib import Path
 
@@ -74,6 +75,8 @@ def test_new_batch_generation_clears_old_forecasts_and_drift_reference(tmp_path:
     assert state["reference_abs_error"] is None
     assert state["drift_streak"] == 0
     assert state["drift_detected"] == 0
+    assert state["drift_observations"] == 0
+    assert state["drift_status"] == "insufficient_evidence"
     assert status["events"]["test_event"] == 1
 
 
@@ -139,3 +142,44 @@ def test_worker_persists_current_ai_model_version():
     assert MODEL_VERSION == 3
     assert '"model_version": MODEL_VERSION' in worker
     assert 'or MODEL_VERSION' in state
+
+
+def test_drift_status_is_unknown_until_twenty_settled_errors(tmp_path: Path):
+    store = AIStateStore(tmp_path / "ai_state_drift.sqlite")
+    now = int(time.time() * 1000)
+    store.set_model_state("SHAD_RUBIKA_TRAFFIC", trained_at_ms=now)
+    initial = store.status()["models"][0]
+    assert initial["drift_status"] == "insufficient_evidence"
+    assert initial["drift_observations"] == 0
+
+    for index in range(19):
+        state = store.update_error_state("SHAD_RUBIKA_TRAFFIC", now + index + 1, 0.01)
+        assert state["drift_status"] == "insufficient_evidence"
+
+    state = store.update_error_state("SHAD_RUBIKA_TRAFFIC", now + 20, 0.01)
+    assert state["drift_observations"] == 20
+    assert state["drift_status"] == "stable"
+    assert store.status()["models"][0]["drift_status"] == "stable"
+
+
+def test_existing_model_state_database_migrates_drift_observation_count(tmp_path: Path):
+    path = tmp_path / "legacy_ai_state.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE model_state (
+            series_id TEXT PRIMARY KEY,
+            trained_at_ms INTEGER NOT NULL DEFAULT 0,
+            last_processed_slot_ms INTEGER NOT NULL DEFAULT 0,
+            ewma_abs_error REAL,
+            reference_abs_error REAL,
+            drift_streak INTEGER NOT NULL DEFAULT 0,
+            drift_detected INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        )""")
+        conn.execute("INSERT INTO model_state(series_id) VALUES('SHAD_RUBIKA_TRAFFIC')")
+    store = AIStateStore(path)
+    with store.connect() as conn:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(model_state)")}
+        row = conn.execute("SELECT drift_observations FROM model_state WHERE series_id=?",
+                           ("SHAD_RUBIKA_TRAFFIC",)).fetchone()
+    assert "drift_observations" in columns
+    assert row[0] == 0
