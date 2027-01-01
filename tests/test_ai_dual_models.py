@@ -12,6 +12,7 @@ from ai_engine.dual_models import (
 )
 from ai_engine.model import build_feature_rows
 from ai_engine.dual_state import DualStateStore
+from ai_engine.graph_config import config
 from ai_engine.river_online import learn_residual, predict_correction, save_model
 
 
