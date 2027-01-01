@@ -44,17 +44,79 @@ def _sanitize_record(obj: Any, root_name: str = "project") -> Any:
     return obj
 
 
-def _load_graph_ids(root: Path) -> list[str]:
+def _load_graph_entries(root: Path) -> list[dict[str, Any]]:
     registry = root / "collector_v4" / "registry.json"
     try:
         data = json.loads(registry.read_text(encoding="utf-8"))
         graphs = data.get("graphs") or []
-        ids = [str(g["graph_id"]) for g in graphs if isinstance(g, dict) and g.get("graph_id")]
-        if ids:
-            return ids
-    except (OSError, ValueError, TypeError, KeyError):
+        entries = [dict(g) for g in graphs if isinstance(g, dict) and g.get("graph_id")]
+        if entries:
+            return entries
+    except (OSError, ValueError, TypeError):
         pass
-    return ["shad_rubika_traffic", "shad_rubika_sessions"]
+    return [
+        {"graph_id": "shad_rubika_traffic", "graph_name": "shad-rubika-traffic",
+         "series_id": "SHAD_RUBIKA_TRAFFIC"},
+        {"graph_id": "shad_rubika_sessions", "graph_name": "shad-rubika-sessions",
+         "series_id": "SHAD_RUBIKA_SESSIONS"},
+    ]
+
+
+def _load_graph_ids(root: Path) -> list[str]:
+    return [str(g["graph_id"]) for g in _load_graph_entries(root)]
+
+
+def _select_graph_entries(entries: list[dict[str, Any]], requested: str | None) -> list[dict[str, Any]]:
+    if not requested or requested.strip().lower() in {"all", "*"}:
+        return entries
+    aliases: dict[str, dict[str, Any]] = {}
+    for graph in entries:
+        for key in ("graph_id", "graph_name", "series_id", "display_name"):
+            value = graph.get(key)
+            if value:
+                aliases[str(value).casefold()] = graph
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for token in requested.split(","):
+        name = token.strip()
+        if not name:
+            continue
+        graph = aliases.get(name.casefold())
+        if graph is None:
+            raise ValueError(f"Unknown graph selection: {name}")
+        graph_id = str(graph["graph_id"])
+        if graph_id not in seen:
+            selected.append(graph)
+            seen.add(graph_id)
+    if not selected:
+        raise ValueError("No graphs selected; use --graphs all or provide registered graph IDs/names")
+    return selected
+
+
+def _load_quality_targets(root: Path, graphs: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    config_path = root / "config" / "graph_configs.json"
+    try:
+        config_data = json.loads(config_path.read_text(encoding="utf-8"))
+        defaults = config_data.get("default") or {}
+        overrides = config_data.get("graphs") or {}
+    except (OSError, ValueError, TypeError):
+        defaults, overrides = {}, {}
+    targets: list[tuple[str, str]] = []
+    for graph in graphs:
+        sid = str(graph.get("series_id") or "")
+        gid = str(graph.get("graph_id") or "")
+        if not sid:
+            continue
+        profile = overrides.get(gid) or {}
+        models: list[str] = []
+        for key in ("tree_models", "foundation_models"):
+            selected = profile.get(key, defaults.get(key, []))
+            if isinstance(selected, list):
+                models.extend(str(item) for item in selected if item)
+        if not models:
+            models = ["catboost", "lightgbm", "chronos", "toto"]
+        targets.extend((sid, model) for model in dict.fromkeys(models))
+    return targets
 
 
 def _filter_jsonl(
@@ -103,22 +165,32 @@ def _filter_jsonl(
     return selected, meta
 
 
-def _add_json_file(z: zipfile.ZipFile, arcname: str, path: Path, manifest_sources: list) -> None:
+def _add_json_file(
+    z: zipfile.ZipFile, arcname: str, path: Path, manifest_sources: list,
+    *, root_name: str = "project", required: bool = False,
+) -> None:
+    entry = {"name": arcname, "required": required, "path": path.name}
     if not path.is_file():
-        manifest_sources.append({"name": arcname, "status": "missing", "path": str(path.name)})
+        entry["status"] = "missing"
+        manifest_sources.append(entry)
         return
     try:
-        data = path.read_bytes()
-        try:
-            obj = json.loads(data)
-            obj = _sanitize_record(obj)
-            data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        except (ValueError, TypeError):
-            pass
+        obj = json.loads(path.read_bytes())
+        data = json.dumps(
+            _sanitize_record(obj, root_name), ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
         z.writestr(arcname, data)
-        manifest_sources.append({"name": arcname, "status": "ok", "bytes": len(data), "path": path.name})
-    except OSError as exc:
-        manifest_sources.append({"name": arcname, "status": "error", "error": type(exc).__name__})
+        stat = path.stat()
+        entry.update(status="ok", bytes=len(data), modified_ms=int(stat.st_mtime * 1000))
+        for key in ("timestamp_ms", "trained_at_ms", "completed_at_ms", "updated_at_ms"):
+            value = obj.get(key) if isinstance(obj, dict) else None
+            if type(value) is int:
+                entry["source_timestamp_ms"] = value
+                break
+        manifest_sources.append(entry)
+    except (OSError, ValueError, TypeError) as exc:
+        entry.update(status="error", error=type(exc).__name__)
+        manifest_sources.append(entry)
 
 
 def _collector_repair_summary(root: Path, graph_ids: list[str], cutoff_ms: int, z: zipfile.ZipFile) -> dict:
@@ -162,11 +234,12 @@ def _collector_repair_summary(root: Path, graph_ids: list[str], cutoff_ms: int, 
     return repair
 
 
-def export(root: Path, hours: int):
+def export(root: Path, hours: int, graphs: str | None = None):
     root = Path(root).resolve()
     root_name = root.name or "project"
     cutoff = int(time.time() * 1000) - hours * 3_600_000
-    graph_ids = _load_graph_ids(root)
+    graph_entries = _select_graph_entries(_load_graph_entries(root), graphs)
+    graph_ids = [str(g["graph_id"]) for g in graph_entries]
     manifest_sources: list[dict[str, Any]] = []
 
     log = root / "data" / "ai_engine" / "ai_diagnostics.jsonl"
@@ -208,6 +281,7 @@ def export(root: Path, hours: int):
         manifest_sources.append({
             "name": "ai_diagnostics.jsonl",
             "status": "ok" if log.exists() else "missing",
+            "required": True,
             "records_in_window": len(selected),
             "context_anchors": len(anchors),
             "invalid_lines": invalid,
@@ -273,28 +347,55 @@ def export(root: Path, hours: int):
         if system_lines:
             z.writestr("system.jsonl", b"".join(system_lines))
         system_meta["name"] = "system.jsonl"
+        system_meta["status"] = "ok" if system_meta.get("exists") else "missing"
+        system_meta["required"] = True
         system_meta["sanitized"] = True
         manifest_sources.append(system_meta)
 
         graph_log_dir = root / "data" / "logs" / "graphs"
-        if graph_log_dir.is_dir():
-            for gpath in sorted(graph_log_dir.glob("*.jsonl")):
-                g_lines, g_meta = _filter_jsonl(gpath, cutoff, sanitize=True, root_name=root_name)
-                arc = f"graph_logs/{gpath.name}"
-                if g_lines:
-                    z.writestr(arc, b"".join(g_lines))
-                g_meta["name"] = arc
-                g_meta["sanitized"] = True
-                manifest_sources.append(g_meta)
+        for graph in graph_entries:
+            graph_name = str(graph.get("graph_name") or graph.get("graph_id"))
+            gpath = graph_log_dir / f"{graph_name}.jsonl"
+            g_lines, g_meta = _filter_jsonl(gpath, cutoff, sanitize=True, root_name=root_name)
+            arc = f"graph_logs/{gpath.name}"
+            if g_lines:
+                z.writestr(arc, b"".join(g_lines))
+            g_meta["name"] = arc
+            g_meta["status"] = "ok" if g_meta.get("exists") else "missing"
+            g_meta["required"] = True
+            g_meta["sanitized"] = True
+            manifest_sources.append(g_meta)
 
         ai_dir = root / "data" / "ai_engine"
-        for fname in ("dual_worker_status.json", "dual_worker_training_progress.json", "report.json", "worker_status.json"):
-            _add_json_file(z, f"worker/{fname}", ai_dir / fname, manifest_sources)
+        for fname, required in (
+            ("dual_worker_status.json", True),
+            ("dual_training_report.json", True),
+            ("dual_worker_training_progress.json", False),
+            ("dual_training_progress.json", False),
+            ("last_good.json", False),
+            ("worker_status.json", False),
+        ):
+            _add_json_file(
+                z, f"worker/{fname}", ai_dir / fname, manifest_sources,
+                root_name=root_name, required=required,
+            )
 
+        quality_root = root / "data" / "quality"
+        for sid, model in _load_quality_targets(root, graph_entries):
+            quality_path = quality_root / sid / model / "quality.json"
+            _add_json_file(
+                z, f"quality/{sid}/{model}/quality.json", quality_path, manifest_sources,
+                root_name=root_name, required=True,
+            )
+
+        missing_required = [
+            item["name"] for item in manifest_sources
+            if item.get("required") and item.get("status") != "ok"
+        ]
         status = (
             "missing" if not log.exists()
             else "empty_window" if not selected
-            else "partial" if invalid or unsupported
+            else "partial" if invalid or unsupported or missing_required
             else "ok"
         )
         range_payload = dict(
@@ -303,6 +404,8 @@ def export(root: Path, hours: int):
             context_records=len(anchors), first_record_ms=first, last_record_ms=last,
             invalid_lines=invalid, unsupported_versions=unsupported,
             system_log_records=system_meta.get("records", 0), graphs_in_repair=graph_ids,
+            selected_graphs=graph_ids, missing_required_sources=missing_required,
+            quality_artifacts_expected=len(_load_quality_targets(root, graph_entries)),
             note="Earlier configuration/training records are included for context. Windows overlap. system.jsonl and graph_logs are path-sanitized.",
         )
         z.writestr("range.json", json.dumps(range_payload, separators=(",", ":")))
@@ -311,6 +414,7 @@ def export(root: Path, hours: int):
         manifest = {
             "created_at_ms": int(time.time() * 1000), "requested_hours": hours,
             "cutoff_ms": cutoff, "project_root_name": root_name,
+            "selected_graphs": graph_ids, "missing_required_sources": missing_required,
             "diagnostics_status": status, "sources": manifest_sources,
             "note": "Full training failure text lives in system.jsonl. Mirrors are not re-counted.",
         }
@@ -357,6 +461,10 @@ def _write_run_log(root, *, hours, target, status, size, records, invalid, unsup
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export bounded analysis archive.")
     parser.add_argument("--hours", type=int, default=72)
+    parser.add_argument(
+        "--graphs", default="all",
+        help="Comma-separated registered graph_id, series_id or graph_name values; default: all",
+    )
     args = parser.parse_args()
     if args.hours < 1:
         parser.error("Use positive hours")
@@ -367,7 +475,7 @@ if __name__ == "__main__":
     err_msg = None
     exit_code = 1
     try:
-        target, status, size, records, invalid, unsupported = export(root, args.hours)
+        target, status, size, records, invalid, unsupported = export(root, args.hours, args.graphs)
         if status == "ok":
             exit_code = 0
         elif status in ("missing", "empty_window"):
