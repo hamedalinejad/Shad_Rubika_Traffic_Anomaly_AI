@@ -41,6 +41,7 @@ class AIStateStore:
                 last_processed_slot_ms INTEGER NOT NULL DEFAULT 0,
                 ewma_abs_error REAL,
                 reference_abs_error REAL,
+                drift_observations INTEGER NOT NULL DEFAULT 0,
                 drift_streak INTEGER NOT NULL DEFAULT 0,
                 drift_detected INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
@@ -53,6 +54,9 @@ class AIStateStore:
                 details_json TEXT NOT NULL
             );
             """)
+            model_state_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(model_state)")}
+            if "drift_observations" not in model_state_columns:
+                conn.execute("ALTER TABLE model_state ADD COLUMN drift_observations INTEGER NOT NULL DEFAULT 0")
             forecast_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(forecasts)")}
             if "issued_ms" not in forecast_columns:
                 conn.execute("ALTER TABLE forecasts ADD COLUMN issued_ms INTEGER")
@@ -108,8 +112,8 @@ class AIStateStore:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM forecasts")
             conn.execute("""UPDATE model_state SET last_processed_slot_ms=0,
-                ewma_abs_error=NULL,reference_abs_error=NULL,drift_streak=0,
-                drift_detected=0,updated_at_ms=?""", (int(time.time() * 1000),))
+                ewma_abs_error=NULL,reference_abs_error=NULL,drift_observations=0,
+                drift_streak=0,drift_detected=0,updated_at_ms=?""", (int(time.time() * 1000),))
             return int(cur.rowcount)
 
     def upsert_historical_holdout(self, series_id: str, rows: list[dict[str, Any]]) -> int:
@@ -228,37 +232,50 @@ class AIStateStore:
             reference = state.get("reference_abs_error")
             ewma = float(abs_error) if previous is None else 0.12*float(abs_error) + 0.88*float(previous)
             reference = float(abs_error) if reference is None else 0.02*float(abs_error) + 0.98*float(reference)
+            observations = int(state.get("drift_observations") or 0) + 1
             streak = int(state.get("drift_streak") or 0)
             if reference > 0 and ewma > max(reference*1.8, reference+0.02):
                 streak += 1
             else:
                 streak = max(0, streak-1)
             drift = streak >= 20
+            drift_status = (
+                "insufficient_evidence" if observations < 20 or ewma is None or reference is None
+                else "drift" if drift
+                else "watch" if streak > 0
+                else "stable"
+            )
             conn.execute("""INSERT INTO model_state(series_id,trained_at_ms,last_processed_slot_ms,ewma_abs_error,
-                reference_abs_error,drift_streak,drift_detected,updated_at_ms)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(series_id) DO UPDATE SET
+                reference_abs_error,drift_observations,drift_streak,drift_detected,updated_at_ms)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(series_id) DO UPDATE SET
                 ewma_abs_error=excluded.ewma_abs_error,reference_abs_error=excluded.reference_abs_error,
-                drift_streak=excluded.drift_streak,drift_detected=excluded.drift_detected,
-                updated_at_ms=excluded.updated_at_ms""",
+                drift_observations=excluded.drift_observations,drift_streak=excluded.drift_streak,
+                drift_detected=excluded.drift_detected,updated_at_ms=excluded.updated_at_ms""",
                 (series_id, int(state.get("trained_at_ms") or 0), int(state.get("last_processed_slot_ms") or 0),
-                 ewma, reference, streak, int(drift), int(timestamp_ms)))
+                 ewma, reference, observations, streak, int(drift), int(timestamp_ms)))
             if drift and not bool(state.get("drift_detected")):
                 conn.execute("INSERT INTO ai_events(series_id,timestamp_ms,event_type,details_json) VALUES(?,?,?,?)",
                              (series_id, int(timestamp_ms), "drift_detected", json.dumps({"ewma_abs_error":ewma,"reference_abs_error":reference})))
-            return {"ewma_abs_error": ewma, "reference_abs_error": reference, "drift_streak": streak, "drift_detected": drift}
+            return {
+                "ewma_abs_error": ewma, "reference_abs_error": reference,
+                "drift_observations": observations, "drift_streak": streak,
+                "drift_detected": drift, "drift_status": drift_status,
+            }
 
     def set_model_state(self, series_id: str, *, trained_at_ms: int | None = None, last_processed_slot_ms: int | None = None, clear_drift: bool = False) -> None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM model_state WHERE series_id=?", (series_id,)).fetchone()
             old = dict(row) if row else {}
             conn.execute("""INSERT INTO model_state(series_id,trained_at_ms,last_processed_slot_ms,ewma_abs_error,
-                reference_abs_error,drift_streak,drift_detected,updated_at_ms) VALUES(?,?,?,?,?,?,?,?)
+                reference_abs_error,drift_observations,drift_streak,drift_detected,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(series_id) DO UPDATE SET trained_at_ms=excluded.trained_at_ms,
-                last_processed_slot_ms=excluded.last_processed_slot_ms,drift_streak=excluded.drift_streak,
-                drift_detected=excluded.drift_detected,updated_at_ms=excluded.updated_at_ms""",
+                last_processed_slot_ms=excluded.last_processed_slot_ms,drift_observations=excluded.drift_observations,
+                drift_streak=excluded.drift_streak,drift_detected=excluded.drift_detected,
+                updated_at_ms=excluded.updated_at_ms""",
                 (series_id, int(trained_at_ms if trained_at_ms is not None else old.get("trained_at_ms",0)),
                  int(last_processed_slot_ms if last_processed_slot_ms is not None else old.get("last_processed_slot_ms",0)),
                  old.get("ewma_abs_error"), old.get("reference_abs_error"),
+                 0 if clear_drift else int(old.get("drift_observations") or 0),
                  0 if clear_drift else int(old.get("drift_streak") or 0),
                  0 if clear_drift else int(old.get("drift_detected") or 0), int(time.time()*1000)))
 
@@ -293,4 +310,13 @@ class AIStateStore:
             settled = {str(r[0]): int(r[1]) for r in conn.execute("SELECT series_id,COUNT(*) FROM forecasts WHERE actual IS NOT NULL GROUP BY series_id").fetchall()}
             eligible = {str(r[0]): int(r[1]) for r in conn.execute("SELECT series_id,COUNT(*) FROM forecasts WHERE actual IS NOT NULL AND calibration_eligible=1 GROUP BY series_id").fetchall()}
             events = {str(r[0]): int(r[1]) for r in conn.execute("SELECT event_type,COUNT(*) FROM ai_events GROUP BY event_type").fetchall()}
+        for model in models:
+            observations = int(model.get("drift_observations") or 0)
+            has_reference = model.get("ewma_abs_error") is not None and model.get("reference_abs_error") is not None
+            model["drift_status"] = (
+                "insufficient_evidence" if observations < 20 or not has_reference
+                else "drift" if bool(model.get("drift_detected"))
+                else "watch" if int(model.get("drift_streak") or 0) > 0
+                else "stable"
+            )
         return {"models": models, "forecast_rows": counts, "settled_rows": settled, "calibration_eligible_rows": eligible, "events": events, "state_db": str(self.path)}
