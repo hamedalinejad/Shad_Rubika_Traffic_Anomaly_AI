@@ -1,4 +1,5 @@
 import json
+import time
 import zipfile
 
 from ai_engine.diagnostic_log import DiagnosticLog
@@ -107,3 +108,29 @@ def test_export_recursively_redacts_absolute_paths_and_credentials(tmp_path):
     assert f"<{root_name}>" in encoded
     assert safe["nested"]["api_token"] == "<redacted>"
     assert safe["nested"]["authorization"] == "<redacted>"
+
+
+def test_export_sanitizes_ai_diagnostics_jsonl_end_to_end(tmp_path):
+    from ai_engine.contracts import LOG_SCHEMA_VERSION
+
+    output = tmp_path / "data" / "ai_engine"
+    output.mkdir(parents=True)
+    now = int(time.time() * 1000)
+    record = {
+        "v": LOG_SCHEMA_VERSION,
+        "kind": "slot",
+        "timestamp_ms": now,
+        "details": {
+            "path": "/home/hamed/private/model.joblib",
+            "token": "secret-token-value",
+        },
+    }
+    (output / "ai_diagnostics.jsonl").write_text(json.dumps(record) + "\\n", encoding="utf-8")
+
+    export(tmp_path, 72)
+
+    with zipfile.ZipFile(output / "analysis.zip") as archive:
+        exported = json.loads(archive.read("ai_diagnostics.jsonl").splitlines()[0])
+    assert "/home/hamed/" not in json.dumps(exported)
+    assert "secret-token-value" not in json.dumps(exported)
+    assert exported["details"]["token"] == "<redacted>"
