@@ -42,10 +42,10 @@ def _sanitize_text(text: str, root_name: str = "project") -> str:
     text = _SECRET_ASSIGNMENT.sub(r"\1<redacted>", text)
     text = _BEARER_TOKEN.sub("Bearer <redacted>", text)
     text = _URL_CREDENTIALS.sub(r"\1<redacted>@", text)
-    text = _SENSITIVE_PATH.sub(f"<{root_name}>", text)
     text = _ABS_PATH.sub(f"<{root_name}>", text)
     text = _WINDOWS_SLASH_PATH.sub(f"<{root_name}>", text)
     text = _POSIX_ABS_PATH.sub(f"<{root_name}>", text)
+    text = _SENSITIVE_PATH.sub(f"<{root_name}>", text)
     return text
 
 
