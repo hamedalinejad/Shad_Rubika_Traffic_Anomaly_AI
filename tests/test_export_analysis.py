@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import zipfile
 
@@ -40,6 +41,36 @@ def _archive_fixture(root, *, include_all_quality=True):
     for graph in graphs:
         _write(root / "data" / "logs" / "graphs" / f"{graph['graph_name']}.jsonl",
                {"timestamp_ms": now, "kind": "slot"})
+        _write(root / "data" / "graphs" / graph["graph_id"] / "metadata.json", {
+            "initial_collection": {"status": "success"},
+            "last_collection_status": "success",
+            "last_collection_attempt_utc": "2027-01-02T00:00:00Z",
+            "last_successful_collection_utc": "2027-01-02T00:00:00Z",
+            "coverage": {"total_points": 2, "coverage_percent": 100.0},
+        })
+        hot = root / "data" / "graphs" / graph["graph_id"] / "hot" / f"{graph['graph_id']}_hot.sqlite"
+        hot.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(hot) as db:
+            db.execute("CREATE TABLE raw_points(timestamp_ms INTEGER PRIMARY KEY,value REAL,grid_status TEXT)")
+            db.executemany("INSERT INTO raw_points VALUES(?,?,?)", [
+                (now - 120_000, 1.0, "on_grid"), (now, 2.0, "on_grid"),
+            ])
+            db.execute("CREATE TABLE store_stats(id INTEGER PRIMARY KEY,total_points INTEGER,eligible_points INTEGER,first_timestamp_ms INTEGER,last_timestamp_ms INTEGER)")
+            db.execute("INSERT INTO store_stats VALUES(1,2,2,?,?)", (now - 120_000, now))
+            db.execute("""CREATE TABLE collection_runs(
+                run_id INTEGER PRIMARY KEY,started_at_utc TEXT,finished_at_utc TEXT,mode TEXT,
+                requested_from_ms INTEGER,requested_to_ms INTEGER,points_received INTEGER,
+                points_inserted INTEGER,status TEXT,error TEXT)""")
+            db.execute("INSERT INTO collection_runs VALUES(1,'2027-01-02T00:00:00Z','2027-01-02T00:00:01Z','incremental',?,?,2,2,'success',NULL)",
+                       (now - 120_000, now))
+            db.execute("""CREATE TABLE collection_chunks(
+                start_ms INTEGER,end_ms INTEGER,status TEXT,points_received INTEGER,points_inserted INTEGER,
+                missing_points INTEGER,conflicts INTEGER,invalid_points INTEGER,historical_backfill INTEGER)""")
+            db.execute("INSERT INTO collection_chunks VALUES(?,?, 'success',2,2,0,0,0,0)",
+                       (now - 120_000, now))
+            db.execute("CREATE TABLE repair_slots(slot INTEGER,attempts INTEGER,reason TEXT,due INTEGER,last_attempt INTEGER)")
+            db.execute("CREATE TABLE repair_scan(id INTEGER PRIMARY KEY,full_ms INTEGER,low INTEGER,high INTEGER)")
+            db.execute("CREATE TABLE observed_changes(slot INTEGER,kind TEXT)")
         if graph["graph_id"] == "g1" or include_all_quality:
             for model in ("lightgbm", "catboost", "toto", "chronos"):
                 _write(root / "data" / "quality" / graph["series_id"] / model / "quality.json",
