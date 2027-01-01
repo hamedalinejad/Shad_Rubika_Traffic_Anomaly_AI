@@ -1405,6 +1405,14 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
             "last_cycle_river_updates": int(item.get("river_updates_this_cycle") or 0),
             "last_cycle_impulses_skipped": int(item.get("impulse_samples_excluded") or 0),
             "drift_detected": bool((item.get("adaptation") or {}).get("drift_detected")),
+            "drift_status": str((item.get("adaptation") or {}).get("drift_status") or (
+                "insufficient_evidence"
+                if (item.get("adaptation") or {}).get("ewma_abs_error") is None
+                or (item.get("adaptation") or {}).get("reference_abs_error") is None
+                else "drift" if (item.get("adaptation") or {}).get("drift_detected")
+                else "stable"
+            )),
+            "drift_observations": int((item.get("adaptation") or {}).get("drift_observations") or 0),
             "models": model_status,
         }
     available = [sid for sid in signals if sid in compatible and sid not in ((report or {}).get("unavailable") or {})]
