@@ -41,6 +41,8 @@ class Pattern:
     scaled_last: float = nan
     valid_weeks: int = 0
     source: str = "unavailable"
+    # Per-week rejection reasons when historical prefix matching fails (bug 5 diagnostics).
+    rejected_weeks: tuple = ()
 
 
 def _robust_mean(pairs):
@@ -68,24 +70,35 @@ def historical_pattern(raw, origin, target, cutoff, *, match_prefix=False):
 
     Never infer a scale from the suspect samples themselves. Require a quorum
     even for a fallback, and do not claim a shape match without a recent prefix.
+    rejected_weeks records why each candidate week was skipped (bug 5).
     """
     cutoff = min(origin, cutoff)
     estimates = []
     growth = [[] for _ in range(4)]
+    rejected = []
     for week, weight in enumerate(WEIGHTS, 1):
         start = origin-week*WEEK
         past = target-week*WEEK
-        if past > cutoff or past not in raw or slot(past) != slot(target):
+        if past > cutoff:
+            rejected.append((week, "past_after_cutoff"))
+            continue
+        if past not in raw:
+            rejected.append((week, "missing_target_slot"))
+            continue
+        if slot(past) != slot(target):
+            rejected.append((week, "slot_mismatch"))
             continue
         if match_prefix:
-            # A consensus at the target alone can belong to a different
-            # traffic level. Compare the same weeks before the incident;
-            # never rescale them using observations inside it.
             shift = week*WEEK
             prefix = range(cutoff-6*STEP, cutoff+STEP, STEP)
             agrees = [t in raw and t-shift in raw and raw[t] > 0 and raw[t-shift] > 0
                       and abs(raw[t]-raw[t-shift]) <= .10 for t in prefix]
-            if sum(agrees) < 5 or not all(agrees[-2:]):
+            agree_n = sum(agrees)
+            if agree_n < 5:
+                rejected.append((week, f"prefix_agrees_{agree_n}_lt_5"))
+                continue
+            if not all(agrees[-2:]):
+                rejected.append((week, "prefix_last_two_disagree"))
                 continue
         estimates.append((raw[past], weight))
         if start in raw:
@@ -94,15 +107,16 @@ def historical_pattern(raw, origin, target, cutoff, *, match_prefix=False):
                 if stop <= cutoff and stop in raw:
                     dest.append((raw[stop]-raw[start], weight))
     n = len(estimates)
+    rejected_t = tuple(rejected)
     if n < 3:
-        return Pattern(valid_weeks=n)
+        return Pattern(valid_weeks=n, rejected_weeks=rejected_t)
     center = median(v for v, _ in estimates)
     spread = median(abs(v-center) for v, _ in estimates)
     matches = sum(abs(v-center) <= .12 for v, _ in estimates)
     confidence = min(.55, (.5+.5*matches/n)*exp(-spread/.24)) if matches >= 3 and spread <= .12 else .25
     return Pattern(expected=center, growth=tuple(_robust_mean(g) for g in growth),
                    confidence=confidence, matches=matches, spread=spread,
-                   valid_weeks=n, source="historical_median")
+                   valid_weeks=n, source="historical_median", rejected_weeks=rejected_t)
 
 
 def recurring_level(raw, end, cutoff):
@@ -115,7 +129,6 @@ def recurring_level(raw, end, cutoff):
     if any(t not in raw for t in times):
         return False
     recent = [raw[t] for t in times]
-    # A single noisy endpoint must not veto an otherwise recurring ramp.
     movement = median(recent[-3:])-median(recent[:3])
     if min(recent) <= 0 or abs(movement) < .015:
         return False
@@ -161,15 +174,12 @@ def pattern(raw, origin, target, *, anchor=None, excluded=()):
     for week, base_weight in enumerate(WEIGHTS, 1):
         shift = week*WEEK
         past = target-shift
-        # A long-running incident must never supply its own baseline.
         if past > anchor or slot(past) != slot(target):
             continue
         exact = _alignment(raw, recent, anchor, shift)
         if week == 1 and exact and past in raw:
             last = max(0., raw[past]+exact[0])
         best = exact if past in raw else None
-        # Pick an offset from the observed prefix alone. Prefer exact alignment;
-        # allow one vote per week even when several nearby curves are similar.
         best_shift = shift
         if best is None or best[1] < .80:
             for offset in (-5, -2, 2, 5):
