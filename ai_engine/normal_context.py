@@ -111,7 +111,15 @@ class Context:
             if p.source == "historical_median":
                 minimum = 3
             if d.age+1 >= REFERENCE_TTL and (p.matches < minimum or p.confidence < .4):
-                reference_reason = "incompatible_weekly_prefix"
+                rejected = getattr(p, "rejected_weeks", ()) or ()
+                if rejected:
+                    reasons = {}
+                    for _, reason in rejected:
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                    top = ",".join(f"{k}:{v}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])[:4])
+                    reference_reason = f"incompatible_weekly_prefix|{top}"
+                else:
+                    reference_reason = "incompatible_weekly_prefix"
             if (state not in ("REFERENCE_UNCERTAIN", "DATA_GAP")
                     and p.matches >= minimum and p.confidence >= .4 and isfinite(p.expected)):
                 source, reference = p.source, p.expected
@@ -143,6 +151,12 @@ class Context:
                     weekly_direction_agreement=p.agreement, weekly_pattern_similarity=p.similarity,
                     weekly_scale_factor=p.scale if isfinite(p.scale) else None,
                     weekly_expected=expm1(p.expected) if isfinite(p.expected) else None,
+                    weekly_rejected_weeks=list(getattr(p, "rejected_weeks", ()) or ()),
+                    reference_uncertain_slots=d.age if (source == "provisional" or state == "REFERENCE_UNCERTAIN") else 0,
+                    prolonged_reference_gap=(
+                        (source == "provisional" or state == "REFERENCE_UNCERTAIN")
+                        and d.age + 1 >= REFERENCE_TTL * 2
+                    ),
                     live_slope=slope, historical_slope=p.growth[0]/5 if isfinite(p.growth[0]) else None,
                     raw_guard_difference_pct=100*(value-clean)/value if value else None,
                     persistence_error=expm1(self.raw[t-STEP])-value if t-STEP in self.raw else None)
@@ -186,7 +200,6 @@ def _advance(ctx, shock, t, x):
     base = shock.base
     delta = x-base
     tol = min(.05, max(.012, 2.5*shock.noise))
-    # Ordered insertion: the newest entry is t, the previous one is measured.
     stamps = reversed(ctx.raw)
     next(stamps)
     prior = next(stamps)
@@ -198,9 +211,6 @@ def _advance(ctx, shock, t, x):
         shock.historical_seen = True
         reference = p.expected
     short = age <= SHORT_EVENT_SLOTS and abs(delta) <= max(tol, min(.06, .25*abs(shock.jump)))
-    # A rise followed by a trough can have a severe peak-to-trough change
-    # even when both are close to the pre-event level. Require a confirmed
-    # return on the original side, not just a rebound from the trough.
     if 0 < age <= SHORT_EVENT_SLOTS:
         shock.crossed_base |= delta*shock.jump < 0
         near = (shock.crossed_base and delta*shock.jump > 0 and x > 0
@@ -220,25 +230,15 @@ def _advance(ctx, shock, t, x):
                     ctx.labels[stamp] = (t, "SHORT_SPIKE")
         return Decision("RECOVERY", shock.start, age, reason=reason, release="returned"), x, None
 
-    # Compare direction AND amplitude across distinct weeks; confidence alone
-    # cannot release a large loss, an outage or an exceptional positive surge.
     change = x-previous_raw
     shock.severe |= change <= log1p(-.10) or change >= log1p(.20)
     quiet = prior == t-STEP and abs(change) <= min(.045, max(.018, 4*shock.noise))
     shock.quiet = shock.quiet+1 if quiet else 0
-    # Check absolute levels as well as trajectory. A flat outage can look
-    # identical to a normal curve after scaling it to today's reduced level.
     if age >= 15:
-        # Returning to a recurring absolute level can end protection even
-        # when those weeks were unsuitable as a pre-incident alarm baseline.
-        # Never publish this independent recovery check as an event reference.
         absolute = historical_pattern(ctx.raw, t-STEP, t, shock.start-STEP)
         supported = (quiet and x > 0 and absolute.matches >= 3 and absolute.confidence >= .4
                      and absolute.spread <= .12
                      and abs(x-absolute.expected) <= min(.10, max(.04, 2*absolute.spread)))
-        # Five independent-level confirmations in seven observations tolerate
-        # isolated noise. The two newest samples must both agree. A fresh shock
-        # invalidates all accumulated votes, even if its direction has reversed.
         if abs(change) >= .10 or x <= 0:
             shock.support_mask = 0
         shock.support_mask = ((shock.support_mask << 1) | int(supported)) & ((1 << (CONFIRM_SLOTS+2))-1)
@@ -275,16 +275,12 @@ def _advance(ctx, shock, t, x):
         state, reason = "SUSTAINED_CHANGE", "persistent_shift"
     else:
         state, reason = "SUSPECTED_SHOCK", "awaiting_confirmation"
-    # Keep severe excursions out of all four models' lag inputs for 30 min.
-    # Cap extrapolation at DRIFT_STEPS, then hold the last projected level.
     delay = 1 if compatible else max(2, min(3, wait))
     hold = severe or shock.jump >= log1p(.15)
     if hold:
         delay = SHORT_EVENT_SLOTS
     blend = min(1., max(0., (age-delay+1)/3))
     live = max(0., reference + blend*(x-reference))
-    # Never revert to the pre-shock level for a missing next-slot estimate
-    # after this episode has already switched to weekly evidence.
     local = (max(0., base+shock.drift*min(age+2, DRIFT_STEPS))
              if not shock.historical_seen and (age+2 <= DRIFT_STEPS or
                  (hold and age < SHORT_EVENT_SLOTS)) else None)
@@ -306,17 +302,10 @@ def build_context(times, values, *, breaks=None, observations=None):
         if previous is not None and t <= previous:
             raise ValueError("Expected strictly ordered, unique observations")
         gap = previous is not None and (t-previous != STEP or (breaks is not None and t in breaks))
-        # A short missing-sample hole (not an explicit source break) must not
-        # end an active incident, for native WAN slots and for sampled
-        # Shad/Rubika series alike. Longer interruptions restart detection.
         small_hole = previous is not None and 0 < t-previous <= 5*STEP
         explicit_break = breaks is not None and t in breaks
         previous = t
         if gap and not explicit_break and small_hole and isfinite(value) and value >= 0:
-            # Keep an active incident and its frozen reference across the hole
-            # so the next real observations continue the same episode. Without
-            # an active incident, restart the step detector rather than compare
-            # across non-adjacent slots.
             if shock is None:
                 history.clear()
         elif gap or not isfinite(value) or value < 0:
@@ -336,12 +325,8 @@ def build_context(times, values, *, breaks=None, observations=None):
             if d.protected:
                 ctx.blocked.add(t)
             if d.release:
-                # Restore a contiguous, accepted noise history, without feeding
-                # the spike or the transition into the next shock detector.
                 history.clear()
                 if d.release == "returned" and d.start is not None:
-                    # Rebuild from accepted observations before the episode so
-                    # the return step itself cannot seed a fresh shock.
                     clean = []
                     stamp = d.start-STEP
                     while len(clean) < history.maxlen and stamp in ctx.raw and stamp not in ctx.blocked:
