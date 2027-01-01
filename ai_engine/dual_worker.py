@@ -67,9 +67,11 @@ def _feature_diagnostic(river_features: dict[str, float], names=FEATURE_NAMES) -
         groups[name] = {"columns": count, "missing": missing_count,
                         "available_pct": round((count - missing_count) / count * 100, 2) if count else None}
     weekly = groups["exact_weekly_lags"]
+    missing_names = [name for name in names if missing.get(FEATURE_INDEX[name], True)]
     health = {
         "feature_count": len(names),
         "missing_count": sum(missing.values()),
+        "missing_features": missing_names,
         "available_pct": round((len(names) - sum(missing.values())) / len(names) * 100, 2),
         "groups": groups,
         "weekly_slot_available": weekly["columns"] - weekly["missing"],
@@ -478,9 +480,43 @@ class DualAIWorker:
 
     SELECTION_MIN_PAIRED = 200
     SELECTION_HYSTERESIS = 0.03
+    FEATURE_SELECTION_MIN_AVAILABLE_PCT = 95.0
+    FEATURE_SELECTION_MIN_WEEKLY_PATTERN_PCT = 75.0
+
+    @classmethod
+    def _feature_selection_gate(cls, health: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(health, dict):
+            return {
+                "allowed": False, "reason": "feature_health_unavailable",
+                "overall_available_pct": None, "weekly_pattern_available_pct": None,
+                "minimum_overall_pct": cls.FEATURE_SELECTION_MIN_AVAILABLE_PCT,
+                "minimum_weekly_pattern_pct": cls.FEATURE_SELECTION_MIN_WEEKLY_PATTERN_PCT,
+                "missing_features": [],
+            }
+        overall = health.get("available_pct")
+        groups = health.get("groups") or {}
+        weekly = (groups.get("weekly_pattern") or {}).get("available_pct")
+        reasons = []
+        if not isinstance(overall, (int, float)) or not math.isfinite(float(overall)) or float(overall) < cls.FEATURE_SELECTION_MIN_AVAILABLE_PCT:
+            reasons.append("overall_feature_availability_below_threshold")
+        if weekly is not None and (
+            not isinstance(weekly, (int, float)) or not math.isfinite(float(weekly))
+            or float(weekly) < cls.FEATURE_SELECTION_MIN_WEEKLY_PATTERN_PCT
+        ):
+            reasons.append("weekly_pattern_availability_below_threshold")
+        return {
+            "allowed": not reasons,
+            "reason": "eligible" if not reasons else "|".join(reasons),
+            "overall_available_pct": float(overall) if isinstance(overall, (int, float)) else None,
+            "weekly_pattern_available_pct": float(weekly) if isinstance(weekly, (int, float)) else None,
+            "minimum_overall_pct": cls.FEATURE_SELECTION_MIN_AVAILABLE_PCT,
+            "minimum_weekly_pattern_pct": cls.FEATURE_SELECTION_MIN_WEEKLY_PATTERN_PCT,
+            "missing_features": list(health.get("missing_features") or []),
+        }
 
     def _active_model_decision(self, sid: str, report: dict[str, Any], comparison: dict[str, Any],
-                               prior: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+                               prior: dict[str, Any] | None = None, *,
+                               feature_health: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         series_report = next(r for r in report["series"] if r["series_id"] == sid)
         models = list(config.profile(sid).tree_models)
         metrics = {m["model_key"]: m for m in comparison.get("metrics", []) if m["series_id"] == sid}
@@ -496,6 +532,24 @@ class DualAIWorker:
             prior_active in models
             and prior_generation == current_generation
         )
+        feature_gate = self._feature_selection_gate(feature_health)
+        if not feature_gate["allowed"]:
+            if generation_matches:
+                active = str(prior_active)
+                reason = "live_selection_blocked_feature_health_keep_incumbent"
+                basis = "incumbent_hold"
+            else:
+                active = offline
+                reason = "live_selection_blocked_feature_health_offline_fallback"
+                basis = "offline_validation_pinball"
+            return active, {
+                "active_model": active, "preferred_model": active,
+                "offline_winner": offline, "incumbent_model": str(prior_active) if generation_matches else None,
+                "decision_reason": reason, "current_basis": basis,
+                "selection_metric": "feature_health_gate_before_live_selection",
+                "feature_gate": feature_gate,
+                "live_selection_allowed": False,
+            }
         if sid not in SHAD_SERIES and not config.profile(sid).max_sample_gap_seconds:
             if all(metrics.get(key, {}).get("n", 0) >= 200 for key in models):
                 active = min(models, key=lambda key: metrics[key]["mean_pinball_loss"])
@@ -508,6 +562,8 @@ class DualAIWorker:
                 "live_minimum_settled_per_candidate": 200,
                 "selection_metric": "mean_pinball_loss",
                 "current_basis": basis,
+                "feature_gate": feature_gate,
+                "live_selection_allowed": True,
             }
         counts = {key: int(metrics.get(key, {}).get("selection_n") or 0) for key in models}
         losses = {key: metrics.get(key, {}).get("selection_mean_pinball_loss") for key in models}
@@ -558,11 +614,16 @@ class DualAIWorker:
             "offline_winner": offline,
             "decision_reason": reason,
             "current_basis": basis,
+            "feature_gate": feature_gate,
+            "live_selection_allowed": True,
         }
 
     def _active_model(self, sid: str, report: dict[str, Any], comparison: dict[str, Any],
-                      prior: dict[str, Any] | None = None) -> str:
-        return self._active_model_decision(sid, report, comparison, prior)[0]
+                      prior: dict[str, Any] | None = None,
+                      feature_health: dict[str, Any] | None = None) -> str:
+        return self._active_model_decision(
+            sid, report, comparison, prior, feature_health=feature_health
+        )[0]
 
     def _forecast_candidate_horizon(self, sid: str, model_key: str,
                                     own: list[dict[str, Any]], peer: list[dict[str, Any]],
@@ -1045,8 +1106,20 @@ class DualAIWorker:
                                                   live_behavior=live_behavior, impulse_diagnostics=impulse_diagnostics)
                     continue
                 forecast_timings[sid] = round((time.perf_counter() - forecast_started) * 1000, 2)
+                feature_candidates = [
+                    _feature_diagnostic(rows[0].get("features") or {}, config.profile(sid).feature_names)[0]
+                    for rows in forecasts.values() if rows
+                ]
+                feature_health_for_selection = (
+                    min(feature_candidates, key=lambda item: (
+                        float(item.get("available_pct") or 0.0),
+                        float((item.get("groups") or {}).get("weekly_pattern", {}).get("available_pct") or 0.0),
+                    )) if feature_candidates else None
+                )
                 active, selection_policy = self._active_model_decision(
-                    sid, report, comparison_before, prior=prior)
+                    sid, report, comparison_before, prior=prior,
+                    feature_health=feature_health_for_selection,
+                )
                 if active not in forecasts:
                     active = next(iter(forecasts))
                     selection_policy = {**selection_policy, "active_model": active,
