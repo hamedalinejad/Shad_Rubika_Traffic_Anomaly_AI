@@ -122,6 +122,7 @@ export type AIStatus = {
       source_age_ms?: number; cycle_status?: string; forecast_horizon_points?: number;
       next_forecast_ms?: number; last_cycle_river_updates?: number; last_cycle_impulses_skipped?: number;
       drift_detected?: boolean; drift_status?:string; drift_observations?:number;
+      feature_health?: Record<string, unknown>; live_selection_gate?: Record<string, unknown>;
     }>;
     problems?: string[];
   };
