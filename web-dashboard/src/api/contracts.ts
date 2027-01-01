@@ -68,9 +68,10 @@ type Signal = {
   missing_recent_slots?:number; latest_missing_slot_ms?:number|null;
   status?: string; candidate_forecasts_settled?: number; river_updates_this_cycle?: number;
   impulse_samples_excluded?: number; forecast_horizon_points?: number;
-  active_model?: string; river_model_cards?: Record<string, Fields>; adaptation?: Fields;
+  active_model?: string; river_model_cards?: Record<string, Record<string, unknown>>; adaptation?: Fields;
   river_updates_by_model_this_cycle?: Stats; latest_timestamp_ms?: number;
   impulse_diagnostics?: {river_eligibility?: Record<string,string>; deferred_slots?:number;
+    learn_block_reasons?: Record<string, Record<string, number>>;
     one_step?: Record<string,string>; missing_forecast_reason?: Record<string,string>};
   live_behavior?: {clock?: {state:string; checked_ms:number; due_ms:number}; guard?: {
     guard_state:string; guard_age_slots:number; weekly_confidence:number; weekly_source?:string;
