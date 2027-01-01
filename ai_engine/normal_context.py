@@ -42,6 +42,42 @@ class Decision:
 NORMAL = Decision()
 
 
+def _candidate_band_health(raw: dict[int, float], timestamp: int) -> dict:
+    """Describe a recent observed plateau without promoting it to a normal reference."""
+    window_times = list(range(timestamp-59*STEP, timestamp+STEP, STEP))
+    values = [raw[t] for t in window_times if t in raw]
+    if len(values) != 60:
+        return {
+            "status": "insufficient_samples",
+            "sample_count": len(values),
+            "required_samples": 60,
+            "classification_reference": False,
+        }
+    center = median(values)
+    mad = median(abs(value-center) for value in values)
+    spread = max(.002, 1.4826*mad)
+    slope_per_slot = (values[-1]-values[0]) / 59
+    slope_per_hour = slope_per_slot * 30
+    previous_times = range(timestamp-779*STEP, timestamp-59*STEP, STEP)
+    previous_values = [raw[t] for t in previous_times if t in raw]
+    previous_center = median(previous_values) if len(previous_values) >= 60 else None
+    shift_pct = 100*expm1(center-previous_center) if previous_center is not None else None
+    stable = spread <= .025 and abs(slope_per_hour) <= .01
+    return {
+        "status": "stable_candidate" if stable else "unstable",
+        "sample_count": len(values),
+        "required_samples": 60,
+        "center_value": expm1(center),
+        "lower_value_2robust_sigma": max(0.0, expm1(center-2*spread)),
+        "upper_value_2robust_sigma": expm1(center+2*spread),
+        "robust_spread_log": spread,
+        "robust_spread_pct": 100*expm1(spread),
+        "slope_pct_per_hour": 100*expm1(slope_per_hour),
+        "shift_pct_vs_previous_24h_median": shift_pct,
+        "classification_reference": False,
+    }
+
+
 @dataclass
 class Context:
     raw: dict[int, float] = field(default_factory=dict)
@@ -105,11 +141,11 @@ class Context:
         state = d.state
         source, reference = "model", None
         reference_reason = None
+        minimum = 3 if d.age+1 >= REFERENCE_TTL else 2
+        if p.source == "historical_median":
+            minimum = 3
         if d.protected:
             source = "provisional"
-            minimum = 3 if d.age+1 >= REFERENCE_TTL else 2
-            if p.source == "historical_median":
-                minimum = 3
             if d.age+1 >= REFERENCE_TTL and (p.matches < minimum or p.confidence < .4):
                 rejected = getattr(p, "rejected_weeks", ()) or ()
                 if rejected:
@@ -132,7 +168,29 @@ class Context:
         matured = [{"slot_ms":stamp, "label":self.labels[stamp][1], "weight":self.weight(stamp, t)}
                    for stamp in range(max(d.start or t, t-SHORT_EVENT_SLOTS*STEP), t, STEP)
                    if stamp in self.labels and self.labels[stamp][0] == t]
+        weekly_reference_ok = p.matches >= minimum and p.confidence >= .4 and isfinite(p.expected)
+        rejection_counts = {}
+        for _, reason in (getattr(p, "rejected_weeks", ()) or ()):
+            rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+        weekly_reference_status = (
+            "guard_state_blocks_reference"
+            if weekly_reference_ok and state in ("REFERENCE_UNCERTAIN", "DATA_GAP")
+            else "available" if weekly_reference_ok else "insufficient_evidence"
+        )
+        reference_band_health = {
+            "event_reference_status": "available" if source != "provisional" else "uncertain",
+            "event_reference_source": source,
+            "weekly_reference_status": weekly_reference_status,
+            "weekly_required_matches": minimum,
+            "weekly_match_count": p.matches,
+            "weekly_valid_weeks": p.valid_weeks,
+            "weekly_confidence": p.confidence,
+            "weekly_spread_log": p.spread if isfinite(p.spread) else None,
+            "weekly_rejection_counts": dict(sorted(rejection_counts.items())),
+            "candidate_band": _candidate_band_health(self.raw, t),
+        }
         return dict(guard_state=state, guard_start_ms=d.start, guard_age_slots=d.age,
+                    reference_band_health=reference_band_health,
                     guard_revision="bounded-spike-v2",
                     historical_support=d.support, confirmation_required=CONFIRM_SLOTS,
                     protected_current=d.protected,
