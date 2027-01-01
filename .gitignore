@@ -1,2 +1,17 @@
 ﻿node_modules/
 .opencode/index/
+.opencode/
+.pytest_cache/
+.ruff_cache/
+__pycache__
+ai_engine/__pycache__
+collector_v4/__pycache__
+data/
+src/__pycache__
+tests/__pycache__
+foundation-requirements.txt
+opencode.json
+package.json
+package-lock.json
+
+
