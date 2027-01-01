@@ -444,3 +444,80 @@ def test_river_learning_reports_guard_and_preserves_exactly_once_exclusion(tmp_p
     assert all(worker._learn_block_reasons[model] == {"uncertain_reference": 1} for model in models)
     assert len(worker.dual_state.acks) == len(models)
     assert all(ack[3] is True for ack in worker.dual_state.acks)
+
+
+def test_guarded_series_gets_wider_validation_and_calibration_reserve():
+    from ai_engine.dual_models import split_counts
+
+    profile = config.profile("SHAD_RUBIKA_SESSIONS")
+    n = 60_000
+    _, guarded_reserved, guarded_holdout = split_counts(n, profile, guarded=True)
+    _, normal_reserved, normal_holdout = split_counts(n, profile, guarded=False)
+
+    assert guarded_reserved > normal_reserved
+    assert guarded_reserved == n // 10
+    assert guarded_holdout == normal_holdout
+    assert n - guarded_reserved - guarded_holdout >= profile.min_train_rows
+
+
+def test_guard_eligibility_mask_keeps_only_unblocked_and_confirmed_trend():
+    from ai_engine.dual_models import _eligible_target_mask
+
+    class FakeContext:
+        blocked = {2, 3, 5}
+
+        def label(self, timestamp, cutoff):
+            return {
+                2: "EXPECTED_TREND",
+                3: "REFERENCE_UNCERTAIN",
+                5: "SUSPECTED_SHOCK",
+            }[timestamp]
+
+    mask, labels = _eligible_target_mask(FakeContext(), np.asarray([1, 2, 3, 4, 5]), 5)
+
+    assert mask.tolist() == [True, True, False, True, False]
+    assert labels == {
+        "EXPECTED_TREND": 1,
+        "REFERENCE_UNCERTAIN": 1,
+        "SUSPECTED_SHOCK": 1,
+        "UNBLOCKED": 2,
+    }
+
+
+def test_guarded_training_defers_before_fitting_when_validation_is_not_eligible(tmp_path: Path, monkeypatch):
+    import ai_engine.dual_models as dual_models
+    import ai_engine.normal_context as normal_context
+    from ai_engine.model import FEATURE_NAMES
+
+    class FakeContext:
+        def __init__(self):
+            self.blocked = set()
+            self.raw = {}
+
+        def label(self, timestamp, cutoff):
+            return "REFERENCE_UNCERTAIN"
+
+    context = FakeContext()
+
+    def fake_build_context(*args, **kwargs):
+        return context
+
+    def fake_build_feature_rows(*args, **kwargs):
+        n = 5_000
+        target_ts = np.arange(1_700_000_000_000, 1_700_000_000_000 + n * 120_000,
+                              120_000, dtype=np.int64)
+        context.blocked = set(int(t) for t in target_ts)
+        X = np.zeros((n, len(FEATURE_NAMES)), dtype=np.float32)
+        y = np.ones(n, dtype=np.float32)
+        actual = np.ones(n, dtype=np.float64)
+        return X, y, target_ts, actual
+
+    monkeypatch.setattr(normal_context, "build_context", fake_build_context)
+    monkeypatch.setattr(dual_models, "build_feature_rows", fake_build_feature_rows)
+    monkeypatch.setattr(dual_models, "_fit_lightgbm", lambda *a, **k: pytest.fail("model fit must not start"))
+    monkeypatch.setattr(dual_models, "_fit_catboost", lambda *a, **k: pytest.fail("model fit must not start"))
+
+    timestamps = list(range(5_061))
+    values = [1.0] * len(timestamps)
+    with pytest.raises(ValueError, match="0/.*REFERENCE_UNCERTAIN"):
+        train_one_series("SHAD_RUBIKA_SESSIONS", timestamps, values, timestamps, values, tmp_path)
