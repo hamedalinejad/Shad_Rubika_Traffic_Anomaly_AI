@@ -149,12 +149,13 @@ class DiagnosticLog:
             live = {}
         diagnostics = row.get("impulse_diagnostics") or {}
         eligibility = diagnostics.get("river_eligibility")
+        learn_block_reasons = diagnostics.get("learn_block_reasons")
         continuity = _pick(diagnostics, "one_step", "missing_forecast_reason")
         continuity.update(_pick(row, "missing_recent_slots", "latest_missing_slot_ms"))
         signature = (
             t, actual, models, point.get("change"), point.get("gap"),
             live.get("guard"), live.get("input_value"), eligibility,
-            continuity, row.get("status"),
+            learn_block_reasons, continuity, row.get("status"),
         )
         if self._slots.get(sid) == signature:
             return
@@ -185,6 +186,7 @@ class DiagnosticLog:
             missing_features=(row.get("feature_health") or {}).get("missing_count"),
             river_updates=row.get("river_updates_by_model_this_cycle"),
             river_eligibility=eligibility,
+            learn_block_reasons=learn_block_reasons,
             **continuity,
             clock=live.get("clock"),
             change_pct_by_minutes={
