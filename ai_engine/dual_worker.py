@@ -374,14 +374,30 @@ class DualAIWorker:
             pending = self.dual_state.pending_river_updates(sid)
         updates_by_model = {key: 0 for key in config.profile(sid).tree_models}
         settled_by_model = {key: 0 for key in config.profile(sid).tree_models}
-        if sid in getattr(self, "_recovering", ()) or evidence_by_time is None or impulse_map is None:
-            return 0,0,updates_by_model,settled_by_model
+        self._learn_block_reasons = {key: {} for key in config.profile(sid).tree_models}
+        self._last_learn_target_ms = {key: None for key in config.profile(sid).tree_models}
+
+        def note_block(model_key: str, reason: str) -> None:
+            counts = self._learn_block_reasons.setdefault(model_key, {})
+            counts[reason] = int(counts.get(reason, 0)) + 1
+
+        if sid in getattr(self, "_recovering", ()):
+            for key in updates_by_model:
+                note_block(key, "history_recovery")
+            return 0, 0, updates_by_model, settled_by_model
+        if evidence_by_time is None or impulse_map is None:
+            for key in updates_by_model:
+                note_block(key, "evidence_unavailable")
+            return 0, 0, updates_by_model, settled_by_model
         if not pending:
+            for key in updates_by_model:
+                note_block(key, "no_pending_settlements")
             return 0, 0, updates_by_model, settled_by_model
         updates = excluded = 0
         for model_key in config.profile(sid).tree_models:
             if model_key in unavailable:
                 # Preserve this model's ordered queue on transient archive errors.
+                note_block(model_key, "archive_unavailable")
                 continue
             try:
                 river_path = getattr(self, "online", self.output) / f"river_{sid.lower()}_{model_key}_v5.joblib"
@@ -404,14 +420,25 @@ class DualAIWorker:
                     if impulse_map.get(("pending", target_ms)):
                         # The durable queue stays ordered across restarts. Never
                         # advance the learner watermark past an unresolved target.
+                        note_block(model_key, "pending_impulse_unresolved")
                         break
                     settled_by_model[model_key] += 1
                     # A horizon left over from a stopped worker is useful for
                     # inspection but is not a one-step River training target.
-                    if (not one_step or forecast["model_version"] != MODEL_VERSION
-                            or impulse_map.get(target_ms)
-                            or _learning_block(evidence_by_time.get(target_ms, {}).get(model_key))):
+                    block_reason = None
+                    if not one_step:
+                        block_reason = "not_one_step"
+                    elif int(forecast.get("model_version") or -1) != MODEL_VERSION:
+                        block_reason = "model_version_mismatch"
+                    elif impulse_map.get(target_ms):
+                        block_reason = "impulse"
+                    else:
+                        block_reason = _learning_block(
+                            evidence_by_time.get(target_ms, {}).get(model_key)
+                        )
+                    if block_reason:
                         self.dual_state.mark_river_updated(sid, model_key, target_ms, True)
+                        note_block(model_key, block_reason)
                         excluded += 1
                         continue
                     # The model file and watermark are replaced atomically. If the
@@ -419,10 +446,12 @@ class DualAIWorker:
                     # already-applied sample without learning it a second time.
                     if target_ms <= last_target_ms:
                         self.dual_state.mark_river_updated(sid, model_key, target_ms, False)
+                        note_block(model_key, "already_applied_reconciled")
                         continue
                     if legacy_unacknowledged > 0:
                         self.dual_state.mark_river_updated(sid, model_key, target_ms, False)
                         legacy_unacknowledged -= 1
+                        note_block(model_key, "legacy_update_reconciled")
                         continue
                     features = json.loads(forecast["features_json"])
                     actual_log = math.log1p(max(float(forecast["actual"]), 0.0))
@@ -440,8 +469,11 @@ class DualAIWorker:
                     self.dual_state.mark_river_updated(sid, model_key, target_ms, False)
                     updates += 1
                     updates_by_model[model_key] += 1
+                    self._last_learn_target_ms[model_key] = target_ms
+                    note_block(model_key, "learned")
             except Exception as exc:
                 self._learn_errors[model_key] = f"settlement {type(exc).__name__}: {exc}"[:160]
+                note_block(model_key, "learning_error")
         return updates, excluded, updates_by_model, settled_by_model
 
     SELECTION_MIN_PAIRED = 200
@@ -906,6 +938,9 @@ class DualAIWorker:
                         reason = ((prior.get("impulse_diagnostics") or {}).get("missing_forecast_reason") or {}).get(key, reason)
                     reasons[key] = reason
                 impulse_diagnostics.update(one_step=continuity, missing_forecast_reason=reasons)
+                impulse_diagnostics["learn_block_reasons"] = {
+                    key: dict(counts) for key, counts in getattr(self, "_learn_block_reasons", {}).items()
+                }
                 impulse_diagnostics["river_eligibility"] = {
                     key: ("archive_unavailable" if key in unavailable else
                           "failed" if key in self._learn_errors else
@@ -1048,16 +1083,20 @@ class DualAIWorker:
                                 "file_exists": True,
                                 "updates_persisted": int(persisted_updates),
                                 "last_update_target_timestamp_ms": int(last_update_ms) or None,
+                                "last_learn_age_slots": max(0, (until - int(last_update_ms)) // STEP_MS) if last_update_ms else None,
                                 "file_modified_at_ms": int(stat.st_mtime * 1000),
                                 "file_size_bytes": int(stat.st_size),
                                 "sqlite_acknowledged_updates": int(candidate_state_rows.get(model_key, {}).get("river_updates", 0)),
+                                "learn_block_reasons": dict(getattr(self, "_learn_block_reasons", {}).get(model_key, {})),
                             }
                         else:
                             river_cards[model_key] = {
                                 "file_exists": False, "updates_persisted": 0,
                                 "last_update_target_timestamp_ms": None,
+                                "last_learn_age_slots": None,
                                 "file_modified_at_ms": None, "file_size_bytes": 0,
                                 "sqlite_acknowledged_updates": int(candidate_state_rows.get(model_key, {}).get("river_updates", 0)),
+                                "learn_block_reasons": dict(getattr(self, "_learn_block_reasons", {}).get(model_key, {})),
                             }
                     except Exception as exc:
                         river_cards[model_key] = {"status":"unavailable"}
