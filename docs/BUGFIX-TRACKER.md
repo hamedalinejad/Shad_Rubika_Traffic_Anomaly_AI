@@ -11,8 +11,8 @@
 
 | # | Title | Severity | Status | Commit |
 |---|-------|----------|--------|--------|
-| 1 | Incomplete analysis export (missing system log, worker status, full training failure text, dynamic graphs) | Critical | **Fixed** | see latest on main |
-| 2 | BAT silent success / unclear server failure | Critical | Open | — |
+| 1 | Incomplete analysis export (missing system log, worker status, full training failure text, dynamic graphs) | Critical | **Fixed** | 2f9a15b |
+| 2 | BAT silent success / unclear server failure | Critical | **Fixed** | 03fad46 + this |
 | 3 | Collector repair summary only knows two graphs | Critical | Partially addressed in #1 | — |
 | 4 | Internal paths remain in shareable files | Critical | Partially addressed in #1 (sanitize) | — |
 | 5 | Traffic event reference unavailable for many hours | Critical | Open | — |
@@ -27,34 +27,26 @@
 ## Bug 1 — Incomplete analysis export
 
 ### Problem
-`export_analysis.py` only packaged:
-- `ai_diagnostics.jsonl`
-- optional `walkforward_summary.json`
-- `foundation_events.jsonl`
-- `collector_repair.json` (hard-coded to two graphs)
-- `range.json`
-
-Full training failure text (from `log_event` / `auto_training_failed`) lives in the central system log and graph logs. Worker status, training progress, and a source manifest were absent. `diagnostics_status=ok` did not mean a complete system report.
-
-### Root cause
-Exporter was limited to the AI-engine and foundation paths only. No read of `data/logs/system.jsonl`, `data/logs/graphs/`, or worker status JSON files. Graph list was static.
+`export_analysis.py` only packaged ai_diagnostics, foundation, collector_repair (2 graphs), range. Full training failure text and worker status were missing.
 
 ### Solution
-Rewrote `export_analysis.py` to:
+Manifest, system.jsonl (sanitized), graph logs, worker snapshots, dynamic registry graphs.
 
-1. Build **`manifest.json`** listing every included source, record counts, time range, and status.
-2. Include **path-sanitized** `system.jsonl` for the requested window (captures full exception text from training failures).
-3. Include per-graph logs under `graph_logs/`.
-4. Include worker snapshots: `dual_worker_status.json`, `dual_worker_training_progress.json`, `report.json`, `worker_status.json`.
-5. Load graph IDs dynamically from `collector_v4/registry.json` (includes WAN).
-6. Keep existing AI diagnostics + anchors + foundation + repair + range behaviour so the existing unit test continues to pass.
-7. Light path sanitization on exported JSON/JSONL (prepares for Bug 4 without changing runtime logs).
+### Status
+**Fixed and pushed to main.**
 
-### Verification
-- Syntax check passed.
-- Import and `_load_graph_ids` return all three registry graphs.
-- Dry-run export produces `manifest.json`, `collector_repair.json` with three graph keys, and compatible `ai_diagnostics.jsonl` / `range.json`.
-- Existing test contract (`ai_diagnostics.jsonl` present and readable) preserved.
+---
+
+## Bug 2 — BAT silent success / unclear server failure
+
+### Problem
+Exit code 0 on missing AI data; no durable Python/path/exit record; window closes immediately.
+
+### Solution
+1. `export()` returns `(target, status, size, records, invalid, unsupported)`.
+2. Exit codes: `0=ok`, `2=missing/empty_window`, `3=partial`, `1=error`.
+3. `data/ai_engine/export_last_run.json` + `export_runs.jsonl` with executable, version, platform, root, target, exit code.
+4. BAT logs to `export_bat_last.txt`.
 
 ### Status
 **Fixed and pushed to main.**
