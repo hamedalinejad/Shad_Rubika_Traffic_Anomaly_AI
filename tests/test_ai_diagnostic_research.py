@@ -86,3 +86,63 @@ def test_live_impulse_and_behavior_diagnostics_are_aggregated_without_raw_histor
     assert "exact_lag_changes" in behavior
     assert "rolling_windows_log1p" in behavior
     assert "120" in behavior["rolling_windows_log1p"]
+
+
+def test_live_selection_falls_back_when_weekly_features_are_missing():
+    worker = object.__new__(DualAIWorker)
+    sid = "SHAD_RUBIKA_TRAFFIC"
+    report = {"series": [{
+        "series_id": sid,
+        "winner_by_selection_pinball": "catboost",
+        "winner_by_holdout_pinball": "lightgbm",
+    }]}
+    comparison = {"metrics": [
+        {"series_id": sid, "model_key": "catboost", "selection_n": 500,
+         "selection_mean_pinball_loss": 0.20},
+        {"series_id": sid, "model_key": "lightgbm", "selection_n": 500,
+         "selection_mean_pinball_loss": 0.10},
+    ]}
+    incomplete = {
+        "available_pct": 89.83,
+        "missing_features": ["weekly_scaled_expected", "weekly_growth"],
+        "groups": {"weekly_pattern": {"available_pct": 37.5}},
+    }
+
+    active, policy = worker._active_model_decision(
+        sid, report, comparison, feature_health=incomplete,
+    )
+
+    assert active == "catboost"
+    assert policy["live_selection_allowed"] is False
+    assert policy["decision_reason"] == "live_selection_blocked_feature_health_offline_fallback"
+    assert policy["feature_gate"]["weekly_pattern_available_pct"] == 37.5
+    assert policy["feature_gate"]["missing_features"] == incomplete["missing_features"]
+
+
+def test_live_selection_resumes_when_feature_evidence_is_healthy():
+    worker = object.__new__(DualAIWorker)
+    sid = "SHAD_RUBIKA_TRAFFIC"
+    report = {"series": [{
+        "series_id": sid,
+        "winner_by_selection_pinball": "catboost",
+        "winner_by_holdout_pinball": "lightgbm",
+    }]}
+    comparison = {"metrics": [
+        {"series_id": sid, "model_key": "catboost", "selection_n": 500,
+         "selection_mean_pinball_loss": 0.20},
+        {"series_id": sid, "model_key": "lightgbm", "selection_n": 500,
+         "selection_mean_pinball_loss": 0.10},
+    ]}
+    healthy = {
+        "available_pct": 100.0,
+        "missing_features": [],
+        "groups": {"weekly_pattern": {"available_pct": 100.0}},
+    }
+
+    active, policy = worker._active_model_decision(
+        sid, report, comparison, feature_health=healthy,
+    )
+
+    assert active == "lightgbm"
+    assert policy["live_selection_allowed"] is True
+    assert policy["feature_gate"]["allowed"] is True
