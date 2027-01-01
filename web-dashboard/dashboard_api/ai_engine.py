@@ -1400,6 +1400,8 @@ def _live_health_summary(worker_control: dict[str, Any], comparison: dict[str, A
             "source_age_ms": age_ms,
             "cycle_status": (item.get("status") or "waiting") if sid in compatible else "training_required",
             "feature_count": len(config.profile(sid).feature_names),
+            "feature_health": item.get("feature_health") or {},
+            "live_selection_gate": (item.get("model_selection_policy") or {}).get("feature_gate"),
             "next_forecast_ms": item.get("next_forecast_timestamp_ms"),
             "forecast_horizon_points": int(item.get("forecast_horizon_points") or 0),
             "last_cycle_river_updates": int(item.get("river_updates_this_cycle") or 0),
