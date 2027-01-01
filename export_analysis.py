@@ -24,19 +24,41 @@ _SENSITIVE_PATH = re.compile(
     r"(?i)(?:[A-Za-z]:\\|\\\\|/)(?:Users|home|Documents and Settings)[/\\][^/\\\s\"']+"
 )
 _ABS_PATH = re.compile(r"(?i)(?:[A-Za-z]:\\|\\\\)[^\s\"']+")
+_WINDOWS_SLASH_PATH = re.compile(r"(?i)\b[A-Z]:/(?:[^/\s\"']+/)*[^/\s\"']+")
+_POSIX_ABS_PATH = re.compile(
+    r"(?i)(?<![A-Za-z0-9:/])/(?:home|users|root|mnt|tmp|opt|var|srv|etc|workspace|app|data|usr|private|volumes|proc|run|media|boot|dev)/[^\s\"'<>]+"
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(\b(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)\b\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^,\s;]+)"
+)
+_BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
+_URL_CREDENTIALS = re.compile(r"(?i)(https?://)([^/@\s:]+):([^/@\s]+)@")
+_SENSITIVE_KEY = re.compile(r"(?i)(password|passwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)")
 
 
 def _sanitize_text(text: str, root_name: str = "project") -> str:
     if not text:
         return text
+    text = _SECRET_ASSIGNMENT.sub(r"\1<redacted>", text)
+    text = _BEARER_TOKEN.sub("Bearer <redacted>", text)
+    text = _URL_CREDENTIALS.sub(r"\1<redacted>@", text)
     text = _SENSITIVE_PATH.sub(f"<{root_name}>", text)
     text = _ABS_PATH.sub(f"<{root_name}>", text)
+    text = _WINDOWS_SLASH_PATH.sub(f"<{root_name}>", text)
+    text = _POSIX_ABS_PATH.sub(f"<{root_name}>", text)
     return text
 
 
 def _sanitize_record(obj: Any, root_name: str = "project") -> Any:
     if isinstance(obj, dict):
-        return {k: _sanitize_record(v, root_name) for k, v in obj.items()}
+        cleaned = {}
+        for key, value in obj.items():
+            safe_key = _sanitize_text(str(key), root_name)
+            cleaned[safe_key] = (
+                "<redacted>" if _SENSITIVE_KEY.search(str(key))
+                else _sanitize_record(value, root_name)
+            )
+        return cleaned
     if isinstance(obj, list):
         return [_sanitize_record(v, root_name) for v in obj]
     if isinstance(obj, str):
@@ -193,7 +215,10 @@ def _add_json_file(
         manifest_sources.append(entry)
 
 
-def _collector_repair_summary(root: Path, graph_ids: list[str], cutoff_ms: int, z: zipfile.ZipFile) -> dict:
+def _collector_repair_summary(
+    root: Path, graph_ids: list[str], cutoff_ms: int, z: zipfile.ZipFile,
+    root_name: str = "project",
+) -> dict:
     repair: dict[str, Any] = {}
     for graph in graph_ids:
         folder = root / "data" / "graphs" / graph
@@ -218,7 +243,8 @@ def _collector_repair_summary(root: Path, graph_ids: list[str], cutoff_ms: int, 
                     arc = f"{graph}_changes.jsonl"
                     with z.open(arc, "w") as stream:
                         for item in db.execute("SELECT * FROM observed_changes WHERE slot>=? ORDER BY slot", (cutoff_ms,)):
-                            stream.write((json.dumps(dict(item), separators=(",", ":")) + "\n").encode("utf-8"))
+                            safe_item = _sanitize_record(dict(item), root_name)
+                            stream.write((json.dumps(safe_item, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
                     detail["changes_exported"] = True
                 if "samples" in names or "points" in names:
                     table = "samples" if "samples" in names else "points"
@@ -263,7 +289,8 @@ def export(root: Path, hours: int, graphs: str | None = None):
                 unsupported += 1
                 continue
             stamp = record["timestamp_ms"]
-            line = line.rstrip(b"\r\n") + b"\n"
+            safe_record = _sanitize_record(record, root_name)
+            line = (json.dumps(safe_record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             if stamp >= cutoff:
                 versions.add(version)
                 first = stamp if first is None else min(first, stamp)
@@ -283,6 +310,7 @@ def export(root: Path, hours: int, graphs: str | None = None):
             "status": "ok" if log.exists() else "missing",
             "required": True,
             "records_in_window": len(selected),
+            "sanitized": True,
             "context_anchors": len(anchors),
             "invalid_lines": invalid,
             "unsupported_versions": unsupported,
@@ -312,7 +340,9 @@ def export(root: Path, hours: int, graphs: str | None = None):
                             for sid, item in (report.get("series") or {}).items()
                         },
                     }
-                    z.writestr("walkforward_summary.json", json.dumps(summary, allow_nan=False))
+                    z.writestr("walkforward_summary.json", json.dumps(
+                        _sanitize_record(summary, root_name), allow_nan=False, ensure_ascii=False,
+                    ))
                     manifest_sources.append({"name": "walkforward_summary.json", "status": "ok"})
             except (ValueError, TypeError, OSError, AttributeError):
                 manifest_sources.append({"name": "walkforward_summary.json", "status": "error"})
@@ -325,7 +355,10 @@ def export(root: Path, hours: int, graphs: str | None = None):
                     try:
                         record = json.loads(line)
                         if isinstance(record, dict) and int(record.get("timestamp_ms", 0)) >= cutoff:
-                            foundation.append(line + b"\n")
+                            safe_record = _sanitize_record(record, root_name)
+                            foundation.append((json.dumps(
+                                safe_record, ensure_ascii=False, separators=(",", ":"),
+                            ) + "\n").encode("utf-8"))
                     except (TypeError, ValueError):
                         continue
             except FileNotFoundError:
@@ -336,11 +369,19 @@ def export(root: Path, hours: int, graphs: str | None = None):
             "name": "foundation_events.jsonl",
             "status": "ok" if foundation else "empty_or_missing",
             "records": len(foundation),
+            "sanitized": True,
         })
 
-        repair = _collector_repair_summary(root, graph_ids, cutoff, z)
-        z.writestr("collector_repair.json", json.dumps(repair, separators=(",", ":")))
-        manifest_sources.append({"name": "collector_repair.json", "status": "ok", "graphs": list(repair.keys())})
+        repair = _collector_repair_summary(root, graph_ids, cutoff, z, root_name=root_name)
+        z.writestr("collector_repair.json", json.dumps(
+            _sanitize_record(repair, root_name), ensure_ascii=False, separators=(",", ":"),
+        ))
+        manifest_sources.append({"name": "collector_repair.json", "status": "ok", "graphs": list(repair.keys()), "sanitized": True})
+        for graph_id, detail in repair.items():
+            if detail.get("changes_exported"):
+                manifest_sources.append({
+                    "name": f"{graph_id}_changes.jsonl", "status": "ok", "sanitized": True,
+                })
 
         system_path = root / "data" / "logs" / "system.jsonl"
         system_lines, system_meta = _filter_jsonl(system_path, cutoff, sanitize=True, root_name=root_name)
