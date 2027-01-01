@@ -110,7 +110,7 @@ export type AIStatus = {
   dual_training_report?: Report; dual_worker?: Worker; worker?: Worker;
   graph_names?: Record<string, string>;
   dual_comparison?: { metrics?: ModelMetric[]; candidate_state?: Fields[] };
-  state?: { models?: {drift_detected?: boolean}[] };
+  state?: { models?: {drift_detected?: boolean; drift_status?:string; drift_observations?:number}[] };
   model_artifacts?: Record<string, Artifacts>;
   live_health?: {
     overall?: string; heartbeat_ok?: boolean; worker_running?: boolean; model_generation_ready?: boolean; ready_tree_models?:number;
@@ -121,7 +121,7 @@ export type AIStatus = {
       arrival?:string; source_error?:string; feature_count?: number;
       source_age_ms?: number; cycle_status?: string; forecast_horizon_points?: number;
       next_forecast_ms?: number; last_cycle_river_updates?: number; last_cycle_impulses_skipped?: number;
-      drift_detected?: boolean;
+      drift_detected?: boolean; drift_status?:string; drift_observations?:number;
     }>;
     problems?: string[];
   };
