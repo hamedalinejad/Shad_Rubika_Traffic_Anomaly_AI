@@ -186,6 +186,15 @@ class DualAIWorker:
         except Exception:
             return True
 
+    def _training_retry_delay_ms(self, error: Exception) -> int:
+        message = str(error).lower()
+        if any(token in message for token in (
+            "eligible validation targets", "eligible calibration targets",
+            "conformal calibration rows",
+        )):
+            return max(self.TRAINING_RETRY_COOLDOWN_MS, 60 * 60 * 1000)
+        return self.TRAINING_RETRY_COOLDOWN_MS
+
     def _training_reason(self) -> str | None:
         self._schedule_driver = None
         self._training_scope = SERIES
@@ -787,13 +796,18 @@ class DualAIWorker:
                     auto_training.update(status="completed", finished_at_ms=int(time.time()*1000))
                 except Exception as exc:
                     now = int(time.time()*1000)
-                    auto_training.update(status="failed", failed_at_ms=now,
-                                         retry_after_ms=now+self.TRAINING_RETRY_COOLDOWN_MS,
-                                         error=str(exc)[:300])
+                    retry_delay = self._training_retry_delay_ms(exc)
+                    auto_training.update(
+                        status="failed", failed_at_ms=now,
+                        retry_after_ms=now+retry_delay, retry_delay_ms=retry_delay,
+                        failure_class=("guarded_sample_insufficiency"
+                                       if retry_delay > self.TRAINING_RETRY_COOLDOWN_MS else "training_error"),
+                        error=str(exc)[:500],
+                    )
                     try:
                         log_event("auto_training_failed", level="error", source="ai_worker",
                                   message=f"{type(exc).__name__}: {exc}"[:500],
-                                  reason=training_reason,
+                                  reason=training_reason, retry_delay_ms=retry_delay,
                                   graph_names=[graph_name_for_series(sid) for sid in self._training_scope])
                     except Exception:
                         pass
@@ -822,13 +836,18 @@ class DualAIWorker:
                     auto_training.update(status="completed", finished_at_ms=int(time.time()*1000))
                 except Exception as exc:
                     now = int(time.time()*1000)
-                    auto_training.update(status="failed", failed_at_ms=now,
-                                         retry_after_ms=now+self.TRAINING_RETRY_COOLDOWN_MS,
-                                         error=str(exc)[:300])
+                    retry_delay = self._training_retry_delay_ms(exc)
+                    auto_training.update(
+                        status="failed", failed_at_ms=now,
+                        retry_after_ms=now+retry_delay, retry_delay_ms=retry_delay,
+                        failure_class=("guarded_sample_insufficiency"
+                                       if retry_delay > self.TRAINING_RETRY_COOLDOWN_MS else "training_error"),
+                        error=str(exc)[:500],
+                    )
                     try:
                         log_event("auto_training_failed", level="error", source="ai_worker",
                                   message=f"{type(exc).__name__}: {exc}"[:500],
-                                  reason=training_reason, cold_start=True,
+                                  reason=training_reason, retry_delay_ms=retry_delay, cold_start=True,
                                   graph_names=[graph_name_for_series(sid) for sid in SERIES])
                     except Exception:
                         pass
