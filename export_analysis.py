@@ -33,6 +33,7 @@ _SECRET_ASSIGNMENT = re.compile(
 )
 _BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
 _URL_CREDENTIALS = re.compile(r"(?i)(https?://)([^/@\s:]+):([^/@\s]+)@")
+_FILE_URI = re.compile(r"(?i)\bfile:(?:/{1,3})[^\s\"'<>]+")
 _SENSITIVE_KEY = re.compile(r"(?i)(password|passwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)")
 
 
@@ -42,6 +43,7 @@ def _sanitize_text(text: str, root_name: str = "project") -> str:
     text = _SECRET_ASSIGNMENT.sub(r"\1<redacted>", text)
     text = _BEARER_TOKEN.sub("Bearer <redacted>", text)
     text = _URL_CREDENTIALS.sub(r"\1<redacted>@", text)
+    text = _FILE_URI.sub(f"<{root_name}>", text)
     text = _ABS_PATH.sub(f"<{root_name}>", text)
     text = _WINDOWS_SLASH_PATH.sub(f"<{root_name}>", text)
     text = _POSIX_ABS_PATH.sub(f"<{root_name}>", text)
@@ -52,8 +54,10 @@ def _sanitize_text(text: str, root_name: str = "project") -> str:
 def _sanitize_record(obj: Any, root_name: str = "project") -> Any:
     if isinstance(obj, dict):
         cleaned = {}
-        for key, value in obj.items():
+        for index, (key, value) in enumerate(obj.items()):
             safe_key = _sanitize_text(str(key), root_name)
+            if safe_key in cleaned:
+                safe_key = f"{safe_key}#{index}"
             cleaned[safe_key] = (
                 "<redacted>" if _SENSITIVE_KEY.search(str(key))
                 else _sanitize_record(value, root_name)
@@ -191,7 +195,7 @@ def _add_json_file(
     z: zipfile.ZipFile, arcname: str, path: Path, manifest_sources: list,
     *, root_name: str = "project", required: bool = False,
 ) -> None:
-    entry = {"name": arcname, "required": required, "path": path.name}
+    entry = {"name": arcname, "required": required, "path": path.name, "sanitized": True}
     if not path.is_file():
         entry["status"] = "missing"
         manifest_sources.append(entry)
@@ -343,7 +347,7 @@ def export(root: Path, hours: int, graphs: str | None = None):
                     z.writestr("walkforward_summary.json", json.dumps(
                         _sanitize_record(summary, root_name), allow_nan=False, ensure_ascii=False,
                     ))
-                    manifest_sources.append({"name": "walkforward_summary.json", "status": "ok"})
+                    manifest_sources.append({"name": "walkforward_summary.json", "status": "ok", "sanitized": True})
             except (ValueError, TypeError, OSError, AttributeError):
                 manifest_sources.append({"name": "walkforward_summary.json", "status": "error"})
 
