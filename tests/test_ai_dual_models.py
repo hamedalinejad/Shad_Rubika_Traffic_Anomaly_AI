@@ -393,3 +393,53 @@ def test_live_prediction_can_apply_online_calibration_padding(tmp_path: Path):
     assert calibrated["upper_50_log"] >= base["upper_50_log"]
     assert calibrated["lower_80_log"] <= base["lower_80_log"]
     assert calibrated["upper_80_log"] >= base["upper_80_log"]
+
+
+def test_river_learning_reports_guard_and_preserves_exactly_once_exclusion(tmp_path: Path, monkeypatch):
+    import ai_engine.dual_worker as dual_worker
+    from ai_engine.dual_worker import DualAIWorker
+
+    class FakeState:
+        def __init__(self):
+            self.acks = []
+
+        def river_update_count(self, _sid, _model):
+            return 0
+
+        def mark_river_updated(self, sid, model, target, excluded):
+            self.acks.append((sid, model, target, excluded))
+
+    worker = object.__new__(DualAIWorker)
+    worker.dual_state = FakeState()
+    worker.output = tmp_path
+    worker.online = tmp_path
+    worker._recovering = set()
+    worker._learn_errors = {}
+    monkeypatch.setattr(dual_worker, "load_model_state", lambda _path: (FakeOnlineModel(), 0, 0))
+
+    target = 1_800_000_120_000
+    models = config.profile("SHAD_RUBIKA_TRAFFIC").tree_models
+    pending = [{
+        "model_key": model,
+        "target_timestamp_ms": target,
+        "forecast_origin_ms": target - 120_000,
+        "one_step": True,
+        "model_version": MODEL_VERSION,
+    } for model in models]
+    evidence = {
+        target: {
+            model: {"published": True, "classification": "REFERENCE_UNCERTAIN", "side": None}
+            for model in models
+        }
+    }
+
+    updates, excluded, by_model, settled = worker._settle_and_learn(
+        "SHAD_RUBIKA_TRAFFIC", [], {}, evidence_by_time=evidence, pending=pending,
+    )
+
+    assert updates == 0
+    assert excluded == len(models)
+    assert all(by_model[model] == 0 and settled[model] == 1 for model in models)
+    assert all(worker._learn_block_reasons[model] == {"uncertain_reference": 1} for model in models)
+    assert len(worker.dual_state.acks) == len(models)
+    assert all(ack[3] is True for ack in worker.dual_state.acks)
