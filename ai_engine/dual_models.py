@@ -1005,7 +1005,10 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                     f"min(max({profile.calibration_slots}, floor(n*0.05)), max(300, floor(n/8)))"
                 ),
                 "small_window_policy": f"Reserve {profile.min_train_rows} fit rows; guarded series reserve 10% combined for validation/calibration and retain 10% holdout; never lower the 60 eligible-target minimum.",
-                "validation_policy": "causal_guard_eligible_targets_only; minimum_60; first_half_of_reserved_window",
+                "validation_policy": (
+                    "causal_guard_eligible_targets_only; minimum_60; first_half_of_reserved_window"
+                    if guarded else "all_validation_targets; first_half_of_reserved_window"
+                ),
                 "validation_label_counts": validation_labels,
                 "calibration_label_counts": calibration_labels,
             },
@@ -1046,8 +1049,9 @@ def fit_walkforward_snapshot(
 ) -> dict[str, dict[str, Any]]:
     """Fit the same V6 candidates for a strictly past-only historical checkpoint.
 
-    The final 10% remains an untouched chronological holdout and the preceding
-    5% is reserved for conformal calibration, matching train_one_series().
+    The final 10% remains an untouched chronological holdout. Guarded series
+    reserve 10% combined for validation and conformal calibration (5% each);
+    unguarded series retain the original 5% combined reserve.
     Only the training partition is used to fit model weights. Holdout rows are
     never used to produce the subsequent walk-forward forecasts.
     """
