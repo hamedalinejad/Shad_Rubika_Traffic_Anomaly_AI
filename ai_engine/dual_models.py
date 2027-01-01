@@ -69,10 +69,15 @@ def model_artifact_path(output: Path, series_id: str, model_key: str,
     return Path(output) / f"{series_id.lower()}_{model_key}_v4.joblib"
 
 
-def split_counts(n: int, profile: Profile = Profile()) -> tuple[int, int, int]:
-    """Reserve training rows before allocating validation/calibration and holdout."""
+def split_counts(n: int, profile: Profile = Profile(), *, guarded: bool = False) -> tuple[int, int, int]:
+    """Reserve a wider validation/calibration window for guard-filtered series."""
     holdout = min(max(profile.holdout_slots, n // 10), max(500, n // 4))
-    calibration = min(max(profile.calibration_slots, n // 20), max(300, n // 8))
+    reserve_divisor = 10 if guarded else 20
+    reserve_cap_divisor = 6 if guarded else 8
+    calibration = min(
+        max(profile.calibration_slots, n // reserve_divisor),
+        max(300, n // reserve_cap_divisor),
+    )
     budget = n - profile.min_train_rows
     if budget < holdout + calibration:
         calibration = max(300, min(calibration, budget - 500))
@@ -483,6 +488,23 @@ def _weekly_missing(X, targets, source, names=FEATURE_NAMES):
                 if eligible else None)
 
 
+def _eligible_target_mask(context, timestamps: np.ndarray, cutoff_ms: int) -> tuple[np.ndarray, dict[str, int]]:
+    """Keep unblocked/confirmed-trend targets and report every rejected label."""
+    mask: list[bool] = []
+    labels: dict[str, int] = {}
+    for raw_timestamp in timestamps:
+        timestamp = int(raw_timestamp)
+        if timestamp not in context.blocked:
+            label = "UNBLOCKED"
+            allowed = True
+        else:
+            label = str(context.label(timestamp, int(cutoff_ms)) or "UNKNOWN")
+            allowed = label == "EXPECTED_TREND"
+        labels[label] = labels.get(label, 0) + 1
+        mask.append(allowed)
+    return np.asarray(mask, dtype=bool), dict(sorted(labels.items()))
+
+
 def _feature_matrix_diagnostics(X: np.ndarray, y: np.ndarray, names=FEATURE_NAMES) -> dict[str, Any]:
     """Compact but rich diagnostics for feature availability, scale and target association."""
     X = np.asarray(_project(X, names), dtype=np.float64)
@@ -565,6 +587,7 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     context = build_context(timestamps_ms, values, breaks=breaks if profile.max_sample_gap_seconds else None,
                             observations=observations)
     irregular = bool(profile.max_sample_gap_seconds)
+    guarded = series_id in SHAD_SERIES or irregular
     X, y, target_ts, _actual_values = build_feature_rows(
         timestamps_ms, values, peer_timestamps_ms, peer_values,
         context=context, max_gap_seconds=profile.max_sample_gap_seconds, breaks=breaks,
@@ -580,7 +603,9 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
 
     # Strict chronological split shared by both algorithms: train -> validation ->
     # conformal calibration -> untouched final holdout.
-    calibration_start, _, holdout_n = split_counts(len(y), profile)
+    calibration_start, _, holdout_n = split_counts(
+        len(y), profile, guarded=(series_id in SHAD_SERIES or bool(profile.max_sample_gap_seconds))
+    )
     test_start = len(y) - holdout_n
     if calibration_start < profile.min_train_rows:
         raise ValueError(
@@ -596,8 +621,40 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     calibration_X = X[calibration_start + validation_n:test_start]
     calibration_y = y[calibration_start + validation_n:test_start]
     if len(calibration_y) < 60:
-        raise ValueError(f"{series_id}: insufficient conformal calibration rows after validation split")
+        raise ValueError(f"{series_id}: insufficient conformal calibration rows after validation split "
+                         f"({len(calibration_y)}/60 minimum)")
     test_X, test_y = X[test_start:], y[test_start:]
+    validation_ts = target_ts[calibration_start:calibration_start + validation_n]
+    cal_ts = target_ts[calibration_start + validation_n:test_start]
+    eligible = np.ones(validation_n, dtype=bool)
+    calibration_mask = np.ones(len(calibration_y), dtype=bool)
+    validation_labels: dict[str, int] = {"UNGUARDED": len(validation_ts)}
+    calibration_labels: dict[str, int] = {"UNGUARDED": len(cal_ts)}
+    calibration_scope = "all_targets"
+    if guarded:
+        eligible, validation_labels = _eligible_target_mask(context, validation_ts, int(validation_ts[-1]))
+        calibration_mask, calibration_labels = _eligible_target_mask(context, cal_ts, int(cal_ts[-1]))
+        if eligible.sum() < 60:
+            raise ValueError(
+                f"{series_id}: fewer than 60 eligible validation targets "
+                f"({int(eligible.sum())}/{len(validation_ts)}; blocked={len(validation_ts)-int(eligible.sum())}; "
+                f"window_ms={int(validation_ts[0])}..{int(validation_ts[-1])}; labels={validation_labels})"
+            )
+        if calibration_mask.sum() < 60:
+            raise ValueError(
+                f"{series_id}: insufficient eligible calibration targets "
+                f"({int(calibration_mask.sum())}/{len(cal_ts)}; blocked={len(cal_ts)-int(calibration_mask.sum())}; "
+                f"window_ms={int(cal_ts[0])}..{int(cal_ts[-1])}; labels={calibration_labels})"
+            )
+        calibration_scope = "eligible_targets"
+        if irregular:
+            adjacent = calibration_mask & np.array([int(t)-STEP_MS in context.raw for t in cal_ts])
+            adjacent_n = int(adjacent.sum())
+            if adjacent_n >= 60:
+                calibration_mask = adjacent
+                calibration_scope = "one_step"
+            else:
+                calibration_scope = "next_observation"
     output.mkdir(parents=True, exist_ok=True)
     models_by_key: dict[str, Any] = {}
     model_fit_seconds: dict[str, float] = {}
@@ -626,27 +683,6 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
     incumbent = output.parent / "dual_training_report.json"
     old_report = json.loads(incumbent.read_text(encoding="utf8")) if incumbent.is_file() else {}
     previous_winner = None
-    validation_ts = target_ts[calibration_start:calibration_start+validation_n]
-    eligible = np.ones(validation_n, dtype=bool)
-    guarded = series_id in SHAD_SERIES or irregular
-    calibration_mask = np.ones(len(calibration_y), dtype=bool)
-    if irregular:
-        cal_ts = target_ts[calibration_start+validation_n:test_start]
-        calibration_mask = np.array([int(t) not in context.blocked
-                                     or context.label(int(t), int(cal_ts[-1])) == "EXPECTED_TREND"
-                                     for t in cal_ts])
-        if calibration_mask.sum() < 60:
-            raise ValueError(f"{series_id}: insufficient eligible WAN calibration targets")
-        # Prefer the actual live horizon when enough adjacent bins exist.
-        adjacent = calibration_mask & np.array([int(t)-STEP_MS in context.raw for t in cal_ts])
-        if adjacent.sum() >= 60:
-            calibration_mask = adjacent
-    if guarded:
-        eligible = np.array([int(t) not in context.blocked
-                             or context.label(int(t), int(validation_ts[-1])) == "EXPECTED_TREND"
-                             for t in validation_ts])
-        if eligible.sum() < 60:
-            raise ValueError(f"{series_id}: fewer than 60 eligible validation targets; defer publication")
     for key in profile.tree_models:
         model = models_by_key[key]
         quantile_crossing: dict[str, Any] = {}
@@ -698,8 +734,10 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                 decision = "promoted"
         selection_losses[key] = _mean_pinball_loss(
             validation_y[eligible], {q: v[eligible] for q, v in validation_q.items()})
-        validation_actual_raw = np.maximum(0.0, np.expm1(validation_y))
-        validation_median_raw = np.maximum(0.0, np.expm1(validation_q[0.50]))
+        validation_y_eligible = validation_y[eligible]
+        validation_q_eligible = {q: values[eligible] for q, values in validation_q.items()}
+        validation_actual_raw = np.maximum(0.0, np.expm1(validation_y_eligible))
+        validation_median_raw = np.maximum(0.0, np.expm1(validation_q_eligible[0.50]))
         validation_error_raw = validation_median_raw - validation_actual_raw
         validation_denominator = float(np.sum(np.abs(validation_actual_raw)))
         validation_relative = np.divide(
@@ -708,7 +746,11 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             where=np.abs(validation_actual_raw) > 1e-12,
         )
         validation_metrics = {
-            "n": int(len(validation_y)),
+            "n": int(eligible.sum()),
+            "total_n": int(len(validation_y)),
+            "eligible_n": int(eligible.sum()),
+            "blocked_n": int(len(validation_y) - int(eligible.sum())),
+            "eligible_pct": round(float(eligible.mean() * 100), 3) if len(eligible) else None,
             "selection_mean_pinball_loss": float(selection_losses[key]),
             "mae_raw": float(np.mean(np.abs(validation_error_raw))),
             "rmse_raw": float(np.sqrt(np.mean(validation_error_raw ** 2))),
@@ -721,8 +763,10 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "hit5_pct": float(np.mean(validation_relative <= 0.05) * 100),
             "hit10_pct": float(np.mean(validation_relative <= 0.10) * 100),
             "pinball_by_quantile": {
-                str(q): float(np.mean(np.maximum(q * (validation_y - validation_q[q]),
-                                                (q - 1.0) * (validation_y - validation_q[q]))))
+                str(q): float(np.mean(np.maximum(
+                    q * (validation_y_eligible - validation_q_eligible[q]),
+                    (q - 1.0) * (validation_y_eligible - validation_q_eligible[q]),
+                )))
                 for q in QUANTILES
             },
         }
@@ -760,8 +804,12 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
         upper50 = test_q[0.75] + pad50
         lower80 = test_q[0.10] - pad80
         upper80 = test_q[0.90] + pad80
-        if irregular:
+        if guarded:
+            metrics["calibration_total_n"] = int(len(calibration_mask))
             metrics["calibration_eligible_n"] = int(calibration_mask.sum())
+            metrics["calibration_blocked_n"] = int(len(calibration_mask) - int(calibration_mask.sum()))
+            metrics["calibration_scope"] = calibration_scope
+        if irregular:
             stamps = target_ts[test_start:]
             steps = (stamps - ordered_source_ts[np.searchsorted(ordered_source_ts, stamps)-1]) // STEP_MS
             horizons = {}
@@ -876,6 +924,11 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
             "training_start_timestamp_ms": payload["training_start_timestamp_ms"],
             "training_end_timestamp_ms": payload["training_end_timestamp_ms"],
             "validation_rows": int(len(validation_y)),
+            "validation_eligible_rows": int(eligible.sum()),
+            "validation_blocked_rows": int(len(validation_y) - int(eligible.sum())),
+            "calibration_eligible_rows": int(calibration_mask.sum()),
+            "calibration_blocked_rows": int(len(calibration_mask) - int(calibration_mask.sum())),
+            "calibration_scope": calibration_scope,
             "validation_start_timestamp_ms": int(target_ts[calibration_start]),
             "validation_end_timestamp_ms": int(target_ts[calibration_start + validation_n - 1]),
             "calibration_start_timestamp_ms": int(target_ts[calibration_start + validation_n]),
@@ -934,15 +987,27 @@ def train_one_series(series_id: str, timestamps_ms: list[int], values: list[floa
                                    _weekly_missing(X, target_ts, timestamps_ms, profile.feature_names))},
             "split": {
                 "train_rows": int(len(train_y)), "validation_rows": int(len(validation_y)),
-                "calibration_rows": int(len(calibration_y)), "holdout_rows": int(len(test_y)),
+                "validation_eligible_rows": int(eligible.sum()),
+                "validation_blocked_rows": int(len(validation_y) - int(eligible.sum())),
+                "calibration_rows": int(len(calibration_y)),
+                "calibration_eligible_rows": int(calibration_mask.sum()),
+                "calibration_blocked_rows": int(len(calibration_y) - int(calibration_mask.sum())),
+                "calibration_scope": calibration_scope,
+                "holdout_rows": int(len(test_y)),
                 "train_pct": round(len(train_y) / len(y) * 100, 3),
                 "validation_pct": round(len(validation_y) / len(y) * 100, 3),
                 "calibration_pct": round(len(calibration_y) / len(y) * 100, 3),
                 "holdout_pct": round(len(test_y) / len(y) * 100, 3),
                 "holdout_formula": f"min(max({profile.holdout_slots}, floor(n*0.10)), max(500, floor(n/4)))",
-                "calibration_formula": f"min(max({profile.calibration_slots}, floor(n*0.05)), max(300, floor(n/8)))",
-                "small_window_policy": f"Reserve {profile.min_train_rows} fit rows; reduce holdout to 500 before reducing combined validation/calibration to 300.",
-                "validation_policy": "first_half_of_reserved_calibration_window",
+                "calibration_formula": (
+                    f"min(max({profile.calibration_slots}, floor(n*0.10)), max(300, floor(n/6)))"
+                    if guarded else
+                    f"min(max({profile.calibration_slots}, floor(n*0.05)), max(300, floor(n/8)))"
+                ),
+                "small_window_policy": f"Reserve {profile.min_train_rows} fit rows; guarded series reserve 10% combined for validation/calibration and retain 10% holdout; never lower the 60 eligible-target minimum.",
+                "validation_policy": "causal_guard_eligible_targets_only; minimum_60; first_half_of_reserved_window",
+                "validation_label_counts": validation_labels,
+                "calibration_label_counts": calibration_labels,
             },
             "feature_formula": feature_formula_config(profile.feature_names, irregular=irregular),
         },
@@ -997,7 +1062,9 @@ def fit_walkforward_snapshot(
     if len(y) < profile.min_train_rows:
         raise ValueError(f"{series_id}: need at least {profile.min_train_rows} feature rows; got {len(y)}")
 
-    calibration_start, _, holdout_n = split_counts(len(y), profile)
+    calibration_start, _, holdout_n = split_counts(
+        len(y), profile, guarded=(series_id in SHAD_SERIES or bool(profile.max_sample_gap_seconds))
+    )
     test_start = len(y) - holdout_n
     if calibration_start < profile.min_train_rows or test_start <= calibration_start:
         raise ValueError(
