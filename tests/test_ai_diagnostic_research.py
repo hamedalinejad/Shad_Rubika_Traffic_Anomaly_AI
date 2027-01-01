@@ -146,3 +146,15 @@ def test_live_selection_resumes_when_feature_evidence_is_healthy():
     assert active == "lightgbm"
     assert policy["live_selection_allowed"] is True
     assert policy["feature_gate"]["allowed"] is True
+
+
+def test_guarded_training_data_failures_use_longer_retry_cooldown():
+    worker = object.__new__(DualAIWorker)
+
+    delay = worker._training_retry_delay_ms(
+        ValueError("SHAD_RUBIKA_SESSIONS: fewer than 60 eligible validation targets (12/3600)")
+    )
+    ordinary = worker._training_retry_delay_ms(ValueError("unexpected estimator failure"))
+
+    assert delay == 60 * 60 * 1000
+    assert ordinary == worker.TRAINING_RETRY_COOLDOWN_MS
