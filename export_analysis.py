@@ -220,48 +220,240 @@ def _add_json_file(
 
 
 def _collector_repair_summary(
-    root: Path, graph_ids: list[str], cutoff_ms: int, z: zipfile.ZipFile,
+    root: Path, graph_entries: list[dict[str, Any]], cutoff_ms: int, z: zipfile.ZipFile,
     root_name: str = "project",
 ) -> dict:
-    repair: dict[str, Any] = {}
-    for graph in graph_ids:
-        folder = root / "data" / "graphs" / graph
-        path = folder / "hot" / f"{graph}_hot.sqlite"
-        detail: dict[str, Any] = {}
-        repair[graph] = detail
-        if not path.is_file():
+    """Build a V4-aware collector report per registered graph without exporting raw databases."""
+    registry_path = root / "collector_v4" / "registry.json"
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        default_interval = int(registry.get("collection_interval_seconds") or 120)
+    except (OSError, ValueError, TypeError):
+        default_interval = 120
+
+    report: dict[str, Any] = {}
+    for graph in graph_entries:
+        graph_id = str(graph.get("graph_id") or "")
+        if not graph_id:
+            continue
+        folder = root / "data" / "graphs" / graph_id
+        hot_path = folder / "hot" / f"{graph_id}_hot.sqlite"
+        cold_path = folder / "cold" / f"{graph_id}_cold.sqlite"
+        metadata_path = folder / "metadata.json"
+        native_irregular = bool(graph.get("max_sample_gap_seconds"))
+        expected_interval = int(graph.get("interval_seconds") or default_interval)
+        max_gap = graph.get("max_sample_gap_seconds")
+        detail: dict[str, Any] = {
+            "graph_id": graph_id,
+            "series_id": graph.get("series_id"),
+            "display_name": graph.get("display_name") or graph.get("graph_name") or graph_id,
+            "sampling": {
+                "native_irregular": native_irregular,
+                "expected_interval_seconds": expected_interval,
+                "max_sample_gap_seconds": max_gap,
+                "repair_policy": (
+                    "native_observed_gap_audit_no_fixed_grid_repair"
+                    if native_irregular else "canonical_interval_gap_repair"
+                ),
+            },
+            "status": "not_initialized",
+        }
+        report[graph_id] = detail
+
+        metadata = {}
+        if metadata_path.is_file():
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                detail["metadata_status"] = "ok"
+                detail["collection_metadata"] = {
+                    "initial_collection": metadata.get("initial_collection"),
+                    "last_collection_status": metadata.get("last_collection_status"),
+                    "last_collection_attempt_utc": metadata.get("last_collection_attempt_utc"),
+                    "last_successful_collection_utc": metadata.get("last_successful_collection_utc"),
+                    "coverage": metadata.get("coverage"),
+                    "last_collection_quality": metadata.get("last_collection_quality"),
+                }
+            except (OSError, ValueError, TypeError):
+                detail["metadata_status"] = "error"
+        else:
+            detail["metadata_status"] = "missing"
+
+        if not hot_path.is_file():
+            detail["store_status"] = "missing_hot_store"
             detail["status"] = "not_initialized"
             continue
+
         try:
-            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+            hot_times: list[int] = []
+            cold_times: list[int] = []
+            hot_stats = None
+            cold_stats = None
+            with closing(sqlite3.connect(hot_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
-                names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                names = {str(row[0]) for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                detail["tables"] = sorted(names)
+                if "raw_points" in names:
+                    hot_times = [int(row[0]) for row in db.execute(
+                        "SELECT timestamp_ms FROM raw_points WHERE grid_status!='future_timestamp' "
+                        "ORDER BY timestamp_ms DESC LIMIT 10001"
+                    ).fetchall()]
+                    if "store_stats" in names:
+                        row = db.execute(
+                            "SELECT total_points,eligible_points,first_timestamp_ms,last_timestamp_ms "
+                            "FROM store_stats WHERE id=1"
+                        ).fetchone()
+                        hot_stats = tuple(row) if row else None
+                    else:
+                        row = db.execute(
+                            "SELECT COUNT(*),COUNT(*),MIN(timestamp_ms),MAX(timestamp_ms) "
+                            "FROM raw_points WHERE grid_status!='future_timestamp'"
+                        ).fetchone()
+                        hot_stats = tuple(row) if row else None
+                    detail["grid_status_counts"] = {
+                        str(row[0]): int(row[1]) for row in db.execute(
+                            "SELECT grid_status,COUNT(*) FROM raw_points GROUP BY grid_status"
+                        )
+                    }
+                if "collection_runs" in names:
+                    detail["collection_runs"] = {
+                        "status_counts": {
+                            str(row[0]): int(row[1]) for row in db.execute(
+                                "SELECT status,COUNT(*) FROM collection_runs GROUP BY status"
+                            )
+                        },
+                        "latest": (
+                            dict(db.execute(
+                                "SELECT run_id,started_at_utc,finished_at_utc,mode,requested_from_ms,"
+                                "requested_to_ms,points_received,points_inserted,status,error "
+                                "FROM collection_runs ORDER BY run_id DESC LIMIT 1"
+                            ).fetchone())
+                            if db.execute("SELECT 1 FROM collection_runs LIMIT 1").fetchone() else None
+                        ),
+                    }
+                if "collection_chunks" in names:
+                    chunk_columns = {str(row[1]) for row in db.execute("PRAGMA table_info(collection_chunks)")}
+                    backfill_sql = (
+                        "SUM(CASE WHEN historical_backfill=1 THEN 1 ELSE 0 END)"
+                        if "historical_backfill" in chunk_columns else "0"
+                    )
+                    detail["collection_chunks"] = {
+                        "status_counts": [
+                            dict(row) for row in db.execute(
+                                "SELECT status,COUNT(*) AS count,"
+                                "SUM(points_received) AS points_received,"
+                                "SUM(points_inserted) AS points_inserted,"
+                                "SUM(missing_points) AS missing_points,"
+                                "SUM(conflicts) AS conflicts,"
+                                "SUM(invalid_points) AS invalid_points,"
+                                f"{backfill_sql} AS historical_backfill_count "
+                                "FROM collection_chunks GROUP BY status ORDER BY status"
+                            )
+                        ],
+                        "unresolved_count": int(db.execute(
+                            "SELECT COUNT(*) FROM collection_chunks "
+                            "WHERE status NOT IN ('success','delegated')"
+                        ).fetchone()[0]),
+                    }
                 if "repair_slots" in names:
-                    detail["outstanding"] = dict(db.execute("SELECT reason, count(*) FROM repair_slots GROUP BY reason"))
-                    detail["recent_missing"] = [dict(r) for r in db.execute(
-                        "SELECT slot, attempts, reason, due, last_attempt FROM repair_slots ORDER BY slot DESC LIMIT 100")]
-                    scan = db.execute("SELECT full_ms, low, high FROM repair_scan WHERE id=1").fetchone()
-                    detail["scan"] = dict(scan) if scan else None
+                    detail["repair_slots"] = {
+                        "outstanding_by_reason": {
+                            str(row[0]): int(row[1]) for row in db.execute(
+                                "SELECT reason,COUNT(*) FROM repair_slots GROUP BY reason"
+                            )
+                        },
+                        "recent": [dict(row) for row in db.execute(
+                            "SELECT slot,attempts,reason,due,last_attempt FROM repair_slots "
+                            "ORDER BY slot DESC LIMIT 100"
+                        )],
+                    }
+                    if "repair_scan" in names:
+                        scan = db.execute("SELECT full_ms,low,high FROM repair_scan WHERE id=1").fetchone()
+                        detail["repair_slots"]["scan"] = dict(scan) if scan else None
                 if "observed_changes" in names:
-                    arc = f"{graph}_changes.jsonl"
+                    arc = f"{graph_id}_changes.jsonl"
                     with z.open(arc, "w") as stream:
-                        for item in db.execute("SELECT * FROM observed_changes WHERE slot>=? ORDER BY slot", (cutoff_ms,)):
+                        for item in db.execute(
+                            "SELECT * FROM observed_changes WHERE slot>=? ORDER BY slot", (cutoff_ms,)
+                        ):
                             safe_item = _sanitize_record(dict(item), root_name)
-                            stream.write((json.dumps(safe_item, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+                            stream.write(
+                                (json.dumps(safe_item, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                            )
                     detail["changes_exported"] = True
-                if "samples" in names or "points" in names:
-                    table = "samples" if "samples" in names else "points"
-                    try:
-                        row = db.execute(f"SELECT COUNT(*) AS n, MIN(slot) AS lo, MAX(slot) AS hi FROM {table}").fetchone()
-                        if row:
-                            detail["sample_span"] = {"count": row["n"], "min_slot": row["lo"], "max_slot": row["hi"]}
-                    except sqlite3.Error:
-                        pass
-        except (OSError, sqlite3.Error) as exc:
+
+            if cold_path.is_file():
+                with closing(sqlite3.connect(cold_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as cold:
+                    cold.execute("BEGIN")
+                    cold_names = {str(row[0]) for row in cold.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if "raw_points" in cold_names:
+                        cold_times = [int(row[0]) for row in cold.execute(
+                            "SELECT timestamp_ms FROM raw_points WHERE grid_status!='future_timestamp' "
+                            "ORDER BY timestamp_ms DESC LIMIT 10001"
+                        ).fetchall()]
+                        if "store_stats" in cold_names:
+                            row = cold.execute(
+                                "SELECT total_points,eligible_points,first_timestamp_ms,last_timestamp_ms "
+                                "FROM store_stats WHERE id=1"
+                            ).fetchone()
+                            cold_stats = tuple(row) if row else None
+
+            def _stat(index: int) -> int:
+                return int(hot_stats[index] or 0) + int(cold_stats[index] or 0) if hot_stats or cold_stats else 0
+
+            all_times = sorted(set(hot_times + cold_times))
+            deltas = sorted(right - left for left, right in zip(all_times, all_times[1:]) if right > left)
+            gap_counts: dict[str, int] = {}
+            for delta in deltas:
+                seconds = int(round(delta / 1000.0))
+                key = str(seconds)
+                gap_counts[key] = gap_counts.get(key, 0) + 1
+            median_gap = deltas[len(deltas) // 2] / 1000.0 if deltas else None
+            p90_gap = deltas[min(len(deltas) - 1, int((len(deltas) - 1) * 0.9))] / 1000.0 if deltas else None
+            max_gap_ms = int(float(max_gap) * 1000) if max_gap is not None else None
+            expected_ms = expected_interval * 1000
+            detail["store"] = {
+                "hot_points": int(hot_stats[0]) if hot_stats else 0,
+                "cold_points": int(cold_stats[0]) if cold_stats else 0,
+                "eligible_points": _stat(1),
+                "first_timestamp_ms": min(
+                    [int(x) for x in (hot_stats[2] if hot_stats else None, cold_stats[2] if cold_stats else None) if x is not None],
+                    default=None,
+                ),
+                "last_timestamp_ms": max(
+                    [int(x) for x in (hot_stats[3] if hot_stats else None, cold_stats[3] if cold_stats else None) if x is not None],
+                    default=None,
+                ),
+                "recent_timestamps_used_for_cadence": len(all_times),
+            }
+            detail["observed_cadence"] = {
+                "gap_count": len(deltas),
+                "median_gap_seconds": round(median_gap, 3) if median_gap is not None else None,
+                "p90_gap_seconds": round(p90_gap, 3) if p90_gap is not None else None,
+                "max_gap_seconds": round(deltas[-1] / 1000.0, 3) if deltas else None,
+                "gap_distribution_seconds": dict(sorted(gap_counts.items(), key=lambda item: (-item[1], int(item[0])))[:12]),
+                "gaps_over_max_sample_gap": (
+                    sum(delta > max_gap_ms for delta in deltas) if max_gap_ms is not None else None
+                ),
+                "missing_expected_interval_slots_estimate": (
+                    None if native_irregular else
+                    sum(max(0, int(round(delta / expected_ms)) - 1) for delta in deltas)
+                ),
+                "interpretation": (
+                    "native observed intervals; no synthetic 120-second missing-slot count"
+                    if native_irregular else "estimated against the configured collection interval"
+                ),
+            }
+            required_tables = {"raw_points", "collection_runs", "collection_chunks"}
+            detail["store_status"] = "ok" if required_tables.issubset(names) else "partial_schema"
+            detail["status"] = (
+                "ok" if detail["store_status"] == "ok" and detail["metadata_status"] == "ok"
+                else "partial"
+            )
+        except (OSError, sqlite3.Error, TypeError, ValueError, KeyError) as exc:
             detail["error"] = type(exc).__name__
             detail["status"] = "error"
-    return repair
+    return report
 
 
 def export(root: Path, hours: int, graphs: str | None = None):
@@ -376,11 +568,15 @@ def export(root: Path, hours: int, graphs: str | None = None):
             "sanitized": True,
         })
 
-        repair = _collector_repair_summary(root, graph_ids, cutoff, z, root_name=root_name)
+        repair = _collector_repair_summary(root, graph_entries, cutoff, z, root_name=root_name)
         z.writestr("collector_repair.json", json.dumps(
             _sanitize_record(repair, root_name), ensure_ascii=False, separators=(",", ":"),
         ))
-        manifest_sources.append({"name": "collector_repair.json", "status": "ok", "graphs": list(repair.keys()), "sanitized": True})
+        collector_status = "ok" if all(item.get("status") == "ok" for item in repair.values()) else "partial"
+        manifest_sources.append({
+            "name": "collector_repair.json", "status": collector_status,
+            "required": True, "graphs": list(repair.keys()), "sanitized": True,
+        })
         for graph_id, detail in repair.items():
             if detail.get("changes_exported"):
                 manifest_sources.append({
