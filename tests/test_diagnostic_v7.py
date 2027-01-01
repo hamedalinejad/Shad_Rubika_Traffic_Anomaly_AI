@@ -42,7 +42,12 @@ def test_slot_evidence_and_training_export(tmp_path, monkeypatch):
     assert row["models"]["catboost"]["promotion"]["fresh_targets"]==62
     export(tmp_path,72)
     with zipfile.ZipFile(out/"analysis.zip") as z:
-        assert z.read("ai_diagnostics.jsonl")==log.path.read_bytes()
+        exported = [json.loads(line) for line in z.read("ai_diagnostics.jsonl").splitlines()]
+        original = records(log)
+        assert len(exported) == len(original)
+        assert {(row["kind"], row["timestamp_ms"]) for row in exported} == {
+            (row["kind"], row["timestamp_ms"]) for row in original
+        }
 
 
 def test_horizon_and_lock_stats(tmp_path):
@@ -73,3 +78,32 @@ def test_rotation_preserves_training_context(tmp_path, monkeypatch):
     assert log.path.stat().st_size <= 8192
     assert data[-1]["slot_ms"]==74
     assert {"formula_config","training_complete","head_training"} <= {r["kind"] for r in data}
+
+
+def test_export_recursively_redacts_absolute_paths_and_credentials(tmp_path):
+    from export_analysis import _sanitize_record
+
+    root_name = tmp_path.name
+    source = {
+        "windows_path": r"C:\\Users\\hamed\\repo\\data\\state.sqlite",
+        "unix_path": "/opt/shad/data/ai_state.sqlite",
+        "nested": {
+            "database_path": "/home/hamed/private/collector.sqlite",
+            "api_token": "secret-value-123",
+            "authorization": "Bearer very-long-private-token-value",
+            "message": "loaded from /mnt/secure/project/config.json",
+        },
+    }
+
+    safe = _sanitize_record(source, root_name)
+    encoded = json.dumps(safe, ensure_ascii=False)
+
+    assert "C:\\\\Users\\\\hamed" not in encoded
+    assert "/opt/shad/" not in encoded
+    assert "/home/hamed/" not in encoded
+    assert "/mnt/secure/" not in encoded
+    assert "secret-value-123" not in encoded
+    assert "very-long-private-token-value" not in encoded
+    assert f"<{root_name}>" in encoded
+    assert safe["nested"]["api_token"] == "<redacted>"
+    assert safe["nested"]["authorization"] == "<redacted>"
