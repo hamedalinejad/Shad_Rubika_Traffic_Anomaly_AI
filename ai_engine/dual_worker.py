@@ -1121,11 +1121,18 @@ class DualAIWorker:
                     "river_model_cards": river_cards,
                     "adaptation": {
                         "drift_detected": bool(adaptation.get("drift_detected", False)),
+                        "drift_status": str(adaptation.get("drift_status") or "insufficient_evidence"),
+                        "drift_observations": int(adaptation.get("drift_observations") or 0),
                         "drift_streak": int(adaptation.get("drift_streak", 0)),
                         "ewma_abs_error": adaptation.get("ewma_abs_error"),
                         "reference_abs_error": adaptation.get("reference_abs_error"),
                         "updated_at_ms": int(adaptation.get("updated_at_ms", 0)) or None,
-                        "retrain_trigger": "drift" if adaptation.get("drift_detected") else "adaptive schedule",
+                        "retrain_trigger": (
+                            "drift" if adaptation.get("drift_detected")
+                            else "insufficient_drift_evidence"
+                            if adaptation.get("drift_status") == "insufficient_evidence"
+                            else "adaptive schedule"
+                        ),
                     },
                     "model_generation_id": str(series_generation(report, sid) or "legacy"),
                     "impulse_samples_excluded": impulse_excluded,
