@@ -521,3 +521,33 @@ def test_guarded_training_defers_before_fitting_when_validation_is_not_eligible(
     values = [1.0] * len(timestamps)
     with pytest.raises(ValueError, match="0/.*REFERENCE_UNCERTAIN"):
         train_one_series("SHAD_RUBIKA_SESSIONS", timestamps, values, timestamps, values, tmp_path)
+
+
+def test_persistent_level_shift_keeps_incident_guard_but_recovers_frozen_weekly_reference():
+    from ai_engine.normal_context import REFERENCE_TTL, build_context
+    from ai_engine.weekly import WEEK
+
+    step = 120_000
+    start = 1_700_000_000_000
+    pre_event_rows = 8 * (WEEK // step)
+    post_event_rows = REFERENCE_TTL + 12
+    x = np.arange(pre_event_rows + post_event_rows, dtype=np.int64)
+    daily = np.sin((x % 720) / 720 * 2 * np.pi)
+    values = 100_000_000 * (1.0 + 0.12 * daily)
+    values[pre_event_rows:] *= 1.25
+    timestamps = start + x * step
+
+    context = build_context(timestamps.tolist(), values.tolist())
+    latest = int(timestamps[-1])
+    decision = context.decision(latest)
+    reference = context.weekly(latest)
+
+    assert decision.state == "POSSIBLE_INCIDENT"
+    assert reference.source == "scaled_shape"
+    assert reference.matches >= 3
+    assert reference.confidence >= 0.4
+    assert np.expm1(reference.expected) < values[-1] / 1.15
+    guard = context.describe(latest)
+    assert guard["event_reference_available"] is True
+    assert guard["event_reference_source"] == "scaled_shape"
+    assert guard["guard_state"] == "POSSIBLE_INCIDENT"
