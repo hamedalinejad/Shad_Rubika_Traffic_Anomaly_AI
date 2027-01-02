@@ -404,7 +404,9 @@ def _collector_repair_summary(
                             cold_stats = tuple(row) if row else None
 
             def _stat(index: int) -> int:
-                return int(hot_stats[index] or 0) + int(cold_stats[index] or 0) if hot_stats or cold_stats else 0
+                hot_value = int(hot_stats[index] or 0) if hot_stats is not None else 0
+                cold_value = int(cold_stats[index] or 0) if cold_stats is not None else 0
+                return hot_value + cold_value
 
             all_times = sorted(set(hot_times + cold_times))
             deltas = sorted(right - left for left, right in zip(all_times, all_times[1:]) if right > left)
