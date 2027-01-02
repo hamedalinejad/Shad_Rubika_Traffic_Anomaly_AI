@@ -134,3 +134,48 @@ def test_export_sanitizes_ai_diagnostics_jsonl_end_to_end(tmp_path):
     assert "/home/hamed/" not in json.dumps(exported)
     assert "secret-token-value" not in json.dumps(exported)
     assert exported["details"]["token"] == "<redacted>"
+
+
+def test_large_sustained_change_is_operationally_labelled_without_episode_band_event(tmp_path):
+    log = DiagnosticLog(tmp_path, worker_session=False)
+    sid = "SHAD_RUBIKA_TRAFFIC"
+    stamp = 1_800_000_120_000
+    status = {
+        "series": {
+            sid: {
+                "latest_timestamp_ms": stamp,
+                "latest_value": 100.0,
+                "models": {},
+                "live_behavior": {
+                    "input_value": 100.0,
+                    "guard": {
+                        "guard_state": "REFERENCE_UNCERTAIN",
+                        "event_reference_available": False,
+                        "event_reference_source": "provisional",
+                        "reference_band_health": {
+                            "candidate_band": {
+                                "status": "stable_candidate",
+                                "classification_reference": False,
+                            },
+                        },
+                    },
+                    "exact_lag_changes": {
+                        "2": {"change_pct": -2.0},
+                        "30": {"change_pct": -8.0},
+                        "60": {"change_pct": -11.5},
+                        "120": {"change_pct": -14.2},
+                    },
+                },
+            },
+        },
+        "episodes": {sid: {"latest": {"value": 100.0, "t": stamp, "bands": {}}}},
+    }
+
+    assert log.snapshot(status)
+    slot = next(row for row in records(log) if row["kind"] == "slot")
+    assert slot["needs_review"] == "stable_candidate_level_change_reference_uncertain"
+    observation = slot["operational_observation"]
+    assert observation["classification"] == "observed_change_reference_uncertain"
+    assert observation["reference_available"] is False
+    assert observation["candidate_band_is_classification_reference"] is False
+    assert observation["strongest_change"]["horizon_minutes"] == 120
