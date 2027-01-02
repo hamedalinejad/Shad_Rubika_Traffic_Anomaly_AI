@@ -108,6 +108,10 @@ def test_export_recursively_redacts_absolute_paths_and_credentials(tmp_path):
     assert f"<{root_name}>" in encoded
     assert safe["nested"]["api_token"] == "<redacted>"
     assert safe["nested"]["authorization"] == "<redacted>"
+    embedded = '{"api_token": "secret-inline-123", "password": "inline-pass-456"}'
+    cleaned_text = _sanitize_record({"message": embedded}, root_name)["message"]
+    assert "secret-inline-123" not in cleaned_text
+    assert "inline-pass-456" not in cleaned_text
 
 
 def test_export_sanitizes_ai_diagnostics_jsonl_end_to_end(tmp_path):
