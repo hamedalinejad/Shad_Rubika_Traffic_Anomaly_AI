@@ -161,19 +161,54 @@ class DiagnosticLog:
             return
         guard = live.get("guard") or {}
         change = point.get("change")
-        # Bug 6: large observed moves must stay visible when model bands are REFERENCE_UNCERTAIN.
+        # Bug 6: derive an operational change label even when the episode
+        # analyzer has no model-band event (the exact-lag series remains evidence).
         needs_review = None
+        operational_observation = None
         try:
-            pct = None
+            observed_moves = []
             if isinstance(change, dict) and change.get("pct") is not None:
-                pct = abs(float(change["pct"]))
+                pct = _number(change.get("pct"), 3)
+                if pct is not None and abs(pct) >= 10:
+                    observed_moves.append({"horizon_minutes": change.get("minutes"), "change_pct": pct,
+                                           "source": "episode_change"})
+            lag_changes = live.get("exact_lag_changes") or {}
+            for horizon, item in lag_changes.items():
+                try:
+                    minutes = int(horizon)
+                    pct = _number((item or {}).get("change_pct"), 3)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                # Short spikes are handled by the impulse/event path. Long
+                # horizons expose sustained level changes without a reference.
+                if minutes >= 30 and pct is not None and abs(pct) >= 10:
+                    observed_moves.append({
+                        "horizon_minutes": minutes, "change_pct": pct,
+                        "source": "exact_lag_change",
+                    })
             ref_uncertain = (
                 guard.get("event_reference_available") is False
-                or guard.get("guard_state") == "REFERENCE_UNCERTAIN"
+                or guard.get("guard_state") in ("REFERENCE_UNCERTAIN", "DATA_GAP")
                 or guard.get("event_reference_source") == "provisional"
             )
-            if pct is not None and pct >= 10 and ref_uncertain:
-                needs_review = "large_change_uncertain_reference"
+            if observed_moves and ref_uncertain:
+                strongest = max(observed_moves, key=lambda item: abs(item["change_pct"]))
+                candidate = ((guard.get("reference_band_health") or {}).get("candidate_band") or {})
+                candidate_status = candidate.get("status")
+                needs_review = (
+                    "stable_candidate_level_change_reference_uncertain"
+                    if candidate_status == "stable_candidate"
+                    else "large_change_uncertain_reference"
+                )
+                operational_observation = {
+                    "status": needs_review,
+                    "classification": "observed_change_reference_uncertain",
+                    "reference_available": False,
+                    "strongest_change": strongest,
+                    "qualifying_changes": observed_moves,
+                    "candidate_band_status": candidate_status,
+                    "candidate_band_is_classification_reference": False,
+                }
         except (TypeError, ValueError):
             pass
         event = dict(
@@ -198,9 +233,10 @@ class DiagnosticLog:
         )
         if needs_review:
             event["needs_review"] = needs_review
+            event["operational_observation"] = operational_observation
             event["review_note"] = (
-                "Observed large change while event reference was unavailable; "
-                "model band labels alone omit this."
+                "Observed sustained change while event reference was unavailable. "
+                "This is an operational observation, not a normal-baseline promotion."
             )
         self._append(event)
         if not self.write_failures:
