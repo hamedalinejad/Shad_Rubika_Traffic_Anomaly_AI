@@ -89,8 +89,13 @@ def test_export_includes_report_all_quality_and_only_selected_graph(tmp_path):
     _archive_fixture(tmp_path)
     target, status, *_ = export(tmp_path, 72, "g1")
 
-    assert status == "ok"
     with zipfile.ZipFile(target) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        collector = json.loads(archive.read("collector_repair.json"))
+        assert status == "ok", json.dumps({
+            "missing_required": manifest.get("missing_required_sources"),
+            "collector": collector,
+        }, ensure_ascii=False, indent=2)
         names = set(archive.namelist())
         assert "worker/dual_training_report.json" in names
         assert "worker/dual_worker_status.json" in names
@@ -128,9 +133,13 @@ def test_wan_collector_report_uses_native_irregular_cadence(tmp_path):
     _archive_fixture(tmp_path)
     target, status, *_ = export(tmp_path, 72, "wan")
 
-    assert status == "ok"
     with zipfile.ZipFile(target) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
         report = json.loads(archive.read("collector_repair.json"))
+        assert status == "ok", json.dumps({
+            "missing_required": manifest.get("missing_required_sources"),
+            "collector": report,
+        }, ensure_ascii=False, indent=2)
     wan = report["wan"]
     assert wan["sampling"]["native_irregular"] is True
     assert wan["sampling"]["expected_interval_seconds"] is None
