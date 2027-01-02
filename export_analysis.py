@@ -241,7 +241,7 @@ def _collector_repair_summary(
         cold_path = folder / "cold" / f"{graph_id}_cold.sqlite"
         metadata_path = folder / "metadata.json"
         native_irregular = bool(graph.get("max_sample_gap_seconds"))
-        expected_interval = int(graph.get("interval_seconds") or default_interval)
+        expected_interval = None if native_irregular else int(graph.get("interval_seconds") or default_interval)
         max_gap = graph.get("max_sample_gap_seconds")
         detail: dict[str, Any] = {
             "graph_id": graph_id,
@@ -250,7 +250,12 @@ def _collector_repair_summary(
             "sampling": {
                 "native_irregular": native_irregular,
                 "expected_interval_seconds": expected_interval,
+                "collector_poll_interval_seconds": default_interval,
                 "max_sample_gap_seconds": max_gap,
+                "cadence_semantics": (
+                    "observed_native_irregular_sampling"
+                    if native_irregular else "regular_configured_interval"
+                ),
                 "repair_policy": (
                     "native_observed_gap_audit_no_fixed_grid_repair"
                     if native_irregular else "canonical_interval_gap_repair"
@@ -411,7 +416,7 @@ def _collector_repair_summary(
             median_gap = deltas[len(deltas) // 2] / 1000.0 if deltas else None
             p90_gap = deltas[min(len(deltas) - 1, int((len(deltas) - 1) * 0.9))] / 1000.0 if deltas else None
             max_gap_ms = int(float(max_gap) * 1000) if max_gap is not None else None
-            expected_ms = expected_interval * 1000
+            expected_ms = expected_interval * 1000 if expected_interval is not None else None
             detail["store"] = {
                 "hot_points": int(hot_stats[0]) if hot_stats else 0,
                 "cold_points": int(cold_stats[0]) if cold_stats else 0,
