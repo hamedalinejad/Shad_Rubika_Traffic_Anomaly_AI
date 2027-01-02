@@ -23,6 +23,12 @@ if not exist "%PY%" (
   set "RC=2"
   goto :finished
 )
+if not exist "%PROJECT_ROOT%\run_ai_dual_train.py" (
+  echo ERROR: Portable training entry point is missing: run_ai_dual_train.py
+  echo ERROR: Portable training entry point is missing: run_ai_dual_train.py>>"%LOG%"
+  set "RC=2"
+  goto :finished
+)
 if not exist "%PROJECT_ROOT%\ai_engine\dual_train.py" (
   echo ERROR: Training module is missing: ai_engine\dual_train.py
   echo ERROR: Training module is missing: ai_engine\dual_train.py>>"%LOG%"
@@ -52,7 +58,7 @@ if errorlevel 1 (
 echo Python: "%PY%"
 echo Persistent log: "%LOG%"
 echo Starting LightGBM + CatBoost training (100 days)...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$pyCode = 'import sys,sysconfig,runpy,os;sys.path.insert(0,os.getcwd());sys.path.append(sysconfig.get_path(""purelib""));runpy.run_module(""ai_engine.dual_train"",run_name=""__main__"")'; try { Start-Transcript -Path '%LOG%' -Append -Force -ErrorAction Stop | Out-Null; & '%PY%' -u -c $pyCode --days 100; $rc = $LASTEXITCODE; if ($null -eq $rc) { $rc = 1 } } catch { Write-Error $_; $rc = 1 } finally { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null }; exit $rc"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Transcript -Path '%LOG%' -Append -Force -ErrorAction Stop | Out-Null; & '%PY%' -u 'run_ai_dual_train.py' --days 100; $rc = $LASTEXITCODE; if ($null -eq $rc) { $rc = 1 } } catch { Write-Error $_; $rc = 1 } finally { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null }; exit $rc"
 set "RC=%ERRORLEVEL%"
 
 :finished
