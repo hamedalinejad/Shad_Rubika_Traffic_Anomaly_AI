@@ -133,6 +133,9 @@ def test_wan_collector_report_uses_native_irregular_cadence(tmp_path):
         report = json.loads(archive.read("collector_repair.json"))
     wan = report["wan"]
     assert wan["sampling"]["native_irregular"] is True
+    assert wan["sampling"]["expected_interval_seconds"] is None
+    assert wan["sampling"]["collector_poll_interval_seconds"] == 120
+    assert wan["sampling"]["cadence_semantics"] == "observed_native_irregular_sampling"
     assert wan["sampling"]["repair_policy"] == "native_observed_gap_audit_no_fixed_grid_repair"
     cadence = wan["observed_cadence"]
     assert cadence["gap_distribution_seconds"] == {"120": 1, "240": 1, "360": 1}
