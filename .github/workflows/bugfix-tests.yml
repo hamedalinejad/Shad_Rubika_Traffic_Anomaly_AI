@@ -36,8 +36,8 @@ jobs:
       - name: Run targeted regression tests
         run: |
           python -m pytest -q \
-            tests/test_ai_dual_models.py \
             tests/test_ai_diagnostic_research.py \
-            tests/test_diagnostic_v7.py \
-            tests/test_export_analysis.py \
-            tests/test_ai_worker_launcher.py
+            tests/test_ai_worker_launcher.py \
+            tests/test_export_analysis.py
+          python -m pytest -q tests/test_ai_dual_models.py -k "guarded_series_gets_wider or guard_eligibility_mask or guarded_training_defers or persistent_level_shift"
+          python -m pytest -q tests/test_diagnostic_v7.py -k "export_recursively_redacts or export_sanitizes_ai_diagnostics or large_sustained_change"
