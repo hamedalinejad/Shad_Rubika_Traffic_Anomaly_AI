@@ -29,7 +29,7 @@ _POSIX_ABS_PATH = re.compile(
     r"(?i)(?<![A-Za-z0-9:/])/(?:home|users|root|mnt|tmp|opt|var|srv|etc|workspace|app|data|usr|private|volumes|proc|run|media|boot|dev)/[^\s\"'<>]+"
 )
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)([\"']?\b(?:password|passwd|token|secret|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)\b[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^,\s;]+)"
+    r"(?i)([\"']?\b(?:password|passwd|token|secret|api[_-]?token|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)\b[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^,\s;]+)"
 )
 _BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
 _URL_CREDENTIALS = re.compile(r"(?i)(https?://)([^/@\s:]+):([^/@\s]+)@")
