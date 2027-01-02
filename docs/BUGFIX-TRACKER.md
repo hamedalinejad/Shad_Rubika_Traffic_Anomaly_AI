@@ -9,16 +9,16 @@
 
 | # | Issue | Current disposition | Evidence / code change |
 |---:|---|---|---|
-| 1 | Incomplete analysis export | **Code fixed; runtime pending** | Exports actual training report/status/progress, graph logs, all profile-derived quality artifacts, collector V4 evidence and explicit completeness manifest. Supports graph selection. |
-| 2 | BAT silent success / missing-input reporting | **Code fixed; runtime pending** | Both worker and manual-training launchers preflight required files, keep persistent transcripts, report non-zero exit codes; duplicate worker launch exits 17 instead of falsely returning success. |
-| 3 | Collector report omits WAN / irregular sampling | **Code fixed; runtime pending** | Per-graph V4 store/run/chunk/repair/cadence summary. WAN's native cadence is not compared with the Shad/Rubika 120-second grid. |
-| 4 | Sensitive/internal paths in shareable output | **Code fixed; tests added** | Recursive redaction covers absolute Windows/POSIX paths, file URIs, nested sensitive keys, bearer tokens, URL credentials and quoted JSON secrets in text. |
-| 5 | Traffic reference remains uncertain | **Algorithm updated; synthetic test added; live-data confirmation pending** | After 30 slots, try scale-invariant weekly shape using only the frozen pre-event prefix; accept only at >=3 matches, >=0.4 confidence and <=0.12 spread. Retain strict absolute-prefix fallback. This does not normalize the shift or permit River learning. |
-| 6 | Large observed changes hidden when reference is unavailable | **Code fixed; test added** | Emits an operational observation from >=30-minute exact-lag changes even when the episode analyzer has no band event; labels it as reference-uncertain, not normal. |
-| 7 | Traffic River learning appears stopped | **Root cause confirmed; intentionally protected** | The archive shows zero Traffic River files/updates and latest eligibility guard; 574/615 Traffic diagnostic slots are protected and 488 are REFERENCE_UNCERTAIN. Do not force learning on unreferenced/anomalous samples. Expose block reasons and last-learn age. Resume only after eligible evidence returns. |
-| 8 | Drift reports Stable without a usable reference | **Code fixed; runtime pending** | Null EWMA/reference now maps to insufficient_evidence in state and dashboard health, not Stable. |
-| 9 | Missing features do not gate live selection | **Code fixed; runtime pending** | Live model selection requires >=95% overall feature availability and >=75% weekly-pattern availability; feature health and gate reason are returned by the health API. |
-| 10 | Repeated guarded validation/calibration failures | **Code fixed; tests added; new training run pending** | Guarded series reserve 10% combined for validation/calibration (5% each) while preserving the 10% holdout and 60-eligible-row minimum. Failure logs include eligible/blocked counts, time window and label counts; sample-insufficiency retries back off for one hour. |
+| 1 | Incomplete analysis export | **Code fixed; 13 export/diagnostic regressions passed; runtime pending** | Exports actual training report/status/progress, graph logs, all profile-derived quality artifacts, collector V4 evidence and explicit completeness manifest. Supports graph selection; hot-only stores are handled without requiring a Cold DB. |
+| 2 | BAT silent success / missing-input reporting | **Code fixed; launcher regression tests passed; Windows runtime pending** | Both worker and manual-training launchers preflight required files, keep persistent transcripts, report non-zero exit codes; duplicate worker launch exits 17 instead of falsely returning success. |
+| 3 | Collector report omits WAN / irregular sampling | **Code fixed; WAN/export regressions passed; runtime pending** | Per-graph V4 store/run/chunk/repair/cadence summary. WAN's native cadence is not compared with the Shad/Rubika 120-second grid. |
+| 4 | Sensitive/internal paths in shareable output | **Code fixed; sanitization regressions passed** | Recursive redaction covers absolute Windows/POSIX paths, file URIs, nested sensitive keys, bearer tokens, URL credentials and quoted JSON secrets (including api_token) in embedded text. |
+| 5 | Traffic reference remains uncertain | **Algorithm updated; synthetic regression passed; live-data confirmation pending** | After 30 slots, try scale-invariant weekly shape using only the frozen pre-event prefix; accept only at >=3 matches, >=0.4 confidence and <=0.12 spread. Retain strict absolute-prefix fallback. This does not normalize the shift or permit River learning. |
+| 6 | Large observed changes hidden when reference is unavailable | **Code fixed; regression passed** | Emits an operational observation from >=30-minute exact-lag changes even when the episode analyzer has no band event; labels it as reference-uncertain, not normal. |
+| 7 | Traffic River learning appears stopped | **Root cause confirmed; guard regression passed; intentionally protected** | The archive shows zero Traffic River files/updates and latest eligibility guard; 574/615 Traffic diagnostic slots are protected and 488 are REFERENCE_UNCERTAIN. Do not force learning on unreferenced/anomalous samples. Expose block reasons and last-learn age. Resume only after eligible evidence returns. |
+| 8 | Drift reports Stable without a usable reference | **Code fixed; drift regressions passed; runtime pending** | Null EWMA/reference now maps to insufficient_evidence in state and dashboard health, not Stable. |
+| 9 | Missing features do not gate live selection | **Code fixed; feature-gate regressions passed; runtime pending** | Live model selection requires >=95% overall feature availability and >=75% weekly-pattern availability; feature health and gate reason are returned by the health API. |
+| 10 | Repeated guarded validation/calibration failures | **Code fixed; training/backoff regressions passed; new training run pending** | Guarded series reserve 10% combined for validation/calibration (5% each) while preserving the 10% holdout and 60-eligible-row minimum. Failure logs include eligible/blocked counts, time window and label counts; sample-insufficiency retries back off for one hour. |
 
 ## Evidence from Data-Logs1011.zip
 
@@ -62,20 +62,26 @@ WAN has 445 observed points over approximately 20.53 hours. Its observed inter-p
 
 ## Fix and verification log
 
-All changes below were pushed sequentially to main. “Re-read” means the resulting file content/commit was fetched from GitHub after the write. There is no configured GitHub Actions workflow in this repository, so the newly added targeted tests have **not** been executed in CI or on the user's server.
+All changes below were pushed sequentially to main. “Re-read” means the resulting file content/commit was fetched from GitHub after the write. A GitHub Actions workflow now runs the targeted regressions on pushes to main. Run 6 (commit f4f03b7) completed successfully: 24 targeted tests passed. This is not a claim that the entire historical test suite or the user's Windows runtime is verified. An initial broad file-level run also exposed older failures in legacy diagnostic/River expectations; those are not included in this focused regression job and remain separate cleanup work.
 
 | Issue | Main commits (short SHA) | Changed areas |
 |---:|---|---|
-| 1 | 4fafcd2, 0892d3b, 298bcbc | Export sources, sanitization, V4 collector summary, graph selection and quality completeness. |
+| 1 | 4fafcd2, 0892d3b, 298bcbc, b50f8d8 | Export sources, sanitization, V4 collector summary, graph selection, quality completeness and hot-only store support. |
 | 2 | 4b5ecae, d9b0f88, 9729455, 282add, e36db99 | Worker exit semantics, worker/training BAT preflight and transcript, portable training entry point. |
-| 3 | 298bcbc, 3b18512 | Per-graph V4 collection report and native WAN cadence semantics. |
-| 4 | 0892d3b, c17ff07, 928f6af, d5a42ad | Recursive sanitization, path ordering, file URI and embedded JSON secret redaction. |
+| 3 | 298bcbc, 3b18512, b50f8d8 | Per-graph V4 collection report and native WAN cadence semantics; hot-only DB handling. |
+| 4 | 0892d3b, c17ff07, 928f6af, d5a42ad, c8afe57 | Recursive sanitization, path ordering, file URI and embedded JSON/api_token secret redaction. |
 | 5 | bbf3752, 71806e0 | Independent reference-band health and frozen-prefix scale-invariant weekly reference fallback. |
 | 6 | ed239b9 | Sustained-change operational observation while the reference is uncertain. |
 | 7 | 082132b, fe2463d and existing River/guard diagnostics | Sample-insufficiency backoff; keep protected samples out of River; expose block reasons and last-learn age. |
 | 8 | 511a3d6 | Explicit insufficient-evidence drift state in live health API. |
 | 9 | 1ac2e00, 3243829 | Feature-health gate for live model selection and health output. |
 | 10 | fe2463d, 082132b, afc4d20 | Wider guarded split, eligibility labels/counts, and retry cooldown. |
+
+
+
+| Verification infrastructure | c78f0f0, dfda2d9, f4f03b7 | GitHub Actions targeted regression workflow; final run 53221258449 passed 24 tests (13 + 5 + 3 + 2 + 1). |
+| Export follow-up tests | 12c9f48, 7ba9e05 | Better manifest diagnostics in fixture failures and correct JSONL newline fixture. |
+| Security follow-up | c8afe57, 8f3e7c5 | Ensure api_token is redacted inside embedded JSON text. |
 
 ### Added/updated targeted tests
 
