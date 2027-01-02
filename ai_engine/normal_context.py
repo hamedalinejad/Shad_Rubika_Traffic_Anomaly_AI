@@ -116,12 +116,21 @@ class Context:
         d = self.decision(observed)
         anchor = d.start-STEP if d.protected and d.start is not None else observed
         target = target or origin+STEP
-        if d.protected and d.start is not None and target-d.start >= REFERENCE_TTL*STEP:
-            return historical_pattern(self.raw, origin, target, anchor, match_prefix=True)
         # A later confirmation can release samples for subsequent estimates.
         # Reconstructing an earlier forecast must not see the later label.
         excluded = {t for t in range(anchor-15*STEP, anchor+STEP, STEP)
                     if t in self.blocked and self.label(t, observed) != "EXPECTED_TREND"}
+        if d.protected and d.start is not None and target-d.start >= REFERENCE_TTL*STEP:
+            # The frozen pre-event prefix is independent of the suspected new level.
+            # First try the scale-invariant weekly shape matcher against that prefix.
+            # This can recover a trustworthy old-level reference after a persistent
+            # shift without learning the shift as normal or using post-event samples.
+            scaled = pattern(self.raw, origin, target, anchor=anchor, excluded=excluded)
+            if (scaled.matches >= 3 and scaled.confidence >= .4
+                    and isfinite(scaled.expected) and scaled.spread <= .12):
+                return scaled
+            # Conservative absolute-level fallback remains unchanged.
+            return historical_pattern(self.raw, origin, target, anchor, match_prefix=True)
         p = pattern(self.raw, origin, target, anchor=anchor, excluded=excluded)
         if p.matches < 2:
             fallback = historical_pattern(self.raw, origin, target, anchor, match_prefix=d.protected)
