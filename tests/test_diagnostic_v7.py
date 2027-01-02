@@ -129,7 +129,7 @@ def test_export_sanitizes_ai_diagnostics_jsonl_end_to_end(tmp_path):
             "token": "secret-token-value",
         },
     }
-    (output / "ai_diagnostics.jsonl").write_text(json.dumps(record) + "\\n", encoding="utf-8")
+    (output / "ai_diagnostics.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
 
     export(tmp_path, 72)
 
