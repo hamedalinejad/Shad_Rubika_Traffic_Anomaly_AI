@@ -1,0 +1,43 @@
+name: Bug-fix regression tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ai_engine/**"
+      - "collector_v4/**"
+      - "export_analysis.py"
+      - "run_ai_dual*.py"
+      - "scripts/*.bat"
+      - "tests/**"
+      - ".github/workflows/bugfix-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  targeted-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ai_engine/requirements.txt
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r ai_engine/requirements.txt pytest
+      - name: Run targeted regression tests
+        run: |
+          python -m pytest -q \
+            tests/test_ai_dual_models.py \
+            tests/test_ai_diagnostic_research.py \
+            tests/test_diagnostic_v7.py \
+            tests/test_export_analysis.py \
+            tests/test_ai_worker_launcher.py
